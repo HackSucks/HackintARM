@@ -155,13 +155,255 @@ void gh_el2_unexpected_c(u64 esr, u64 far, u64 elr, u64 spsr, u64 cel, u64 hcr)
  */
 #define GH_PROBE_MAGIC	0x4d00u
 
-static void gh_probe_hit(u32 id, u64 pc, u64 *regs)
+/*
+ * Guest memory from EL2.
+ *
+ * The guest is an EL1 kernel with its own stage-1 tables; stage 2 is an
+ * identity map (stage2.c), so a guest VA that stage 1 resolves is also the
+ * physical address EL2 can use directly (EL2's own MMU is off).  HCR_EL2.E2H
+ * is 0, so `at s1e1r` walks the guest's EL1 regime, not ours.
+ *
+ * EL2 accesses are Device-nGnRnE (MMU off), so they bypass the guest's
+ * caches: clean+invalidate the line first so a read sees what the guest
+ * wrote, and so the guest refetches after a write.  Accesses must be naturally
+ * aligned (-mstrict-align and Device memory both demand it).
+ */
+static int gh_guest_pa(u64 va, u64 *pa)
 {
-	static u32 hits[16];
+	u64 par, saved;
+
+	/* PAR_EL1 is EL1 state the guest may be using; leave it as found. */
+	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
+	__asm__ volatile("at s1e1r, %1\n\t"
+			 "isb\n\t"
+			 "mrs %0, par_el1"
+			 : "=r"(par) : "r"(va) : "memory");
+	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
+	if (par & 1u) {
+		return -1;		/* PAR_EL1.F: translation fault */
+	}
+	*pa = (par & 0x0000fffffffff000ull) | (va & 0xfffull);
+	return 0;
+}
+
+/* Same, but with EL0 permissions: reads the *current process's* user memory. */
+static int gh_guest_user_pa(u64 va, u64 *pa)
+{
+	u64 par, saved;
+
+	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
+	__asm__ volatile("at s1e0r, %1\n\t"
+			 "isb\n\t"
+			 "mrs %0, par_el1"
+			 : "=r"(par) : "r"(va) : "memory");
+	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
+	if (par & 1u) {
+		return -1;
+	}
+	*pa = (par & 0x0000fffffffff000ull) | (va & 0xfffull);
+	return 0;
+}
+
+static void gh_dc_civac(u64 pa)
+{
+	__asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(pa) : "memory");
+}
+
+static int gh_guest_rd32(u64 va, u32 *out)
+{
+	u64 pa;
+
+	if ((va & 3u) || gh_guest_pa(va, &pa)) {
+		return -1;
+	}
+	gh_dc_civac(pa);
+	*out = *(volatile u32 *)pa;
+	return 0;
+}
+
+static int gh_guest_wr32(u64 va, u32 v)
+{
+	u64 pa;
+
+	if ((va & 3u) || gh_guest_pa(va, &pa)) {
+		return -1;
+	}
+	gh_dc_civac(pa);
+	*(volatile u32 *)pa = v;
+	gh_dc_civac(pa);
+	return 0;
+}
+
+static int gh_guest_rd8(u64 va, u8 *out)
+{
+	u64 pa;
+
+	if (gh_guest_pa(va, &pa)) {
+		return -1;
+	}
+	gh_dc_civac(pa);
+	*out = *(volatile u8 *)pa;
+	return 0;
+}
+
+static int gh_guest_wr8(u64 va, u8 v)
+{
+	u64 pa;
+
+	if (gh_guest_pa(va, &pa)) {
+		return -1;
+	}
+	gh_dc_civac(pa);
+	*(volatile u8 *)pa = v;
+	gh_dc_civac(pa);
+	return 0;
+}
+
+/*
+ * IOMobileFramebufferLegacy::create_default_fb_surface refuses to build the
+ * default framebuffer unless this[0x1cc0] bit 0 is set and the display's
+ * width and height (this[0x1bf0], this[0x1bf4]) are both non-zero.  Nothing
+ * in IOMobileGraphicsFamily or AppleParavirtGPUIOGPUFamily ever sets that
+ * byte, and the only store to width/height is AppleParavirtDisplay's
+ * set_digital_out_mode, which needs a host-supplied mode list.  Without the
+ * default framebuffer the forced dummy swap carries no layer, so
+ * program_hardware_swap_gated is never reached.
+ *
+ * 1920x1080 is the helper's own built-in default (it asks for
+ * framebuffer-width/height and falls back to 0x780 x 0x438) and Lantern's
+ * reference mode.
+ */
+#define GH_FB_DEFAULT_W 1920u
+#define GH_FB_DEFAULT_H 1080u
+#define GH_FB_OFF_W     0x1bf0u
+#define GH_FB_OFF_H     0x1bf4u
+#define GH_FB_OFF_FLAG  0x1cc0u
+
+static void gh_force_default_fb(u64 *regs)
+{
+	u64 self = regs[19];		/* IOMobileFramebufferLegacy *this */
+	u32 mem_w = 0, mem_h = 0;
+	u8 mem_flag = 0;
+	int have_mem;
+	u32 w = (u32)regs[20];
+	u32 h = (u32)regs[21];
+	u8 flag = (u8)(regs[8] & 0xffu);
+	int forced = 0;
+
+	have_mem = !gh_guest_rd32(self + GH_FB_OFF_W, &mem_w) &&
+		   !gh_guest_rd32(self + GH_FB_OFF_H, &mem_h) &&
+		   !gh_guest_rd8(self + GH_FB_OFF_FLAG, &mem_flag);
+
+	gh_uart_puts("fbgate: this=");
+	gh_uart_puthex(self);
+	gh_uart_puts(" flag=");
+	gh_uart_puthex(flag);
+	gh_uart_puts(" w=");
+	gh_uart_putdec(w);
+	gh_uart_puts(" h=");
+	gh_uart_putdec(h);
+	if (have_mem) {
+		gh_uart_puts(" mem[w,h,flag]=");
+		gh_uart_putdec(mem_w);
+		gh_uart_putc(',');
+		gh_uart_putdec(mem_h);
+		gh_uart_putc(',');
+		gh_uart_puthex(mem_flag);
+	} else {
+		gh_uart_puts(" (guest memory unreadable)");
+	}
+	gh_uart_putc('\n');
+
+	if (!(flag & 1u)) {
+		regs[8] = (u64)(flag | 1u);	/* tbz w8, #0 now falls through */
+		if (have_mem) {
+			(void)gh_guest_wr8(self + GH_FB_OFF_FLAG,
+					   (u8)(mem_flag | 1u));
+		}
+		forced = 1;
+	}
+	if (w == 0) {
+		regs[20] = GH_FB_DEFAULT_W;
+		if (have_mem && mem_w == 0) {
+			(void)gh_guest_wr32(self + GH_FB_OFF_W,
+					    GH_FB_DEFAULT_W);
+		}
+		forced = 1;
+	}
+	if (h == 0) {
+		regs[21] = GH_FB_DEFAULT_H;
+		if (have_mem && mem_h == 0) {
+			(void)gh_guest_wr32(self + GH_FB_OFF_H,
+					    GH_FB_DEFAULT_H);
+		}
+		forced = 1;
+	}
+	if (forced) {
+		gh_uart_puts("fbgate: forced default framebuffer ");
+		gh_uart_putdec((u32)regs[20]);
+		gh_uart_putc('x');
+		gh_uart_putdec((u32)regs[21]);
+		gh_uart_putc('\n');
+	}
+}
+
+/*
+ * Why did a userland process abort?
+ *
+ * Every abort_with_payload()/abort_with_reason() goes through the kernel's
+ * build_userspace_exit_reason(namespace, code, payload, payload_size,
+ * reason_string, flags), and the reason string is a user pointer into the
+ * aborting process.  During the syscall that process's TTBR0 is live, so an
+ * EL0 translation reads it.  A plain abort() carries no string and never
+ * reaches here.
+ */
+static void gh_log_exit_reason(u64 *regs)
+{
+	static u32 seen;
+	u64 str = regs[4];
+	u32 i;
+
+	if (++seen > 32) {
+		return;
+	}
+	gh_uart_puts("abort: namespace=");
+	gh_uart_putdec((u32)regs[0]);
+	gh_uart_puts(" code=");
+	gh_uart_puthex(regs[1]);
+	gh_uart_puts(" payload_size=");
+	gh_uart_putdec((u32)regs[3]);
+	gh_uart_puts(" flags=");
+	gh_uart_puthex(regs[5]);
+	if (str == 0) {
+		gh_uart_puts(" reason=(none)\n");
+		return;
+	}
+	gh_uart_puts(" reason=\"");
+	for (i = 0; i < 1024; i++) {
+		u64 pa;
+		u8 c;
+
+		if (gh_guest_user_pa(str + i, &pa)) {
+			gh_uart_puts("<unreadable>");
+			break;
+		}
+		gh_dc_civac(pa);
+		c = *(volatile u8 *)pa;
+		if (c == 0) {
+			break;
+		}
+		gh_uart_putc((c >= 0x20 && c < 0x7f) ? (char)c : '.');
+	}
+	gh_uart_puts("\"\n");
+}
+
+static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
+{
+	static u32 hits[32];
 	u32 n;
 
-	if (id >= 16) {
-		return;
+	if (id >= 32) {
+		return pc + 4;
 	}
 	n = ++hits[id];
 	if (n <= 24) {
@@ -207,7 +449,71 @@ static void gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	case 10:			/* IOMFB swap_start: mov x19, x1 */
 		regs[19] = regs[1];
 		break;
+	case 23:
+		/* create_default_fb_surface: mov w0, #1 */
+		regs[0] = 1;
+		break;
+	case 24:
+		/*
+		 * create_default_fb_surface gate: the `tbz w8, #0` on
+		 * this[0x1cc0].  Emulating it as "not taken" after fixing up
+		 * w8/w20/w21 lets the (unmodified) width/height check pass.
+		 */
+		gh_force_default_fb(regs);
+		break;
+	case 27:			/* build_userspace_exit_reason: mov x22, x0 */
+		regs[22] = regs[0];
+		gh_log_exit_reason(regs);
+		break;
+	case 25:
+		/*
+		 * create_default_fb_surface: `cbz x22, <exit>` right after the
+		 * surface object is created.  The guest's own failure path is
+		 * silent, so say what happened.  Emulate the branch.
+		 */
+		gh_uart_puts("fbgate: surface object x22=");
+		gh_uart_puthex(regs[22]);
+		gh_uart_puts(regs[22] ? " (created)\n" : " (NULL, bailing)\n");
+		if (regs[22] == 0) {
+			return 0xfffffe00094c2facu;	/* function epilogue */
+		}
+		break;
+	case 26:
+		/*
+		 * create_default_fb_surface: `cbz x0, <log+exit>` after the
+		 * surface's memory-region lookup.  Reaching the fall-through
+		 * means the default framebuffer is stored at this[0x1b58].
+		 */
+		gh_uart_puts("fbgate: surface memory region x0=");
+		gh_uart_puthex(regs[0]);
+		gh_uart_puts(regs[0] ? " (ok, default fb will be stored)\n"
+				     : " (NULL, getMemoryRegion failed)\n");
+		if (regs[0] == 0) {
+			return 0xfffffe00094c2f88u;	/* guest's own log path */
+		}
+		break;
+	case 28:			/* threadsignal: thread in x0, signum in x1 */
+		{
+			u64 signum = regs[1];
+			gh_uart_puts("threadsignal: signum=");
+			gh_uart_putdec((u32)signum);
+			gh_uart_puts(" thread=");
+			gh_uart_puthex(regs[0]);
+			gh_uart_puts("\n");
+			if (signum == 6) { /* SIGABRT */
+				gh_uart_puts("threadsignal: SIGABRT - thread=");
+				gh_uart_puthex(regs[0]);
+				gh_uart_puts(" LR=");
+				gh_uart_puthex(regs[30]);
+				gh_uart_puts(" SP=");
+				gh_uart_puthex(regs[31]);
+				gh_uart_putc('\n');
+			}
+		}
+		break;
 	}
+
+	return pc + 4;
 }
 
 #define GH_PSCI_ID_MASK	0xbfffffffu

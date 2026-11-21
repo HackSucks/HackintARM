@@ -836,6 +836,62 @@ static int patch_apple_image4_ignition_sysctl(u8 *img, u64 span)
 }
 
 /*
+ * Let a crashing process leave a core behind.
+ *
+ * XNU asks the MAC framework before it writes a core, and AMFI's
+ * core_dump_policy() answers EPERM for anything it does not recognise as
+ * entitled.  On a bring-up guest that answer is the difference between a
+ * crash that explains itself and one that does not: the process aborts,
+ * nothing is written, and the reason string is gone with its address space.
+ * The deny path is a single "mov w0, #1" right after the printf() that says
+ * "AMFI: Denying core dump for pid %d (%s)"; the allow paths return 0.  The
+ * locator follows the format string to that printf and rewrites only the
+ * answer, leaving the policy, the message and every other MAC decision as
+ * shipped.
+ *
+ * This is a diagnostic, not a security posture: it makes every process's
+ * core eligible, which is exactly what a bring-up wants and exactly what
+ * must be reverted (or gated on an opt-in) before this machine is anything
+ * but a development target.
+ */
+static int patch_amfi_core_dump(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char fmt[] = "AMFI: Denying core dump for pid %d (%s)";
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, at;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	str = find_cstring(img, span, fmt);
+	if (str == (u64)-1) {
+		gh_uart_puts("core dump: AMFI message not found\n");
+		return 0;
+	}
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1) {
+		gh_uart_puts("core dump: AMFI message reference not found\n");
+		return 0;
+	}
+	/*
+	 *	adrp	x0, <page>		; the message
+	 *	add	x0, x0, #<off>
+	 *	bl	printf
+	 *	mov	w0, #1			; "denied"
+	 */
+	at = ref + 12;
+	if (at + 4 > span ||
+	    (rd32(img + ref + 8) & 0xfc000000u) != 0x94000000u ||
+	    rd32(img + at) != 0x52800020u) {
+		gh_uart_puts("core dump: AMFI shape unexpected, left alone\n");
+		return 0;
+	}
+	wr32(img + at, ARM64_MOV_W0_0);
+	gh_loghex("AMFI core-dump policy allows dumps: ", 1);
+	return 1;
+}
+
+/*
  * Boot probes for the display swap path.
  *
  * The guest has a paravirtual display but never presents a frame.  The first
@@ -955,7 +1011,36 @@ static int patch_swap_probes(u8 *img, u64 span)
 	    0xa9074ff4u, 0xa9087bfdu, 0x910203fdu, 0xb4005581u,
 	    0xaa0103f4u, 0xaa0003f3u,
 	};
-	int applied = 0;
+	/* IOMobileFramebufferLegacy::create_default_fb_surface */
+	static const u32 create_default_fb[] = {
+	    0xd503245fu, 0xd503237fu, 0xd10183ffu, 0xa9025ff8u,
+	    0xa90357f6u, 0xa9044ff4u, 0xa9057bfdu, 0x910143fdu,
+	    0xaa0003f3u, 0xb95bf014u, 0xb95bf415u, 0x9104c000u,
+	    0x5280dc01u, 0x94002581u, 0x9109f268u, 0x92800009u,
+	    0xf9000109u, 0x91204260u, 0x9104c261u, 0x5280dc02u,
+	    0x9400259au, 0x52839808u, 0x8b080268u, 0x39400108u,
+	    0x360009a8u, 0x710002bfu, 0x7a401a84u, 0x54000940u,
+	    0x52800020u, 0x94002385u, 0xaa0003f7u, 0xf94da260u,
+	};
+	/* build_userspace_exit_reason */
+	static const u32 exit_reason[] = {
+	    0xd503237fu, 0xd101c3ffu, 0xa90267fau, 0xa9035ff8u,
+	    0xa90457f6u, 0xa9054ff4u, 0xa9067bfdu, 0x910183fdu,
+	    0xaa0503f7u, 0xaa0403f8u, 0xaa0303f5u, 0xaa0203f4u,
+	    0xaa0003f6u,
+	};
+/* threadsignal - delivers signals to threads, calls build_signal_reason for fatal signals */
+static const u32 threadsignal[] = {
+    0xd503237fu, 0xa9bc5ff8u, 0xa90157f6u, 0xa9024ff4u,
+    0xa9037bfdu, 0x9100c3fdu, 0xd2800008u, 0xd538d093u,
+    0xb944ea69u, 0xb00037f5u, 0xb94fe2aau, 0x9101600bu,
+    0xc8e87d69u, 0xaa0a0109u, 0xb5000149u, 0xb1162028u,
+    0x540002a0u, 0xb940f509u, 0xb940fd08u, 0xb945ac0au,
+    0x2a080148u, 0x0a020129u, 0x0a280134u, 0x1400000fu,
+    0xaa0003f4u, 0x91014000u, 0xaa0103f6u, 0xaa1303e1u,
+    0xaa0203f7u, 0xaa0803e2u, 0x52800003u, 0x97e96bb9u,
+};
+int applied = 0;
 
 	applied += patch_probe(img, span, "swap_submit", swap_submit,
 			       (u32)(sizeof(swap_submit) / 4), 0x28,
@@ -997,6 +1082,47 @@ static int patch_swap_probes(u8 *img, u64 span)
 			       pvg_start_hw_block,
 			       (u32)(sizeof(pvg_start_hw_block) / 4), 0x18,
 			       0xaa0003f4u, 0x4d0cu);
+	/*
+	 * Why does a process abort?  build_userspace_exit_reason() receives
+	 * the reason string of every abort_with_payload(); probe 27 prints it.
+	 */
+	applied += patch_probe(img, span, "build_userspace_exit_reason",
+			       exit_reason,
+			       (u32)(sizeof(exit_reason) / 4), 0x30,
+			       0xaa0003f6u, 0x4d1bu);
+/*
+ * threadsignal: delivers signals to threads. Probe 28 logs SIGABRT deliveries.
+ */
+applied += patch_probe(img, span, "threadsignal",
+			       threadsignal,
+			       (u32)(sizeof(threadsignal) / 4), 0x00,
+			       0xd503237fu, 0x4d1cu);
+	/*
+	 * The three create_default_fb_surface sites all anchor on the same
+	 * 32-instruction pattern, and the gate below rewrites a word *inside
+	 * it (+0x60).  Arm the two sites that live past the pattern first,
+	 * so it cannot make the anchor unfindable.
+	 *
+	 * After the gate: did the surface object and its memory region exist?
+	 */
+	applied += patch_probe(img, span, "create_default_fb_surface_obj",
+			       create_default_fb,
+			       (u32)(sizeof(create_default_fb) / 4), 0xbc,
+			       0xb40006d6u, 0x4d19u);
+	applied += patch_probe(img, span, "create_default_fb_region",
+			       create_default_fb,
+			       (u32)(sizeof(create_default_fb) / 4), 0x120,
+			       0xb4000280u, 0x4d1au);
+	/*
+	 * The gate itself: `tbz w8, #0` on this[0x1cc0] (function + 0x60).
+	 * The handler (lib.c, probe 24) logs the real gate inputs and, where
+	 * they are zero, supplies them; the cmp/ccmp/b.eq that follows then
+	 * sees non-zero width/height and the default framebuffer is built.
+	 */
+	applied += patch_probe(img, span, "create_default_fb_force",
+			       create_default_fb,
+			       (u32)(sizeof(create_default_fb) / 4), 0x60,
+			       0x360009a8u, 0x4d18u);
 
 	return applied;
 }
@@ -1048,6 +1174,9 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
 
 	/* Image4 ignition-blob sysctl (see above). */
 	applied += patch_apple_image4_ignition_sysctl(img, span);
+
+	/* AMFI's core-dump policy, answered "allow" (see above). */
+	applied += patch_amfi_core_dump(img, span, m);
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);

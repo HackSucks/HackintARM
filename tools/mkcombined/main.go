@@ -696,6 +696,8 @@ func main() {
 	dyldDir := flag.String("dyld", "", "host directory to install at System/Library/dyld")
 	var injects multiFlag
 	flag.Var(&injects, "inject", "hostfile:dstpath under the System volume root, repeatable")
+	var dataInjects multiFlag
+	flag.Var(&dataInjects, "data-inject", "hostfile:dstpath under the Data volume root, repeatable")
 	var prebootFiles multiFlag
 	flag.Var(&prebootFiles, "preboot-file", "hostfile:path under the Preboot per-install directory, repeatable")
 	var cryptexes multiFlag
@@ -810,6 +812,19 @@ func main() {
 		return
 	}
 
+	// The Data volume is only described by the installer template, so host
+	// files have to be grafted onto that tree before the volume is written.
+	dataVolume := dataRoot(w)
+	for _, spec := range dataInjects {
+		src, dst, ok := strings.Cut(spec, ":")
+		if !ok || src == "" || dst == "" {
+			fmt.Fprintf(os.Stderr, "bad -data-inject %q: want hostfile:dstpath\n", spec)
+			os.Exit(2)
+		}
+		must(installHostFile(dataVolume, dst, src))
+		fmt.Fprintf(os.Stderr, "injected %s at Data:%s\n", src, dst)
+	}
+
 	specs := []apfswrite.VolumeSpec{}
 	if *noExtra {
 		specs = append(specs, apfswrite.VolumeSpec{
@@ -818,7 +833,7 @@ func main() {
 	} else {
 		specs = append(specs,
 			apfswrite.VolumeSpec{Name: "Macintosh HD", UUID: volUUID, Role: apfs.VolumeRoleSystem, VolumeGroupID: group, Root: root},
-			apfswrite.VolumeSpec{Name: "Macintosh HD - Data", Role: apfs.VolumeRoleData, VolumeGroupID: group, Root: dataRoot(w)},
+			apfswrite.VolumeSpec{Name: "Macintosh HD - Data", Role: apfs.VolumeRoleData, VolumeGroupID: group, Root: dataVolume},
 			// The per-install directory under /System/Volumes/Preboot is
 			// named by the value iBoot puts in /chosen/boot-uuid, which is
 			// what libignition uses as the "volume group uuid": it opens
