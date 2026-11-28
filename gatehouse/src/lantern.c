@@ -332,12 +332,21 @@ static int iosfc_shadow_slot(u32 off)
 
 static volatile struct lantern_mailbox *mailbox;
 static int lantern_host_dead;
+static u32 lantern_rpc_count;
 
 /* A host that never comes up costs one boot delay, not a hang.  The first
  * wait is generous because the host may still be creating its Vulkan device;
  * later requests are local calls and should be immediate. */
 #define LANTERN_WAIT_FIRST_NS   (30ull * 1000 * 1000 * 1000)
-#define LANTERN_WAIT_NS         (2ull * 1000 * 1000 * 1000)
+/*
+ * Once the host has answered, a slow request is a busy host, not a dead one.
+ * The consumer is single-threaded and a doorbell can run work (first device
+ * or pipeline creation on a software Vulkan stack) well past the old 2 s
+ * limit.  Giving up then silently moves the guest onto the local register
+ * file for the rest of the boot: the GPU stops receiving anything and
+ * nothing is ever presented, which looks exactly like a driver bug.
+ */
+#define LANTERN_WAIT_NS         (120ull * 1000 * 1000 * 1000)
 
 static u64 lantern_counter(void)
 {
@@ -418,6 +427,8 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 	__asm__ volatile("dmb sy" ::: "memory");
 	*out = mailbox->result;
 	__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY, __ATOMIC_RELEASE);
+	if (++lantern_rpc_count == 1)
+		gh_log("lantern: host answered its first request\n");
 	return 0;
 
 lost:
@@ -427,7 +438,9 @@ lost:
 	 * the transport for the rest of the boot is the only safe outcome.
 	 */
 	lantern_host_dead = 1;
-	gh_log("lantern: host stopped answering, using the register file\n");
+	gh_loghex("lantern: host stopped answering after rpcs: ", lantern_rpc_count);
+	gh_loghex("lantern: stuck at offset                    : ", offset);
+	gh_log("lantern: using the register file for the rest of the boot\n");
 	return -1;
 }
 
@@ -471,12 +484,17 @@ void gh_lantern_deliver_irqs(void)
 
 	if (!mailbox || lantern_host_dead)
 		return;
-	__asm__ volatile("dmb sy" ::: "memory");
-	pending = mailbox->irq_pending;
+	/*
+	 * Take the pending bits with one atomic exchange.  The host sets bits
+	 * from its own thread with fetch_or; a separate load followed by a
+	 * store of zero loses any bit the host sets in between, and a lost
+	 * stamp/display interrupt is a guest that waits for a completion that
+	 * was already delivered to nobody.
+	 */
+	pending = __atomic_exchange_n(&mailbox->irq_pending, 0u,
+	    __ATOMIC_ACQ_REL);
 	if (!pending)
 		return;
-	mailbox->irq_pending = 0;
-	__asm__ volatile("dmb sy" ::: "memory");
 	for (id = 0; id < 2; id++) {
 		u32 irq = gh_lantern_irq(id ? GH_LANTERN_IOSFC : GH_LANTERN_GFX);
 

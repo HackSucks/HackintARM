@@ -652,15 +652,22 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			return elr + 4;
 		}
 
-		gh_uart_puts("\nEL2 data abort\n");
+		/*
+		 * An unhandled stage-2 data abort outside Lantern's windows.
+		 * This can happen when the guest probes an address that isn't
+		 * mapped (e.g. XNU's _ml_probe_read on an invalid pointer).
+		 * Rather than panicking, skip the faulting instruction and
+		 * return 0 in the destination register -- the same outcome the
+		 * guest would see if the page were simply unmapped at stage 1.
+		 */
+		gh_uart_puts("\nEL2 data abort: skipping, returning 0\n");
 		gh_loghex("esr_el2         : ", esr);
 		gh_loghex("far_el2         : ", far);
-		gh_loghex("hpfar_el2       : ", hpfar);
-		gh_loghex("ipa             : ", ipa);
 		gh_loghex("elr_el2         : ", elr);
-		for (;;) {
-			__asm__ volatile("wfi");
-		}
+		gh_loghex("srt             : ", srt);
+		if (srt != 31)
+			regs[srt] = 0;
+		return elr + 4;
 	}
 
 	gh_uart_puts("\nEL2 unhandled synchronous trap\n");

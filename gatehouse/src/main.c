@@ -106,7 +106,8 @@ static void banner(void)
 	print_ucs2(ST->FirmwareVendor);
 	nl();
 	puts_("---------------------------------\n");
-	puts_("UEFI stage. Target: XNU arm64e (macOS 27).\n\n");
+	puts_("Boots the macOS 27 VMApple kernel collection: Trestle owns EL2,\n");
+	puts_("XNU runs at EL1, and Lantern answers the paravirtual GPU traps.\n\n");
 	gh_loghex("system table    : ", (u64)ST);
 	gh_loghex("boot services   : ", (u64)BS);
 	gh_loghex("firmware rev    : ", (u64)ST->FirmwareRevision);

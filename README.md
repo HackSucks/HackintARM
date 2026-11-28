@@ -7,9 +7,13 @@ never blessed: no QEMU `vmapple` machine model, no proprietary Apple hypervisor,
 and eventually no emulator at all.
 
 Today the macOS 27 "Golden Gate" VMApple kernel collection boots through
-Gatehouse to `launchd` and a partial userland under QEMU `virt`. The frontier is
-graphics: the machine has no display device, so the window server and the
-services that depend on it cannot stay alive.
+Gatehouse — with Trestle at EL2 — to `launchd`, `loginwindow` and a running
+`WindowServer` under QEMU `virt`. Lantern's paravirtual GPU and IOSurface
+devices are live: the guest's drivers start, the host services the FIFO ring
+and delivers interrupts, and the guest creates its display. The frontier is the
+first composited frame: `WindowServer` starts and then aborts itself before it
+touches the GPU. See [`docs/bringup.md`](docs/bringup.md) for the current
+evidence and the exact wall.
 
 ---
 
@@ -23,21 +27,29 @@ services that depend on it cannot stay alive.
 | IOKit matching, BSD init, MACF/AMFI | done |
 | Storage transport and APFS root mount | done |
 | `launchd`, mount phases, multi-user daemons | done |
-| Graphical userland | **blocked on a display device** |
+| EL2 / stage 2 / Lantern MMIO and FIFO | done |
+| Guest GPU and IOSurface drivers start | done |
+| Guest display created; `loginwindow` lives | done |
+| `WindowServer` startup | **in progress — self-aborts before GPU** |
+| First composited frame (present) | pending |
 | Bare-metal AArch64 | after the QEMU `virt` target is complete |
 
-The newest boot (`build/boot81.log`) reaches "Early boot complete. Continuing
-system boot" and starts `loginwindow`, `WindowServer`, `opendirectoryd`,
-`mDNSResponder`, `storagekitd`, `distnoted`, `PerfPowerService` and the rest of
-the launchd job set. There is no kernel panic. `WindowServer`, `loginwindow`
-and `timed` crash-loop ("Too many corpses being created") because there is no
-GPU/display for them to bind to, and `ReportCrashService` cannot start either,
-so the crashes leave no `.ips` reports.
+The current image reaches "Early boot complete. Continuing system boot", exits
+launchd's bootstrap mode, and runs the daemon set including `loginwindow` and
+`WindowServer`. The kernel does not panic. `WindowServer` starts, runs for about
+70 seconds, and exits with SIGABRT sent by itself, without issuing a single GPU
+command (`lantern-host` stays at `requests=53 guest=0 linked=0`). That is the
+one remaining wall; everything below it — the EL2 trap path, the FIFO, the
+display page, the GPU and IOSurface drivers — is proven. The working record,
+including what has been ruled out and the in-guest diagnostic channel, is
+[`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
-[`gatehouse/src/patch.c`](gatehouse/src/patch.c). Each one is documented,
-byte-verified against the staged copy, and applied only at load time; the
-pristine image in `kernel/` is never modified.
+[`gatehouse/src/patch.c`](gatehouse/src/patch.c) (in-memory fixups applied at
+load) and [`tools/patch_kernel.py`](tools/patch_kernel.py) (the six Apple
+implementation-defined system-register reads in the staged binary). Each one is
+documented and byte-verified; the pristine image in `kernel/` is never
+modified.
 
 ### Milestones
 
@@ -47,7 +59,10 @@ pristine image in `kernel/` is never modified.
 - [x] Full IOKit matching phase and BSD init
 - [x] Root transport starts, APFS root volume mounts
 - [x] `launchd` runs, mount phases complete, userland daemons start
-- [ ] A display/GPU device the guest can bind
+- [x] EL2, stage 2 and the Lantern MMIO/FIFO path
+- [x] Guest GPU + IOSurface drivers start; display page created
+- [x] `loginwindow` survives
+- [ ] `WindowServer` survives and submits its first frame
 - [ ] A usable desktop
 - [ ] Trestle on the boot path instead of QEMU's machine
 - [ ] Real hardware
@@ -61,7 +76,7 @@ HackintARM is an umbrella project. All three parts are bridge-themed.
 | Sub-project | Role | Code |
 |---|---|---|
 | **Gatehouse** | The freestanding UEFI bootloader. Loads the kernel collection, builds the Apple Device Tree (ADT), supplies NVRAM, the trust cache and boot arguments, and jumps to XNU. Portable: the only board-specific input is the ADT description. | [`gatehouse/`](gatehouse/) |
-| **Trestle** | The platform layer. Provides the AVP devices and services macOS expects — device tree, NVRAM, RTC, panic log, PCIe, and (soon) the graphics devices — on machines that do not implement Apple's paravirtual interfaces. | [`trestle/`](trestle/) |
+| **Trestle** | The platform layer at EL2. Provides the AVP devices and services macOS expects — device tree, NVRAM, RTC, panic log, PCIe, stage 2, and the trapped paravirtual GPU/IOSurface windows — on machines that do not implement Apple's paravirtual interfaces. | [`trestle/`](trestle/) |
 | **Lantern** | The paravirtual GPU. Speaks VMApple's graphics protocol to the guest and translates it to a real GPU: Vulkan first, bare-metal GPU backends later. | [`docs/lantern.md`](docs/lantern.md) |
 
 Trestle is designed to be machine-portable: device models never hard-code an
@@ -119,34 +134,46 @@ compatibility work happens in Gatehouse at load time, not in Apple's binaries.
 ## Bring-up machine
 
 The current target is QEMU `virt` on an x86-64 host, using TCG (software CPU)
-so that no Apple hardware is required to develop:
+so that no Apple hardware is required to develop.
+
+The Lantern path uses [`boot_lantern.sh`](boot_lantern.sh), which stages the
+ESP, backs guest RAM with a shared file, starts the `lantern-host` consumer and
+boots QEMU with `-M virt,virtualization=on`. **`virtualization=on` is
+mandatory**: without it Gatehouse runs at EL1, stage 2 is never installed, the
+Lantern windows are not trapped, and the guest's first GPU access aborts.
 
 ```sh
-# Kernel collection at kernel/kernelcache.release.vma2.kc
-./qemu/run.sh
+ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
 ```
 
-Useful knobs (see the header of [`qemu/run.sh`](qemu/run.sh)):
+The older [`qemu/run.sh`](qemu/run.sh) remains for non-Lantern boots and for
+its GDB helpers.
+
+Useful variables (see the headers of the scripts):
 
 | Variable | Meaning |
 |---|---|
-| `KERNEL=` | kernel collection to boot |
 | `ROOTIMG=`, `ROOTFMT=` | root disk and its format (`raw` or `qcow2`) |
-| `ISCIMG=`, `ISCFMT=` | auxiliary storage (iSC/xART container) |
-| `TRUSTCACHE=` | static trust cache |
-| `RAMDISK=`, `RAMDISKTC=` | restore ramdisk and its trust cache |
-| `BOOTARGS=` | extra kernel arguments (inert unless set) |
-| `INIT=`, `INITARG=` | PID 1 override for bring-up |
-| `MEM=`, `CPU=` | guest RAM and CPU model |
+| `MEM=` | guest RAM (the Lantern shared file is the same size) |
+| `TAG=` | names the run's logs under `build/run/` |
+| `MON=` | QEMU monitor socket |
+| `KERNEL=` | kernel collection to boot (`qemu/run.sh`) |
+| `ISCIMG=`, `ISCFMT=` | auxiliary storage, iSC/xART container (`qemu/run.sh`) |
+| `TRUSTCACHE=` | static trust cache (`qemu/run.sh`) |
+| `RAMDISK=`, `RAMDISKTC=` | restore ramdisk and its trust cache (`qemu/run.sh`) |
+| `BOOTARGS=` | extra kernel arguments (`qemu/run.sh`) |
+| `INIT=`, `INITARG=` | PID 1 override for bring-up (`qemu/run.sh`) |
+| `CPU=` | guest CPU model (`qemu/run.sh`) |
 
-The launcher builds Gatehouse, regenerates the ADT, stages an EFI System
+`qemu/run.sh` builds Gatehouse, regenerates the ADT, stages an EFI System
 Partition in `build/esp`, and starts QEMU with AAVMF, GICv3 and a GDB stub on
-`:1234` (opt-in with `GDB=1`).
+`:1234` (opt-in with `GDB=1`). `boot_lantern.sh` uses the same `build/esp` but
+adds the shared RAM object, the host consumer and the Lantern machine flags.
 
-When `/mnt/windows2/combined2.qcow2` exists, the launcher uses it as the
-read-write root disk by default. It is an overlay over `combined2.img`, which
-keeps guest writes out of the base disk. `ROOTIMG`, `ROOTFMT` and `ROOTIMG_RO`
-can select another image or access mode.
+Root images are assembled by `tools/mkcombined`; the current bring-up images are
+40 GB containers with the decrypted dyld shared cache and the transplanted
+`libLaunchServicesSupport.dylib`. A writable, non-full APFS container matters:
+the smaller images hit APFS checkpoint `ENOSPC` under TCG.
 
 The QEMU `virt` machine is a development vehicle, not the destination. Once
 Lantern and the remaining devices work there, only the machine description and
@@ -211,8 +238,9 @@ qemu/               run.sh and GDB helpers for the QEMU virt target
 kernel/             extracted Apple images (not in git)
 ```
 
-New code for the GPU front-end will live under `lantern/` (device front-end,
-QEMU integration, Trestle device model, platform backends).
+The GPU front-end lives under `lantern/`: the reims-vgpu host consumer, the
+shared-RAM QEMU adapter and the device front-end. `gatehouse/src/lantern.c` is
+the EL2 side that traps the two windows and forwards them to the host.
 
 ---
 
@@ -220,7 +248,8 @@ QEMU integration, Trestle device model, platform backends).
 
 - [`docs/lantern.md`](docs/lantern.md) — Lantern architecture, PVG device
   contract, and bring-up phases
-- [`docs/bringup.md`](docs/bringup.md) — the detailed boot narrative
+- [`docs/bringup.md`](docs/bringup.md) — current boot status, the
+  WindowServer wall, and how to diagnose it in the guest
 - [`docs/ipsw.md`](docs/ipsw.md) — the restore image and its contents
 - [`trestle/docs/design.md`](trestle/docs/design.md) — Trestle's device-model
   architecture

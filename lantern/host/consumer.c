@@ -84,6 +84,8 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	uint32_t last_fifo_read = UINT32_MAX;
 	uint64_t last_guest_presents = 0;
 	time_t last_present_poll = 0;
+	time_t last_status = 0;
+	unsigned long requests = 0;
 	int result = 1;
 
 	if (!transport || !transport->mailbox || !transport->memory_map ||
@@ -171,6 +173,10 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 			uint64_t result_value = 0;
 			uint32_t device = mailbox->device;
 			uint32_t write = mailbox->write;
+			struct timespec t0, t1;
+
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			requests++;
 
 			if (device == LANTERN_DEVICE_GFX) {
 				if (write) {
@@ -228,34 +234,55 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 			} else {
 				fprintf(stderr, "lantern-host: invalid device %u\n", device);
 			}
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			{
+				long ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+					  (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+				/* The guest used to abandon the host after 2 s. */
+				if (ms >= 250)
+					fprintf(stderr,
+						"lantern-host: SLOW %s %s off %#llx took %ld ms\n",
+						device == LANTERN_DEVICE_GFX ? "gfx" : "ios",
+						write ? "wr" : "rd",
+						(unsigned long long)offset, ms);
+			}
 			mailbox->result = result_value;
 			__atomic_store_n(&mailbox->state, LANTERN_REQ_DONE,
 					 __ATOMIC_RELEASE);
 		} else {
 			/*
-			 * The guest's presents only reach this process through
-			 * the FIFO, so a change here is the one signal that
-			 * something on the guest actually drew a frame.
+			 * 1 Hz status.  guest = the guest's presents, host =
+			 * the host's encodes of a new frame.  By the library's
+			 * own accounting host can lead guest by at most one, so
+			 * the pair says which side of the present is missing.
+			 * "linked" is false until the guest has linked the
+			 * display (its cursor reads 65535,65535 before that).
 			 */
-			if (display) {
-				struct timespec now;
+			struct timespec now;
 
-				clock_gettime(CLOCK_MONOTONIC, &now);
-				if (now.tv_sec != last_present_poll) {
-					uint64_t guest_presents = 0;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (now.tv_sec != last_status) {
+				uint64_t g = 0, h = 0;
+				int linked = 0;
 
-					rvg_display_present_counts(
-						display, &guest_presents, NULL);
-					if (guest_presents != last_guest_presents) {
-						last_guest_presents = guest_presents;
-						fprintf(stderr,
-							"lantern-host: guest presents = %"
-							PRIu64 "\n",
-							guest_presents);
-					}
-					last_present_poll = now.tv_sec;
+				last_status = now.tv_sec;
+				if (display) {
+					RvgDisplayCoord c;
+
+					rvg_display_present_counts(display, &g, &h);
+					c = rvg_display_cursor_position(display);
+					linked = !(c.x == 65535 && c.y == 65535);
 				}
+				if (g != last_guest_presents || (now.tv_sec % 10) == 0)
+					fprintf(stderr,
+						"lantern-host: status requests=%lu guest=%" PRIu64
+						" host=%" PRIu64 " linked=%d irq(gfx=%lu ios=%lu)\n",
+						requests, g, h, linked,
+						irq_raised[LANTERN_DEVICE_GFX],
+						irq_raised[LANTERN_DEVICE_IOSFC]);
+				last_guest_presents = g;
 			}
+			(void)last_present_poll;
 			nanosleep(&pause, NULL);
 		}
 	}

@@ -789,11 +789,15 @@ func main() {
 	}
 	// Preboot cryptex1/current holds the graftable os.dmg/app.dmg images
 	// together with their IMG4 root-hash seals and trust caches.  libignition
-	// opens cryptex1/current during early boot and grafts what it finds there;
-	// an empty directory is why the VM so far booted with /System/Cryptexes
-	// dangling and a system volume that is missing the cryptex overlay.
+	// opens cryptex1/current during early boot and grafts what it finds there.
+	//
+	// An *empty* `current` is worse than none: libignition opens it, finds the
+	// required objects missing, and fails hard enough that launchd exits before
+	// dyld loads the shared cache (initproc "subcode 0xb").  With no `current`
+	// dir the open fails and the graft is skipped, so the boot continues.  Only
+	// create it when cryptex preboot files are actually installed under it.
 	prebootRoot := &apfswrite.Entry{Children: []*apfswrite.Entry{
-		dirEntry("boot"), dirEntry("cryptex1", dirEntry("current")), dirEntry("restore"),
+		dirEntry("boot"), dirEntry("cryptex1"), dirEntry("restore"),
 	}}
 	for _, spec := range prebootFiles {
 		src, dst, ok := strings.Cut(spec, ":")

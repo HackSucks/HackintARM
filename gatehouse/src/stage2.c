@@ -289,4 +289,7 @@ void gh_stage2_init(void)
 	gh_loghex("stage 2 ram top : ", top);
 	gh_loghex("stage 2 window  : ", gh_lantern_window_base(GH_LANTERN_GFX));
 	gh_loghex("stage 2 window  : ", gh_lantern_window_base(GH_LANTERN_IOSFC));
+	/* XNU reinitialises the PL011 immediately after the eret and would drop
+	 * whatever is still in our TX FIFO; drain it before handing over. */
+	gh_uart_init();
 }

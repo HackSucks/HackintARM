@@ -455,7 +455,7 @@ CHOSEN_FIRMWARE_PROPERTIES = [
     ("cs-system-policy", s("default")),
     ("system-trusted", u32(0)),
     ("display-rotation", u32(0)),
-    ("amfi-allows-trust-cache-load", u32(0)),
+    ("amfi-allows-trust-cache-load", u32(1)),
     ("coverglass-color", s("syscfg/CLCG")),
     ("sidp-rom-manifest-hash", bytes(48)),
     ("sepfw-load-at-boot", u32(0)),

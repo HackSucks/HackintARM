@@ -1,0 +1,73 @@
+#!/bin/bash
+# Lantern bring-up harness.  Boots the ESP through EDK2 into Gatehouse/XNU with
+# the reims-vgpu host consumer attached.
+#
+# Environment:
+#   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
+#   ROOTFMT   qcow2|raw (default qcow2)
+#   MEM       guest RAM (default 3G)
+#   MON       QEMU monitor socket (default /tmp/qmon.sock)
+#   TAG       log tag (default timestamp)
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
+ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
+ROOTFMT=${ROOTFMT:-raw}
+MEM=${MEM:-3G}
+MON=${MON:-/tmp/qmon.sock}
+TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
+
+mkdir -p build/run
+QLOG=build/run/qemu-$TAG.log
+LLOG=build/run/lantern-$TAG.log
+SLOG=build/run/serial-$TAG.log
+ln -sf "qemu-$TAG.log" build/run/qemu-latest.log
+ln -sf "lantern-$TAG.log" build/run/lantern-latest.log
+ln -sf "serial-$TAG.log" build/run/serial-latest.log
+
+# Exact-name matches only: never match a shell whose command line merely
+# mentions these names, and never touch the x86-64 guest.
+pkill -9 -x lantern-host 2>/dev/null || true
+pkill -9 -x qemu-system-aarch64 2>/dev/null || true
+sleep 1
+
+SHM_FILE=/tmp/lantern.shm
+rm -f "$SHM_FILE"
+truncate -s "$MEM" "$SHM_FILE"
+
+echo "Starting lantern-host (log: $LLOG)"
+export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
+$ROOT/lantern/host/lantern-host "$SHM_FILE" \
+	>"$LLOG" 2>&1 &
+LANTERN_PID=$!
+
+sleep 2
+
+echo "Starting QEMU (log: $QLOG, root: $ROOTIMG, fmt: $ROOTFMT)"
+export QEMU_AUDIO_DRV=none
+rm -f "$MON"
+qemu-system-aarch64 \
+	-accel "tcg,thread=multi,tb-size=1024" \
+	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,highmem=off,memory-backend=lantern_ram" \
+	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
+	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
+	-m "$MEM" \
+	-smp 1 \
+	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
+	-drive if=none,id=hd0,format=raw,file=$ROOT/build/esp.img \
+	-device virtio-blk-pci,drive=hd0,disable-legacy=on \
+	-drive if=none,id=rootvol,format="$ROOTFMT",file="$ROOTIMG",cache=unsafe \
+	-device virtio-blk-pci,drive=rootvol,disable-legacy=on \
+	-display none \
+	-serial file:"$SLOG" \
+	-d guest_errors -D "build/run/guest-$TAG.log" \
+	-monitor "unix:$MON,server,nowait" \
+	>"$QLOG" 2>&1 &
+
+QPID=$!
+echo "QEMU pid $QPID, lantern-host pid $LANTERN_PID"
+echo "$QPID" > build/run/qemu.pid
+echo "$LANTERN_PID" > build/run/lantern.pid
+wait $QPID
