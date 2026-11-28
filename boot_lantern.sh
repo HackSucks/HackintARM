@@ -30,7 +30,7 @@ ln -sf "serial-$TAG.log" build/run/serial-latest.log
 # Exact-name matches only: never match a shell whose command line merely
 # mentions these names, and never touch the x86-64 guest.
 pkill -9 -x lantern-host 2>/dev/null || true
-pkill -9 -x qemu-system-aarch64 2>/dev/null || true
+pkill -9 -x qemu-system-aar 2>/dev/null || true
 sleep 1
 
 SHM_FILE=/tmp/lantern.shm
@@ -48,6 +48,12 @@ sleep 2
 echo "Starting QEMU (log: $QLOG, root: $ROOTIMG, fmt: $ROOTFMT)"
 export QEMU_AUDIO_DRV=none
 rm -f "$MON"
+if [ -n "${SER_SOCK:-}" ]; then
+	rm -f "$SER_SOCK"
+	SERIAL_ARGS=(-serial "unix:$SER_SOCK,server=on,wait=off,logfile=$SLOG")
+else
+	SERIAL_ARGS=(-serial "file:$SLOG")
+fi
 qemu-system-aarch64 \
 	-accel "tcg,thread=multi,tb-size=1024" \
 	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,highmem=off,memory-backend=lantern_ram" \
@@ -61,7 +67,7 @@ qemu-system-aarch64 \
 	-drive if=none,id=rootvol,format="$ROOTFMT",file="$ROOTIMG",cache=unsafe \
 	-device virtio-blk-pci,drive=rootvol,disable-legacy=on \
 	-display none \
-	-serial file:"$SLOG" \
+	"${SERIAL_ARGS[@]}" \
 	-d guest_errors -D "build/run/guest-$TAG.log" \
 	-monitor "unix:$MON,server,nowait" \
 	>"$QLOG" 2>&1 &
