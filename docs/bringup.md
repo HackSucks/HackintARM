@@ -60,9 +60,15 @@ consumer). It boots `build/esp.img` through EDK2, with guest RAM in
   state 2).
 - `AppleParavirtGPU` registers, `WindowServer` gets a Metal device and stays
   running, the display links (`linked=1`), and the guest presents frames
-  (`status requests=124 guest=2 host=1 linked=1`).
+  (`status requests=122 guest=3 host=3 linked=1`).
 - No kernel panic. Stage 2 is up (the boot log carries
   `stage 2 …`, `stage 2 window : 0xb000000/0xb010000`).
+
+**SMP works.** With `-smp 2`, both vCPUs reach EL1 and run XNU. The boot's
+`dlil_init` wait — which deadlocked every earlier SMP attempt — now completes:
+"All the created dlil kernel threads have been scheduled at least once."
+Gatehouse owns CPU bring-up because the platform's PSCI conduit is SMC and an
+SMC at EL2 is UNDEFINED; see "SMP" below.
 
 **Userspace boots.** `launchd` reaches "Early boot complete. Continuing system
 boot", exits bootstrap mode, and spawns the full daemon set.
@@ -132,17 +138,50 @@ older 28 GB image hit APFS checkpoint `ENOSPC` under TCG.
 
 ---
 
+## SMP
+
+XNU starts secondaries with PSCI `CPU_ON`, called with `HVC`, which traps to
+Trestle. Trestle cannot just re-issue it: the machine is booted with the
+virtualization extensions, so its PSCI conduit is `SMC` (it expects the
+hypervisor to forward `SMC` to its fake EL3), and an `SMC` executed at EL2 is
+UNDEFINED. The platform also starts a PSCI target at EL2, while XNU's entry is
+EL1 code.
+
+So Gatehouse brings the secondaries up itself, once, during the handoff, while
+it still owns EL1 and the EL1 MMU is off. `gh_el1_smc` eret's to a bare EL1
+stub that issues the `SMC` and traps back to EL2 with `hvc #0x4e00`;
+`gh_psci_bringup_secondaries` does that for every CPU the machine description
+names, entering `gh_secondary_park`, which installs the boot CPU's EL2 world and
+waits on a release latch. When XNU later calls `CPU_ON`, `gh_psci` records the
+EL1 entry and releases the parked CPU.
+
+The ADT must mark `cpu0` `"running"` and every other CPU `"waiting"`, exactly
+as iBoot's tree does. Marking a secondary `"running"` makes XNU count it but
+never issue `CPU_ON`, so `dlil_init` waits forever for a thread that can never
+be scheduled.
+
+The PAC key copy reads APIA/APIB in `C2_C1_0..3`, APDA/APDB in `C2_C2_0..3`
+and APGA in `C2_C3_0..1`. The naive `C2_C1_0..C2_C5_1` enumeration reaches
+UNALLOCATED registers (`C2_C4_*`, `C2_C5_*`) and takes an undefined-instruction
+exception at EL2.
+
+---
+
 ## The current wall: the OOBE does not draw
 
 The GPU, display and window server are up. The wall that remains is visible on
 the screen: the guest presents a black frame, the pointer is live, and the
 first-boot Setup Assistant (OOBE) never draws.
 
-At the milestone boot the host reported `requests=124 guest=2 host=1 linked=1`;
-`WindowServer[128]` stayed running (it initialised
-`com.apple.MTLCompilerService`), `loginwindow[130]` was running, and there was
-no panic. So the display links and the guest submits frames; there are just two
-of them, and they are black.
+With SMP the milestone is slightly further along: `requests=122 guest=3
+host=3 linked=1`, `WindowServer[139]` and `loginwindow[132]` are both running,
+and there is no panic. The guest still presents only three frames, and they are
+black. QEMU sits at ~190% CPU with both vCPUs in the scheduler, so the guest is
+not idle: something in the UI stack is thrashing rather than compositing.
+`InstallerProgress[92]` repeatedly fails to reach `com.apple.dock.server`,
+`com.apple.windowmanager.server`, `com.apple.MenuBarAgent.systemservices` and
+`com.apple.tccd`, and `WindowServer`'s `com.apple.CARenderServer` activation
+warns "Operation already in progress" — the UI session never assembles.
 
 What is not established:
 
@@ -151,8 +190,8 @@ What is not established:
 - whether the black frame is the login background (expected before a session)
   or a present-path problem (the cursor is an overlay and does not prove
   composited content);
-- how much is simply TCG speed (one vCPU, `-smp 1`) versus a missing userspace
-  dependency in the cryptex-less image.
+- how much is simply TCG speed (two vCPUs, still slow) versus a missing
+  userspace dependency in the cryptex-less image.
 
 ### The next diagnosis
 
@@ -163,8 +202,8 @@ What is not established:
    blocked on.
 3. If both are idle, click into the window (it captures pointer/key input) and
    see whether a click causes another present.
-4. If TCG speed is the limit, the levers are real SMP (`PSCI CPU_ON` is still
-   unimplemented, so `-smp 1`) and a larger VRAM carveout.
+4. The SMP lever is now in place (`-smp 2`); the remaining levers are a fresh
+   unified-log capture and a larger VRAM carveout.
 
 ### How to see inside the guest
 

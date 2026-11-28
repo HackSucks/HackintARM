@@ -27,7 +27,9 @@ The path below is implemented and exercised on QEMU `virt`:
   the guest creates the display shared-state page (`guest display on port 0
   created` on the host).
 - `AppleParavirtGPU` registers, `WindowServer` starts with a Metal device, the
-  display links, and the guest presents frames.
+  display links, and the guest presents frames. With `-smp 2` both CPUs run
+  XNU; Gatehouse owns PSCI CPU bring-up because the platform's conduit is SMC
+  and SMC at EL2 is UNDEFINED (see [`bringup.md`](bringup.md)).
 - The frontier is the first-boot Setup Assistant (OOBE): it does not draw yet
   (black frame, live cursor). See [`bringup.md`](bringup.md).
 

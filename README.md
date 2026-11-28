@@ -7,13 +7,13 @@ never blessed: no QEMU `vmapple` machine model, no proprietary Apple hypervisor,
 and eventually no emulator at all.
 
 Today the macOS 27 "Golden Gate" VMApple kernel collection boots through
-Gatehouse — with Trestle at EL2 — to `launchd`, `loginwindow` and a running
-`WindowServer`, and **macOS presents through Lantern**: the paravirtual GPU
-registers, the display links, and the guest submits frames. The remaining
-frontier is the first-boot Setup Assistant (OOBE), which does not draw yet —
-the window stays black while the pointer is live. See
-[`docs/bringup.md`](docs/bringup.md) for the evidence and the `/vram` carveout
-that unblocked the GPU.
+Gatehouse — Trestle at EL2, XNU at EL1 — with **working SMP**, to `launchd`,
+`loginwindow` and a running `WindowServer`, and **macOS presents through
+Lantern**: the paravirtual GPU registers, the display links, and the guest
+submits frames. The remaining frontier is the first-boot Setup Assistant
+(OOBE), which does not draw yet — the window stays black while the pointer is
+live. See [`docs/bringup.md`](docs/bringup.md) for the evidence, the SMP
+bring-up, and the `/vram` carveout that unblocked the GPU.
 
 ---
 
@@ -28,6 +28,7 @@ that unblocked the GPU.
 | Storage transport and APFS root mount | done |
 | `launchd`, mount phases, multi-user daemons | done |
 | EL2 / stage 2 / Lantern MMIO and FIFO | done |
+| SMP (PSCI `CPU_ON` through Gatehouse) | done |
 | Guest GPU and IOSurface drivers start | done |
 | Guest display created; `loginwindow` lives | done |
 | `WindowServer` starts with a Metal device | done |
@@ -38,14 +39,16 @@ that unblocked the GPU.
 
 The current image reaches "Early boot complete. Continuing system boot", exits
 launchd's bootstrap mode, and runs the daemon set including `loginwindow` and
-`WindowServer`. The kernel does not panic. At the milestone boot the host
-reported `requests=124 guest=2 host=1 linked=1`: `AppleParavirtGPU` registered,
+`WindowServer`. With `-smp 2` both vCPUs run XNU, and the boot's `dlil_init`
+barrier completes. The kernel does not panic. At the milestone boot the host
+reported `requests=122 guest=3 host=3 linked=1`: `AppleParavirtGPU` registered,
 `WindowServer` created a Metal device (`com.apple.MTLCompilerService`) and
-stayed running, the display linked, and the guest presented two frames. The
-window is black and the pointer is live, and the first-boot Setup Assistant
-has not drawn — that is the remaining wall. The working record, the `/vram`
-carveout, and the in-guest diagnostic channel are in
-[`docs/bringup.md`](docs/bringup.md).
+stayed running, the display linked, and the guest presented three frames. The
+window is black and the pointer is live; the unified log still needs a capture
+to say why the UI session never assembles (the UI daemons are not found and
+`CARenderServer` activation warns "already in progress"). The working record,
+the SMP design, the `/vram` carveout, and the in-guest diagnostic channel are
+in [`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
 [`gatehouse/src/patch.c`](gatehouse/src/patch.c) (in-memory fixups applied at
