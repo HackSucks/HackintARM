@@ -212,6 +212,30 @@ misrouted *GPUs* (NVIDIA RTX with no Metal driver, Intel UHD sending video to a
 dead port). Ours is not that: the paravirtual display links, sets 1920x1080 and
 completes three presents, so the cause is different.
 
+### First boot and the console session
+
+The guest's own unified log (read host-side from the Data volume's
+`Persist/*.tracev3` + `uuidtext`) shows the system in a first-boot
+erase-install: ACM logs `eraseInstall=YES`, `deviceLockState=LOCKED`,
+`consoleState=0x0`, and `consoleUsersPropertyObject = 0x0`.  `Installer
+Progress` becomes the front app but never creates a CoreAnimation window, and
+`loginwindow` is alive but sleeping (`Ss`) and creates no window either.
+WindowServer is alive and idle (0% CPU).  No console/graphics session is ever
+created, and WindowServer's IOMFB `relbuf`/ICC calls (and ACM client
+notifications) return `kIOReturnUnsupported` (`0xE00002C7`).
+
+Tried, with no change:
+
+- killing `Installer Progress` (it does not hand the display to `loginwindow`);
+- overlaying the SystemOS cryptex (`mkcombined -cryptex`, 8093 entries);
+- `.AppleSetupDone` (`mkcombined -data-inject`; that boot stalled before the
+  display was initialised).
+
+In-guest stack capture is unreliable here: `sample`, `top` and `spindump`
+intermittently hang (`spindump` reaches "processing symbols..." and stalls),
+and while a raw kcdata stackshot `.buf` is written, there is no in-tree
+host-side parser for it.
+
 ### The next diagnosis
 
 1. Rebuild with `mkcombined -data-inject` to install `/var/db/.AppleSetupDone`
