@@ -13,6 +13,28 @@ it is known, how Lantern fits QEMU `virt` and Trestle, and the bring-up phases.
 
 ---
 
+## Status (2026-11)
+
+The path below is implemented and exercised on QEMU `virt`:
+
+- Gatehouse runs Trestle at EL2 and leaves stage-2 holes at the two windows
+  (`0x0b000000`, `0x0b010000`); every guest access traps.
+- [`lantern/host/consumer.c`](../lantern/host/consumer.c) is the host
+  transport. It forwards each MMIO access into reims-vgpu; the core owns the
+  root FIFO, doorbell, tasks, resources and display state. `FIFO_READ`
+  advances as the guest writes commands, and interrupts are delivered.
+- The guest's `AppleParavirtGPU` and `AppleParavirtIOSurface` kexts start, and
+  the guest creates the display shared-state page (`guest display on port 0
+  created` on the host).
+- The frontier is `WindowServer`: it starts and then aborts itself before it
+  issues a GPU command. See [`bringup.md`](bringup.md) for the evidence and
+  the diagnostic channel.
+
+The phase text in section 8 is the original plan and is kept for the record;
+where it says the FIFO has no consumer, that is no longer true.
+
+---
+
 ## 1. The problem
 
 On Apple Silicon, Virtualization.framework puts two paravirtual devices in front
