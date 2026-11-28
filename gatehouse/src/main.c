@@ -1164,6 +1164,7 @@ static int load_and_jump(void)
 
 			if (ncpu < 1)
 				ncpu = 1;
+			gh_secondary_count = (u32)ncpu;
 			cmdline[cn++] = ' ';
 			cmdline[cn++] = 'c';
 			cmdline[cn++] = 'p';

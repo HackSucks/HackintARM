@@ -162,6 +162,14 @@ gh_jump_to_kernel:
 	 */
 	bl	gh_stage2_init
 
+	/*
+	 * Power the secondaries on and park them at EL2.  The platform's PSCI
+	 * is an SMC and an SMC at EL2 is UNDEFINED, so this has to happen here,
+	 * while the EL1 MMU is off and EL1 is still ours; the parked CPU is
+	 * released later, when XNU calls CPU_ON.
+	 */
+	bl	gh_psci_bringup_secondaries
+
 	adr	x6, .Lenter
 	msr	elr_el2, x6
 	mov	x6, #0x3c5		/* EL1h, D|A|I|F */

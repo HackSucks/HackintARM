@@ -7,6 +7,14 @@
 #include "gh.h"
 #include "version.h"
 
+/* SMP handoff: gh_secondary_args is filled by gh_psci (the release) and read
+ * by gh_secondary_park (el2.S), which the platform entered at Gatehouse start.
+ * gh_secondary_count comes from the machine description (main.c). */
+struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
+u32 gh_secondary_count = 1;
+u64 gh_pac_keys[10];
+u64 gh_smc_resume;		/* set by gh_el1_smc, read by gh_el2_sync */
+
 /*
  * Build the build number from __DATE__, which C guarantees is "Mmm DD YYYY"
  * (the day is space-padded, not zero-padded, for single digits).  We want
@@ -518,9 +526,48 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 
 #define GH_PSCI_ID_MASK	0xbfffffffu
 
-static i64 gh_psci(u32 function, u64 arg0)
+/*
+ * Copy the boot CPU's pointer-authentication keys.  XNU programs them after
+ * the handoff, so they have to be sampled when it asks for a secondary, not
+ * at the handoff.  A secondary that starts with reset keys cannot
+ * authenticate anything the boot CPU signed before XNU reprograms it.
+ *
+ * The five key pairs live in S3_0_C2_C1_0..3 (APIA, APIB), C2_C2_0..3 (APDA,
+ * APDB) and C2_C3_0..1 (APGA) -- not the C2_C1_0..C2_C5_1 naive enumeration,
+ * whose upper registers (C2_C4_*, C2_C5_*) are UNALLOCATED and UNDEFINED.
+ */
+static void gh_capture_pac_keys(void)
 {
-	u32 fn = function & GH_PSCI_ID_MASK;
+	__asm__ volatile(
+		"mrs %0, s3_0_c2_c1_0\n\t"
+		"mrs %1, s3_0_c2_c1_1\n\t"
+		"mrs %2, s3_0_c2_c1_2\n\t"
+		"mrs %3, s3_0_c2_c1_3\n\t"
+		"mrs %4, s3_0_c2_c2_0\n\t"
+		"mrs %5, s3_0_c2_c2_1\n\t"
+		"mrs %6, s3_0_c2_c2_2\n\t"
+		"mrs %7, s3_0_c2_c2_3\n\t"
+		"mrs %8, s3_0_c2_c3_0\n\t"
+		"mrs %9, s3_0_c2_c3_1"
+		: "=r"(gh_pac_keys[0]), "=r"(gh_pac_keys[1]),
+		  "=r"(gh_pac_keys[2]), "=r"(gh_pac_keys[3]),
+		  "=r"(gh_pac_keys[4]), "=r"(gh_pac_keys[5]),
+		  "=r"(gh_pac_keys[6]), "=r"(gh_pac_keys[7]),
+		  "=r"(gh_pac_keys[8]), "=r"(gh_pac_keys[9]));
+}
+
+/*
+ * PSCI, from the guest.  XNU calls it with HVC, which always traps to EL2.
+ * The secondaries are brought to their EL2 park loop once, ahead of the
+ * handoff (gh_psci_bringup_secondaries), so CPU_ON here only records the EL1
+ * entry XNU wants and releases the parked CPU.  AFFINITY_INFO reports a
+ * secondary online only once it has been released, so XNU does not mistake a
+ * parked CPU for one that is already running.
+ */
+static i64 gh_psci(u64 *regs)
+{
+	u32 fn = (u32)regs[0] & GH_PSCI_ID_MASK;
+	u64 arg0 = regs[1], arg1 = regs[2], arg2 = regs[3];
 
 	switch (fn) {
 	case 0x84000000u:			/* PSCI_VERSION */
@@ -539,10 +586,39 @@ static i64 gh_psci(u32 function, u64 arg0)
 		default:
 			return -1;
 		}
-	case 0x84000004u:			/* AFFINITY_INFO */
-		return arg0 == 0 ? 0 : -2;	/* ON, or INVALID_PARAMS */
-	case 0x84000003u:			/* CPU_ON */
-		return arg0 == 0 ? -4 : -2;	/* ALREADY_ON, or INVALID */
+	case 0x84000004u:{			/* AFFINITY_INFO */
+		u32 idx = (u32)(arg0 & 0xffu);
+
+		if (arg0 == 0)
+			return 0;		/* the boot CPU is always on */
+		if (idx >= GH_MAX_CPUS)
+			return 1;		/* off, as far as we know */
+		return __atomic_load_n(&gh_secondary_args[idx].go,
+		    __ATOMIC_ACQUIRE) ? 0 : 1;
+	}
+	case 0x84000003u:{			/* CPU_ON */
+		u32 idx = (u32)(arg0 & 0xffu);
+
+		if (arg0 == 0)
+			return -4;		/* ALREADY_ON */
+		if (idx == 0 || idx >= GH_MAX_CPUS || (arg0 >> 8) != 0)
+			return -2;		/* INVALID_PARAMETERS */
+		if (arg1 == 0)
+			return -2;
+		if (__atomic_load_n(&gh_secondary_args[idx].go,
+		    __ATOMIC_ACQUIRE))
+			return -4;		/* already released */
+		gh_capture_pac_keys();
+		gh_secondary_args[idx].entry = arg1;
+		gh_secondary_args[idx].context = arg2;
+		/* Store-release the latch: the parked CPU must see the entry,
+		 * the context and the PAC keys written above. */
+		__atomic_store_n(&gh_secondary_args[idx].go, 1ull,
+		    __ATOMIC_RELEASE);
+		__asm__ volatile("dsb ish\n\tsev" ::: "memory");
+		gh_loghex("psci: release cpu ", idx);
+		return 0;
+	}
 	case 0x84000002u:			/* CPU_OFF */
 	case 0x84000001u:			/* CPU_SUSPEND */
 	case 0x84000005u:			/* MIGRATE */
@@ -551,6 +627,30 @@ static i64 gh_psci(u32 function, u64 arg0)
 		return 0;
 	default:
 		return -1;			/* NOT_SUPPORTED */
+	}
+}
+
+/*
+ * Bring every secondary the machine describes up to its EL2 park loop.
+ *
+ * Called from gh_jump_to_kernel after the stage-2 tables exist and before the
+ * eret to XNU, which is the only window in which an SMC is executable: the
+ * platform's PSCI conduit is SMC, and an SMC at EL2 is UNDEFINED because the
+ * machine models no EL3.  EL1 is still ours there and its MMU is off, so
+ * gh_el1_smc can run a bare stub at EL1 and let the platform power the CPU on.
+ * The secondary starts at EL2 (the platform starts a PSCI target at the
+ * machine's highest EL) with x0 = its index, into gh_secondary_park.
+ */
+void gh_psci_bringup_secondaries(void)
+{
+	u32 idx;
+
+	for (idx = 1; idx < gh_secondary_count && idx < GH_MAX_CPUS; idx++) {
+		u64 ret = gh_el1_smc(0xc4000003ull, idx,
+		    (u64)gh_secondary_park, idx);
+
+		gh_loghex("psci: cpu up   ", idx);
+		gh_loghex("psci: cpu ret  ", ret);
 	}
 }
 
@@ -597,7 +697,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		gh_lantern_deliver_irqs();
 
 		if ((fn >> 24) == 0x84u || (fn >> 24) == 0xc4u)
-			ret = gh_psci((u32)fn, regs[1]);
+			ret = gh_psci(regs);
 		else
 			ret = -1;		/* Apple 0xc100_00xx */
 

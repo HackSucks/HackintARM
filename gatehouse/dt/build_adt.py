@@ -821,7 +821,13 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
     for i in range(cpus):
         cpu_nodes.append(node(
             "cpu%d" % i,
-            ("state", s("running")),            # only "running" cpus are read
+            # cpu0 is the boot CPU; every other CPU is "waiting" for XNU to
+            # bring it online through PSCI, exactly as iBoot's ADT describes
+            # the real machine (cpu0 running, cpu1.. cpuN waiting).  Marking a
+            # secondary "running" makes XNU believe it is already up: it counts
+            # the CPU but never issues CPU_ON, and then dlil_init waits forever
+            # for a dlil thread that can never be scheduled.
+            ("state", s("running") if i == 0 else s("waiting")),
             ("compatible", s("ARM,v8")),
             ("interrupt-parent", u32(PHANDLE_GIC)),
             ("interrupts", u32(0x1, 0x1, 0x17, 0x1, 0x1, 0x1)),

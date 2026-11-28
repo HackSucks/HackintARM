@@ -98,6 +98,34 @@ gh_el2_sync:
 	stp	x28, x29, [sp, #224]
 	str	x30, [sp, #240]
 
+	/*
+	 * gh_el1_smc's stub returns by executing `hvc #0x4e00`, which arrives
+	 * here as an HVC from a lower EL with the platform's PSCI result in
+	 * x0.  Return to EL2 -- not to the EL1 stub's SPSR -- at the address
+	 * gh_el1_smc recorded, leaving x0 as the result for its C caller.
+	 * Detection happens only after the guest frame is saved, so the
+	 * scratch registers below are not the live guest state.  The immediate
+	 * is outside the 0x4d0N probe range and no guest uses it.
+	 */
+	mrs	x9, esr_el2
+	ubfx	x10, x9, #26, #6		/* ESR_EL2.EC */
+	cmp	x10, #0x16			/* HVC64 */
+	b.ne	.Lgh_sync_call
+	and	x10, x9, #0xffff		/* ISS[15:0]: HVC immediate */
+	mov	x11, #0x4e00
+	cmp	w10, w11
+	b.ne	.Lgh_sync_call
+	adrp	x10, gh_smc_resume
+	add	x10, x10, :lo12:gh_smc_resume
+	ldr	x10, [x10]
+	msr	elr_el2, x10
+	mov	x10, #0x3c9			/* EL2h, D|A|I|F */
+	msr	spsr_el2, x10
+	isb
+	add	sp, sp, #256			/* discard the saved frame */
+	eret
+
+.Lgh_sync_call:
 	mrs	x0, esr_el2
 	mrs	x1, far_el2
 	mrs	x2, hpfar_el2
@@ -136,8 +164,147 @@ gh_el2_unexpected:
 1:	wfi
 	b	1b
 
+
+/*
+ * gh_el1_smc(fn, a0, a1, a2) -> x0
+ *
+ * Issue one SMC from EL1, which is where the platform answers PSCI: the
+ * machine's conduit is SMC (it was booted with the virtualization extensions,
+ * so it owns EL2 and expects the hypervisor to forward SMC to its fake EL3),
+ * and an SMC executed at EL2 is UNDEFINED.  Gatehouse calls this only during
+ * the handoff, while EL1 is still unused and its MMU is off, so no EL1 context
+ * needs saving: eret to a bare stub, let it SMC, and have it HVC back to EL2
+ * (gh_el2_sync recognises 0x4e00).  The result the platform leaves in x0 is
+ * carried straight through.
+ */
+	.text
+	.globl gh_el1_smc
+gh_el1_smc:
+	adr	x9, 1f
+	adrp	x10, gh_smc_resume
+	add	x10, x10, :lo12:gh_smc_resume
+	str	x9, [x10]
+	adr	x9, .Lsmc_stub
+	msr	elr_el2, x9
+	mov	x9, #0x3c5			/* EL1h, D|A|I|F */
+	msr	spsr_el2, x9
+	isb
+	eret
+1:	ret
+.Lsmc_stub:
+	smc	#0
+	hvc	#0x4e00
+	b	.Lsmc_stub
+
+/*
+ * PSCI CPU_ON entry, at EL2.  The platform starts the secondary here with
+ * x0 = the context Gatehouse passed (the CPU index).  Install the same EL2
+ * world the boot CPU runs in, then wait for XNU's CPU_ON to name the EL1 entry
+ * it wants and eret there.  The stage-2 tables are shared (gh_s2_vttbr and
+ * gh_s2_vtcr); the PAC keys are the boot CPU's, sampled at release.  EL2's MMU
+ * is off, so adrp/add and ldr resolve to physical addresses.
+ */
+	.text
+	.globl gh_secondary_park
+gh_secondary_park:				/* x0 = CPU index */
+	mov	x19, x0
+
+	/* Per-CPU EL2 stack, indexed by MPIDR_EL1.Aff0. */
+	mrs	x1, mpidr_el1
+	and	x1, x1, #0xff
+	adrp	x2, gh_el2_stacks
+	add	x2, x2, :lo12:gh_el2_stacks
+	mov	x3, #(16 * 1024)
+	madd	x2, x1, x3, x2
+	add	x2, x2, x3
+	msr	spsel, #1
+	mov	sp, x2
+
+	/* HCR_EL2: RW | API/APK | TWI | VM (stage 2 from the first insn). */
+	mov	x4, #1
+	lsl	x4, x4, #31
+	mov	x5, #3
+	lsl	x5, x5, #40
+	orr	x4, x4, x5
+	orr	x4, x4, #(1 << 13)
+	orr	x4, x4, #(1 << 0)
+	msr	hcr_el2, x4
+	isb
+	msr	cptr_el2, xzr
+	msr	hstr_el2, xzr
+	mov	x4, #3
+	msr	cnthctl_el2, x4
+	msr	cntvoff_el2, xzr
+
+	adrp	x4, gh_el2_vectors
+	add	x4, x4, :lo12:gh_el2_vectors
+	msr	vbar_el2, x4
+
+	adrp	x4, gh_s2_vttbr
+	ldr	x4, [x4, :lo12:gh_s2_vttbr]
+	msr	vttbr_el2, x4
+	adrp	x4, gh_s2_vtcr
+	ldr	x4, [x4, :lo12:gh_s2_vtcr]
+	msr	vtcr_el2, x4
+	isb
+	tlbi	vmalls12e1is
+	dsb	ish
+	isb
+
+.Lpark_wait:
+	adrp	x4, gh_secondary_args
+	add	x4, x4, :lo12:gh_secondary_args
+	mov	x5, #24				/* sizeof(struct gh_secondary_arg) */
+	madd	x4, x19, x5, x4
+	add	x4, x4, #16
+	ldar	x5, [x4]			/* .go */
+	cbz	x5, .Lpark_wait
+	dmb	ish
+
+	/* XNU has programmed its keys on the boot CPU now; adopt them. */
+	adrp	x4, gh_pac_keys
+	add	x4, x4, :lo12:gh_pac_keys
+	ldp	x5, x6, [x4, #0]
+	msr	s3_0_c2_c1_0, x5
+	msr	s3_0_c2_c1_1, x6
+	ldp	x5, x6, [x4, #16]
+	msr	s3_0_c2_c1_2, x5
+	msr	s3_0_c2_c1_3, x6
+	ldp	x5, x6, [x4, #32]
+	msr	s3_0_c2_c2_0, x5
+	msr	s3_0_c2_c2_1, x6
+	ldp	x5, x6, [x4, #48]
+	msr	s3_0_c2_c2_2, x5
+	msr	s3_0_c2_c2_3, x6
+	ldp	x5, x6, [x4, #64]
+	msr	s3_0_c2_c3_0, x5
+	msr	s3_0_c2_c3_1, x6
+	isb
+
+	/* XNU's EL1 entry (and the context it passed) for this CPU. */
+	adrp	x4, gh_secondary_args
+	add	x4, x4, :lo12:gh_secondary_args
+	mov	x5, #24
+	madd	x4, x19, x5, x4
+	ldp	x5, x6, [x4]			/* .entry, .context */
+	msr	elr_el2, x5
+	mov	x0, x6
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, #0x3c5			/* EL1h, D|A|I|F */
+	msr	spsr_el2, x4
+	isb
+	eret
+
 	.bss
 	.p2align 4
 	.globl gh_el2_stack
 gh_el2_stack:
 	.space	16 * 1024
+
+/* One 16 KiB EL2 stack per possible secondary (indexed by MPIDR aff0). */
+	.p2align 4
+	.globl gh_el2_stacks
+gh_el2_stacks:
+	.space	8 * 16 * 1024

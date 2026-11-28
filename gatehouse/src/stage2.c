@@ -70,6 +70,11 @@ static u64 s2_l3_pool[S2_MAX_L3][S2_ENTRIES] __attribute__((aligned(4096)));
 static u32 s2_l2_used;
 static u32 s2_l3_used;
 
+/* Published for gh_secondary_entry (el2.S): a secondary installs the same
+ * tables without rebuilding them. */
+u64 gh_s2_vttbr;
+u64 gh_s2_vtcr;
+
 static u64 s2_block(u64 pa, u64 attr)
 {
 	return pa | attr | S2_DESC_VALID;
@@ -263,6 +268,9 @@ void gh_stage2_init(void)
 	       (0ull << 14) |		/* TG0: 4 KiB */
 	       (2ull << 16) |		/* PS: 40-bit */
 	       (1ull << 31);		/* RES1 */
+
+	gh_s2_vttbr = (u64)s2_l1;
+	gh_s2_vtcr = vtcr;
 
 	__asm__ volatile("msr vttbr_el2, %0\n"
 			 "msr vtcr_el2, %1\n"

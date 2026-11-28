@@ -16,6 +16,7 @@ cd "$ROOT"
 ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
 ROOTFMT=${ROOTFMT:-raw}
 MEM=${MEM:-3G}
+CPUS=${CPUS:-1}
 MON=${MON:-/tmp/qmon.sock}
 TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 
@@ -60,7 +61,7 @@ qemu-system-aarch64 \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
 	-m "$MEM" \
-	-smp 1 \
+	-smp "$CPUS" \
 	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
 	-drive if=none,id=hd0,format=raw,file=$ROOT/build/esp.img \
 	-device virtio-blk-pci,drive=hd0,disable-legacy=on \

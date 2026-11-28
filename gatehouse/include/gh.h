@@ -93,6 +93,47 @@ void gh_stage2_init(void);
 #define GH_GICD_BASE            0x08000000ull
 #define GH_LANTERN_IRQ_GFX      0x31u
 
+/*
+ * SMP.
+ *
+ * XNU starts secondary CPUs through PSCI, which it calls with HVC, so CPU_ON
+ * traps to Trestle.  But Trestle cannot simply re-issue the call: the platform
+ * it runs on was booted with the virtualization extensions, so the platform's
+ * own PSCI conduit is SMC and an SMC executed at EL2 is UNDEFINED (the
+ * platform PSCI is only reachable from EL1).  Worse, the platform's CPU_ON
+ * starts a secondary at EL2, at the entry it is given: XNU's entry is EL1
+ * code, and starting it at EL2 would run the kernel's EL1 world in the wrong
+ * exception level.
+ *
+ * So Trestle brings the secondaries up itself, once, while it still owns EL1
+ * and the EL1 MMU is off: gh_psci_bringup_secondaries() runs an SMC at EL1
+ * (gh_el1_smc) for each of them, with gh_secondary_park as the entry.  Each
+ * secondary starts at EL2, builds its own EL2 world (HCR, vectors, the shared
+ * stage 2, PAC keys) and parks.  Later, when XNU calls CPU_ON, Trestle just
+ * records the EL1 entry XNU wants and releases the parked CPU, which erets
+ * into it.  The platform is asked to power a CPU on exactly once.
+ *
+ * gh_secondary_args carries the handoff to a parked CPU; `go` is the release
+ * latch, written last with a store-release barrier.  gh_pac_keys is the boot
+ * CPU's key set, sampled when XNU asks for a secondary so the secondary can
+ * authenticate what the boot CPU signed before XNU reprograms it.
+ */
+#define GH_MAX_CPUS             8
+struct gh_secondary_arg {
+	u64 entry;
+	u64 context;
+	u64 go;
+};
+extern struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
+extern u32 gh_secondary_count;		/* CPUs the machine description names */
+extern u64 gh_pac_keys[10];
+extern u64 gh_s2_vttbr;
+extern u64 gh_s2_vtcr;
+extern u64 gh_smc_resume;		/* EL1-SMC trampoline return address */
+void gh_secondary_park(void);
+u64  gh_el1_smc(u64 fn, u64 a0, u64 a1, u64 a2);
+void gh_psci_bringup_secondaries(void);
+
 /* lantern.c */
 /* The device windows, interrupt ids and GIC distributor address.  Gatehouse
  * takes them from the ADT when it describes Lantern and falls back to the
