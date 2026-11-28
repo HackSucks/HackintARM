@@ -176,8 +176,9 @@ first-boot Setup Assistant (OOBE) never draws.
 With SMP the milestone is slightly further along: `requests=122 guest=3
 host=3 linked=1`, `WindowServer[139]` and `loginwindow[132]` are both running,
 and there is no panic. The guest still presents only three frames, and they are
-black. QEMU sits at ~190% CPU with both vCPUs in the scheduler, so the guest is
-not idle: something in the UI stack is thrashing rather than compositing.
+black. QEMU sits at ~190% CPU, but that is largely the WFI trap polling Lantern
+IRQs instead of halting the vCPU, so it is not evidence that the UI is
+thrashing.
 `InstallerProgress[92]` repeatedly fails to reach `com.apple.dock.server`,
 `com.apple.windowmanager.server`, `com.apple.MenuBarAgent.systemservices` and
 `com.apple.tccd`, and `WindowServer`'s `com.apple.CARenderServer` activation
@@ -185,25 +186,43 @@ warns "Operation already in progress" — the UI session never assembles.
 
 What is not established:
 
-- whether `loginwindow` is waiting for `Setup Assistant` to attach, for a
-  display mode or asset, or whether the OOBE process itself fails to start;
+- whether `loginwindow` is waiting for `Setup Assistant` to attach, or whether
+  the OOBE process starts and renders black;
 - whether the black frame is the login background (expected before a session)
   or a present-path problem (the cursor is an overlay and does not prove
   composited content);
-- how much is simply TCG speed (two vCPUs, still slow) versus a missing
-  userspace dependency in the cryptex-less image.
+- how much is simply TCG speed (two vCPUs, still slow).
+
+### What has been tried
+
+- **Safe mode (`-x`).** `WindowServer[158]` and `loginwindow[147]` start, but
+  the presents are again three and black (`guest=3`). The paravirtual GPU still
+  accelerates in safe mode, so there is no software-render fallback to compare.
+- **Bypass Setup Assistant (`.AppleSetupDone`).** Blocked: the System volume is
+  sealed, so `mount -uw /` fails ("Updating mount to read/write mode is not
+  allowed"), and the Data volume cannot be mounted at all in single-user
+  (`mount_apfs: ... Operation not permitted`, even `-o ro`), so nothing can be
+  written there. Doing this needs an image rebuild with
+  `mkcombined -data-inject`.
+
+The symptom is a known macOS 26 (Tahoe) OOBE class — see `nullmoth/1401` #56
+and #60 and `lzhoang2801/OpCore-Simplify` #638 ("black screen with a movable
+cursor before Setup Assistant completes"). Those reports are unsupported or
+misrouted *GPUs* (NVIDIA RTX with no Metal driver, Intel UHD sending video to a
+dead port). Ours is not that: the paravirtual display links, sets 1920x1080 and
+completes three presents, so the cause is different.
 
 ### The next diagnosis
 
-1. Ask the guest (the in-guest `log show` channel below) for
-   `process == "loginwindow" OR process == "Setup Assistant" OR
-   subsystem == "com.apple.SkyLight"` after the first presents.
-2. Check whether `Setup Assistant`/`setupassistantd` exists and what it is
-   blocked on.
-3. If both are idle, click into the window (it captures pointer/key input) and
-   see whether a click causes another present.
-4. The SMP lever is now in place (`-smp 2`); the remaining levers are a fresh
-   unified-log capture and a larger VRAM carveout.
+1. Rebuild with `mkcombined -data-inject` to install `/var/db/.AppleSetupDone`
+   (and a small startup script), then see whether a login window renders. If it
+   does, the wall is Setup Assistant and the fix is to skip/finish it; if it
+   stays black, the compositor/Metal path is the problem.
+2. Capture the previous boot's unified log with the same injected daemon
+   (`log show --last 1h --predicate 'process == "loginwindow" OR
+   process == "Setup Assistant" OR subsystem == "com.apple.SkyLight"'`).
+3. Click into the window (it captures pointer/key input) and see whether a click
+   causes another present.
 
 ### How to see inside the guest
 
