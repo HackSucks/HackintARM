@@ -1131,6 +1131,12 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("reg", u64(0)),
     )
 
+    # /vram is the GPU's memory region ("PurpleGfxMem").  The authentic node
+    # carries a zero reg that iBoot fills in; Gatehouse does the same at load
+    # (main.c sets it to the top GH_VRAM_SIZE of DRAM), so it stays zero in
+    # the template.  IOSurfaceRoot::start registers PurpleGfxMem from it, and
+    # IOMobileFramebufferLegacy::create_default_fb_surface waits forever
+    # without that region.
     vram = node(
         "vram",
         ("device_type", s("vram")),

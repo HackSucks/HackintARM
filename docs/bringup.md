@@ -56,6 +56,11 @@ consumer). It boots `build/esp.img` through EDK2, with guest RAM in
   the host's `raise_irq` counter climbs.
 - The guest creates its display shared state page; the host logs
   `guest display on port 0 created`.
+- The display connects and the guest acks (`raise 0x4`, `ack 1 expected 1`,
+  state 2).
+- `AppleParavirtGPU` registers, `WindowServer` gets a Metal device and stays
+  running, the display links (`linked=1`), and the guest presents frames
+  (`status requests=124 guest=2 host=1 linked=1`).
 - No kernel panic. Stage 2 is up (the boot log carries
   `stage 2 …`, `stage 2 window : 0xb000000/0xb010000`).
 
@@ -98,6 +103,27 @@ With no `current` directory the open fails and the graft is skipped, and the
 boot continues. `tools/mkcombined` therefore creates it only when cryptex
 preboot files are supplied.
 
+**The GPU was blocked in `/vram`, not in the Metal plugin.** A kernel
+stackshot showed `AppleParavirtGPU::start` inside
+`IOMobileFramebufferLegacy::create_default_fb_surface` →
+`IOSurfaceRoot::lookupMemoryRegion("PurpleGfxMem")` → `lck_mtx_sleep`, waiting
+forever. `IOSurfaceRoot::start` registers `PurpleGfxMem` only when the ADT
+`/vram` node describes a non-empty range; the authentic template's `reg` is
+zero because iBoot fills it. Gatehouse now publishes `/vram` as the top 64 MiB
+of DRAM (like iBoot) and excludes the same range from the memory XNU manages
+(`memSize`/`/chosen dram-size`), while the Lantern mailbox still advertises the
+whole RAM window so the host maps the carveout. The default framebuffer then
+allocates inside the carveout instead of the kernel's managed pages (the first
+attempt without the reservation panicked in `pmap_recycle_page: page
+0xfc054000 is referenced`).
+
+**The display connect is poked unconditionally.** In reims-vgpu, the state
+machine only raised the connect interrupt when the guest's enabled mask
+already contained it; `AppleParavirtDisplay` enables interrupts *after* it
+sets the page, so the connect was lost and the display start blocked. The
+local reims-vgpu build pokes on every raise; the guest's handler still ignores
+bits it did not enable, so the change is safe.
+
 **The disk image.** `combined_lss2.img` / `combined_dbg.img` are 40 GB
 containers built by `tools/mkcombined`: decrypted dyld shared cache, the
 transplanted `libLaunchServicesSupport.dylib`, and (for diagnostics) a root
@@ -106,68 +132,52 @@ older 28 GB image hit APFS checkpoint `ENOSPC` under TCG.
 
 ---
 
-## The current wall: WindowServer
+## The current wall: the OOBE does not draw
 
-`WindowServer` is launched by launchd, runs for about **70 seconds**, and then
-exits with **SIGABRT sent by itself** (from the unified log: `exit due to
-SIGABRT | sent by [self], ran for 70307ms`). It never issues a GPU command:
+The GPU, display and window server are up. The wall that remains is visible on
+the screen: the guest presents a black frame, the pointer is live, and the
+first-boot Setup Assistant (OOBE) never draws.
 
-- `lantern-host` status stays `requests=53 guest=0 host=0 linked=0`,
-- the host never sees a task creation beyond the root task,
-- the display shared state page exists but the guest never sets the cursor
-  (`linked` is false until it does).
+At the milestone boot the host reported `requests=124 guest=2 host=1 linked=1`;
+`WindowServer[128]` stayed running (it initialised
+`com.apple.MTLCompilerService`), `loginwindow[130]` was running, and there was
+no panic. So the display links and the guest submits frames; there are just two
+of them, and they are black.
 
-So this is a **userspace startup assertion or timeout**, not a GPU fault. It is
-also not the tiled-texture bug documented for x86-64 guests (arm64 SkyLight
-uses private textures) and not the isolation `backing_for_id` failure (the
-host logs argument buffers on and isolates user tasks).
+What is not established:
 
-What is ruled out so far:
-
-- **ADT contract** — the `/arm-io/gfx` and `/arm-io/iosurface-mapper` nodes
-  match the authentic VMApple tree property for property.
-- **Connection types** — the guest decodes `0x1234 >> 2*port & 3`; type 2 means
-  "external", 0 (ours) is the normal internal case.
-- **Display modes** — the window config offers 1920×1080 and the standard sizes
-  within it.
-- **Sandbox profile** — `com.apple.WindowServer.sb` is present in the image.
-
-What is still unknown:
-
-- whether `AppleParavirtDisplay` / `IOMobileFramebuffer` / `IOAccelerator` are
-  actually published to userspace by the time WindowServer runs;
-- the assertion text and stack (SIGABRT leaves no `.ips` here: ReportCrash
-  starts but writes nothing, and launchd gives jobs a zero core limit);
-- whether macOS 27's WindowServer needs a userspace resource that the
-  cryptex-less image does not carry (the same class of failure as
-  `libLaunchServicesSupport.dylib`).
-
-### How to see it
-
-Gatehouse patches AMFI's core-dump policy to allow dumps, but launchd still
-sets `RLIMIT_CORE=0` for jobs, so no core is written. Editing
-`com.apple.WindowServer.plist` is refused by launchd (`Operation not
-permitted`; the sealed plist's `_Conclave` trust no longer holds).
-
-The working channel is a **root LaunchDaemon injected on the Data volume**
-(`-data-inject`), which runs `/bin/sh /var/tmp/wsdump.sh`. It can run `ioreg`,
-`log show`, `launchctl print`, `ps`, `sysctl` and copy anything it finds to
-`/var/tmp/wsdump.txt`, which the host reads out of the image with the go-apfs
-reader (`tools/apfsprobe`, or the throwaway `apfsls` helper). This is the
-instrument for the next step.
+- whether `loginwindow` is waiting for `Setup Assistant` to attach, for a
+  display mode or asset, or whether the OOBE process itself fails to start;
+- whether the black frame is the login background (expected before a session)
+  or a present-path problem (the cursor is an overlay and does not prove
+  composited content);
+- how much is simply TCG speed (one vCPU, `-smp 1`) versus a missing userspace
+  dependency in the cryptex-less image.
 
 ### The next diagnosis
 
-1. Dump `ioreg -c AppleParavirtGPU / AppleParavirtDisplay /
-   IOMobileFramebuffer / IOAccelerator` at boot and after the crash.
-2. Dump `log show` for `process == "WindowServer"` — the assertion message.
-3. If the services are missing: the GPU/display driver did not publish; fix
-   the device or its start path.
-4. If the services are present: WindowServer cannot use them; look for a
-   missing userspace dependency (cryptex) or a 27-only requirement.
-5. If the assertion is a watchdog on slowness: TCG runs one vCPU here (PSCI
-   `CPU_ON` is not implemented yet, so `-smp 1`); SMP and more RAM are the
-   levers.
+1. Ask the guest (the in-guest `log show` channel below) for
+   `process == "loginwindow" OR process == "Setup Assistant" OR
+   subsystem == "com.apple.SkyLight"` after the first presents.
+2. Check whether `Setup Assistant`/`setupassistantd` exists and what it is
+   blocked on.
+3. If both are idle, click into the window (it captures pointer/key input) and
+   see whether a click causes another present.
+4. If TCG speed is the limit, the levers are real SMP (`PSCI CPU_ON` is still
+   unimplemented, so `-smp 1`) and a larger VRAM carveout.
+
+### How to see inside the guest
+
+Gatehouse patches AMFI's core-dump policy to allow dumps, but launchd sets
+`RLIMIT_CORE=0`, so no core is written; editing `com.apple.WindowServer.plist`
+is refused by launchd (the sealed plist's `_Conclave` trust no longer holds).
+The working channels are a **root LaunchDaemon injected on the Data volume**
+(`-data-inject`, running `/bin/sh /var/tmp/wsdump.sh`) and a **single-user
+shell** (`-s` in `build/esp/gatehouse/bootargs`, `SER_SOCK` in
+`boot_lantern.sh`) that starts a background script before `exit` and lets it
+run in the normal boot. Both write `ioreg`, `log show`, `spindump` and `ps`
+into `/var/tmp`, which the host reads out of the image with the go-apfs reader.
+The kernel stackshot above was taken that way (`spindump -noTarget -noIPC`).
 
 ---
 

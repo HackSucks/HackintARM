@@ -26,9 +26,10 @@ The path below is implemented and exercised on QEMU `virt`:
 - The guest's `AppleParavirtGPU` and `AppleParavirtIOSurface` kexts start, and
   the guest creates the display shared-state page (`guest display on port 0
   created` on the host).
-- The frontier is `WindowServer`: it starts and then aborts itself before it
-  issues a GPU command. See [`bringup.md`](bringup.md) for the evidence and
-  the diagnostic channel.
+- `AppleParavirtGPU` registers, `WindowServer` starts with a Metal device, the
+  display links, and the guest presents frames.
+- The frontier is the first-boot Setup Assistant (OOBE): it does not draw yet
+  (black frame, live cursor). See [`bringup.md`](bringup.md).
 
 The phase text in section 8 is the original plan and is kept for the record;
 where it says the FIFO has no consumer, that is no longer true.

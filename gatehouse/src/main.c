@@ -972,14 +972,22 @@ static int load_and_jump(void)
 	if (dtsize) {
 		u64 dram[2];
 		u64 pram[2];
+		u64 vram[2];
 		u8 ranges[24];
 		const u8 *old = 0;
 		u32 old_len = 0;
 
 		dram[0] = gh_memory_base();
-		dram[1] = gh_memory_size();
+		/*
+		 * The top GH_VRAM_SIZE of DRAM is the GPU's carveout, not
+		 * memory XNU may allocate.  The Lantern mailbox still publishes
+		 * the full window, so the host maps the carveout too.
+		 */
+		dram[1] = gh_memory_size() - GH_VRAM_SIZE;
 		pram[0] = img + panic_off;
 		pram[1] = GH_PANIC_SIZE;
+		vram[0] = gh_memory_top() - GH_VRAM_SIZE;
+		vram[1] = GH_VRAM_SIZE;
 
 		if (gh_adt_set_property((u8 *)dt_phys, GH_DT_MAX, "chosen",
 		    "dram-base", &dram[0], sizeof(dram[0]), &dtsize) != 0 ||
@@ -990,6 +998,15 @@ static int load_and_jump(void)
 		if (gh_adt_set_property((u8 *)dt_phys, GH_DT_MAX, "pram",
 		    "reg", pram, sizeof(pram), &dtsize) != 0)
 			gh_log("device tree     : could not set the panic region\n");
+
+		/*
+		 * /vram is what iBoot fills with the GPU carveout.  IOSurface
+		 * registers "PurpleGfxMem" from it, and the default framebuffer
+		 * waits for that region before the GPU can finish starting.
+		 */
+		if (gh_adt_set_property((u8 *)dt_phys, GH_DT_MAX, "vram",
+		    "reg", vram, sizeof(vram), &dtsize) != 0)
+			gh_log("device tree     : could not set the VRAM window\n");
 
 		/*
 		 * /arm-io "ranges" is { child 0, SoC base, window size }: the
@@ -1193,7 +1210,7 @@ static int load_and_jump(void)
 		gh_loghex("kernel window VA: ", win_virt);
 		gh_loghex("device tree VA  : ", dt_va);
 		sz = gh_bootargs_build((void *)ba_phys, win_virt, win_base,
-		    gh_memory_top() - win_base, top_of_boot, dt_va,
+		    gh_memory_top() - win_base - GH_VRAM_SIZE, top_of_boot, dt_va,
 		    (u32)dtsize, cmdline);
 		gh_uart_puts("boot_args size  : ");
 		gh_uart_putdec((u64)sz);

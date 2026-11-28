@@ -8,12 +8,12 @@ and eventually no emulator at all.
 
 Today the macOS 27 "Golden Gate" VMApple kernel collection boots through
 Gatehouse — with Trestle at EL2 — to `launchd`, `loginwindow` and a running
-`WindowServer` under QEMU `virt`. Lantern's paravirtual GPU and IOSurface
-devices are live: the guest's drivers start, the host services the FIFO ring
-and delivers interrupts, and the guest creates its display. The frontier is the
-first composited frame: `WindowServer` starts and then aborts itself before it
-touches the GPU. See [`docs/bringup.md`](docs/bringup.md) for the current
-evidence and the exact wall.
+`WindowServer`, and **macOS presents through Lantern**: the paravirtual GPU
+registers, the display links, and the guest submits frames. The remaining
+frontier is the first-boot Setup Assistant (OOBE), which does not draw yet —
+the window stays black while the pointer is live. See
+[`docs/bringup.md`](docs/bringup.md) for the evidence and the `/vram` carveout
+that unblocked the GPU.
 
 ---
 
@@ -30,18 +30,21 @@ evidence and the exact wall.
 | EL2 / stage 2 / Lantern MMIO and FIFO | done |
 | Guest GPU and IOSurface drivers start | done |
 | Guest display created; `loginwindow` lives | done |
-| `WindowServer` startup | **in progress — self-aborts before GPU** |
-| First composited frame (present) | pending |
+| `WindowServer` starts with a Metal device | done |
+| Display linked; guest presents frames | done |
+| Setup Assistant (OOBE) draws | **in progress — black frame, live cursor** |
+| A usable desktop | pending |
 | Bare-metal AArch64 | after the QEMU `virt` target is complete |
 
 The current image reaches "Early boot complete. Continuing system boot", exits
 launchd's bootstrap mode, and runs the daemon set including `loginwindow` and
-`WindowServer`. The kernel does not panic. `WindowServer` starts, runs for about
-70 seconds, and exits with SIGABRT sent by itself, without issuing a single GPU
-command (`lantern-host` stays at `requests=53 guest=0 linked=0`). That is the
-one remaining wall; everything below it — the EL2 trap path, the FIFO, the
-display page, the GPU and IOSurface drivers — is proven. The working record,
-including what has been ruled out and the in-guest diagnostic channel, is
+`WindowServer`. The kernel does not panic. At the milestone boot the host
+reported `requests=124 guest=2 host=1 linked=1`: `AppleParavirtGPU` registered,
+`WindowServer` created a Metal device (`com.apple.MTLCompilerService`) and
+stayed running, the display linked, and the guest presented two frames. The
+window is black and the pointer is live, and the first-boot Setup Assistant
+has not drawn — that is the remaining wall. The working record, the `/vram`
+carveout, and the in-guest diagnostic channel are in
 [`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
@@ -62,7 +65,9 @@ modified.
 - [x] EL2, stage 2 and the Lantern MMIO/FIFO path
 - [x] Guest GPU + IOSurface drivers start; display page created
 - [x] `loginwindow` survives
-- [ ] `WindowServer` survives and submits its first frame
+- [x] `AppleParavirtGPU` registers; WindowServer gets a Metal device
+- [x] Display links; the guest presents frames
+- [ ] Setup Assistant (OOBE) draws
 - [ ] A usable desktop
 - [ ] Trestle on the boot path instead of QEMU's machine
 - [ ] Real hardware

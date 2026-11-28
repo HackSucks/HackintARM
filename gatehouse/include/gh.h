@@ -69,6 +69,18 @@ void gh_stage2_init(void);
 #define GH_LANTERN_IOSFC_BASE   0x0b010000ull
 #define GH_LANTERN_WINDOW_SIZE  0x00010000ull
 
+/*
+ * The GPU's VRAM carveout: the top of DRAM.  Apple's iBoot fills /vram with a
+ * range like this, and IOSurfaceRoot::start registers the "PurpleGfxMem"
+ * memory region from it; IOMobileFramebufferLegacy::create_default_fb_surface
+ * waits forever without that region.  Gatehouse publishes the same range in
+ * /vram and excludes it from the memory XNU manages, while the Lantern host
+ * still maps the whole RAM file (the mailbox's ram_size covers it), so the
+ * GPU can back surfaces there.  Size is one 1920x1080 BGRA surface (8 MiB)
+ * with slack; the range must stay 16 KiB aligned.
+ */
+#define GH_VRAM_SIZE            0x04000000ull   /* 64 MiB */
+
 /* The two page sizes this loader distinguishes.  UEFI allocates and counts
  * memory in 4 KiB pages; XNU and the device tree use its 16 KiB translation
  * granule. */
