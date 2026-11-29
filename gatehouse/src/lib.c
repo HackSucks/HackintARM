@@ -675,9 +675,10 @@ void gh_psci_bringup_secondaries(void)
 
 static u32 gh_aes_regs[2][GH_AES_REG_WORDS];
 static u32 gh_aes_status18;	/* command-complete bits, write-1-to-clear */
-static u32 gh_aes_done30;	/* completed-command count for reg 0x30 */
-static u32 gh_aes_fifo_n;	/* FIFO words pushed since the last completion */
-static u32 gh_aes_settle;	/* idle traps since the burst (let it queue) */
+static u32 gh_aes_done30;	/* id of the last completed command (reg 0x30) */
+static u32 gh_aes_cmd_seq;	/* seq from the last 0x880000NN end marker */
+static int gh_aes_cmd_pending;	/* a command was pushed, awaiting idle */
+static u32 gh_aes_settle;	/* idle traps since the marker (let it queue) */
 static u32 gh_aes_fifo_logged;
 
 static int gh_aes_owns(u64 ipa)
@@ -714,24 +715,52 @@ static void gh_aes_deliver_irq(void)
 {
 	volatile u32 *ispendr;
 
-	if (!gh_aes_fifo_n)
+	if (!gh_aes_cmd_pending)
 		return;
+	if (gh_aes_fifo_logged < 1024) {
+		gh_aes_fifo_logged++;
+		gh_uart_puts("aes: try\n");
+		gh_loghex("seq ", gh_aes_cmd_seq);
+		gh_loghex("settle ", gh_aes_settle);
+	}
 	/* Let the driver finish queuing the command before the completion
-	 * lands: wait for one idle trap after the FIFO burst. */
+	 * lands: wait one idle trap after the command's end marker. */
 	if (gh_aes_settle++ < 1u)
 		return;
 	gh_aes_settle = 0;
-	gh_aes_fifo_n = 0;
+	gh_aes_cmd_pending = 0;
 	/* 0x18: bit 0 = command FIFO done, bit 5 = command complete (the ISR
-	 * tail-calls _completeAES on bit 5).  0x30 low byte = the number of
-	 * completed commands _completeAES drains from its queue. */
+	 * tail-calls _completeAES on bit 5).  0x30 low byte = the sequence id
+	 * of the completed command, which _completeAES matches against its
+	 * in-flight queue. */
 	gh_aes_status18 |= 0x21u;
-	gh_aes_done30 = 1u;
+	gh_aes_done30 = gh_aes_cmd_seq;
 	ispendr = (volatile u32 *)(gh_gicd_base() + 0x200u +
 				   4u * (GH_AES_IRQ_ID / 32u));
 	*ispendr = 1u << (GH_AES_IRQ_ID % 32u);
 	gh_uart_puts("aes: pended completion irq\n");
 	gh_loghex("aes irq ", GH_AES_IRQ_ID);
+	gh_loghex("aes seq ", gh_aes_cmd_seq);
+}
+
+/*
+ * Complete the command whose end marker was just pushed.  The interrupt is
+ * pended during the MMIO trap, so the guest takes it at the next instruction
+ * boundary.  If the driver queues the command before pushing the descriptor
+ * (it does: _queueLocked links the command, then starts it), the completion
+ * finds a non-empty queue; otherwise _completeAES sees an empty queue.
+ */
+static void gh_aes_complete_now(void)
+{
+	volatile u32 *ispendr;
+
+	gh_aes_status18 |= 0x21u;
+	gh_aes_done30 = gh_aes_cmd_seq;
+	ispendr = (volatile u32 *)(gh_gicd_base() + 0x200u +
+				   4u * (GH_AES_IRQ_ID / 32u));
+	*ispendr = 1u << (GH_AES_IRQ_ID % 32u);
+	gh_uart_puts("aes: pended completion irq\n");
+	gh_loghex("aes seq ", gh_aes_cmd_seq);
 }
 
 static u64 gh_aes_read(u64 ipa, u32 size)
@@ -741,19 +770,23 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 
 	(void)size;
 	if (off == 0x18u) {
-		if (gh_aes_fifo_logged < 96) {
+		if (gh_aes_fifo_logged < 1024) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes r18 ");
 			gh_loghex("v ", gh_aes_status18);
 		}
 		return gh_aes_status18;
 	}
-	if (off == 0x30u) {		/* completed-command count */
-		u32 v = gh_aes_done30;
-
-		gh_aes_done30 = 0;
-		return v;
+	if (off == 0x30u) {		/* id of the last completed command */
+		if (gh_aes_fifo_logged < 1024) {
+			gh_aes_fifo_logged++;
+			gh_uart_puts("aes r30 ");
+			gh_loghex("v ", gh_aes_done30);
+		}
+		return gh_aes_done30;
 	}
+	if (off == 0x24u)		/* bit 1 = engine/FIFO idle */
+		return gh_aes_regs[gh_aes_win(ipa)][word] | 0x2u;
 	if ((off & 3u) == 0 && word < GH_AES_REG_WORDS)
 		return gh_aes_regs[gh_aes_win(ipa)][word];
 	return 0;
@@ -776,13 +809,22 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 		gh_aes_regs[gh_aes_win(ipa)][word] = v;
 
 	if (gh_aes_is_fifo(off)) {
-		if (gh_aes_fifo_logged < 64) {
+		if (gh_aes_fifo_logged < 1024) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes fifo w ");
 			gh_loghex("val ", v);
 		}
-		gh_aes_fifo_n++;
-		gh_aes_settle = 0;
+		/*
+		 * A command descriptor ends with 0x880000NN: NN is the command's
+		 * sequence id, which the driver also stores in the command and
+		 * expects back from reg 0x30 when it completes.  That marker is
+		 * the only completion arming we need.
+		 */
+		if ((v >> 24) == 0x88u) {
+			gh_aes_cmd_seq = v & 0xffu;
+			gh_aes_cmd_pending = 0;
+			gh_aes_complete_now();
+		}
 	}
 }
 
