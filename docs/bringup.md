@@ -236,6 +236,29 @@ intermittently hang (`spindump` reaches "processing symbols..." and stalls),
 and while a raw kcdata stackshot `.buf` is written, there is no in-tree
 host-side parser for it.
 
+### What `loginwindow` is actually waiting on (stackshot)
+
+A kcdata stackshot (`spindump -noTarget -noIPC`, parsed host-side by
+`tools/parse_stackshot.py`) shows `loginwindow` is **not idle**. Its main
+thread is blocked in `libLaunchServicesSupport.dylib`:
+
+```
+mach_msg <- <dyld cache> <-
+  -[LSApplication doesApplicationStillHaveRunningCoalitionProcesses]
+  <- forceQuitApplicationQueue <- CFRunLoop
+```
+
+and in `-[LSApplication
+askBTMIfApplicationIsAllowedToRunInTheBackground:...]` — a synchronous
+LaunchServices call to `backgroundtaskmanagementd` (BTM).  launchd only spawns
+BTM on demand (57 s after the capture in that boot), and BTM then logs
+`Sandbox restriction` and a missing
+`com.apple.backgroundtaskmanagement.notifications` lookup.  `WindowServer` and
+`runningboardd` are idle in their event loops, not stuck.
+
+So `loginwindow` blocks in LaunchServices/BTM before it creates any window;
+that is why no setup/login UI ever appears.
+
 ### The next diagnosis
 
 1. Rebuild with `mkcombined -data-inject` to install `/var/db/.AppleSetupDone`
