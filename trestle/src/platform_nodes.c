@@ -984,8 +984,12 @@ static trestle_status build_root(trestle_adt *adt, const trestle_machine *m)
         trestle_adt_set_string(adt, root, "country-of-origin",
                                id->country_of_origin);
         trestle_adt_set_string(adt, root, "model-config", id->model_config);
-        trestle_adt_set_string(adt, root, "secure-root-prefix",
-                               id->secure_root_prefix);
+        /* secure-root-prefix is deliberately absent: AppleARMPE::start would
+         * otherwise store it as a secure-root provider and wait for the SEP to
+         * call callPlatformFunction("SecureRootName"), which this machine (no
+         * SEP, sepfw-load-at-boot == 0) never does.  Without the property
+         * AppleARMPE::start takes its "no secure root" path and the AES driver
+         * proceeds.  The reference ADT ships "md". */
         trestle_adt_set_string(adt, root, "time-stamp", id->time_stamp);
     }
 

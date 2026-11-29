@@ -655,45 +655,134 @@ void gh_psci_bringup_secondaries(void)
 }
 
 /*
- * The AES/XART windows (gh.h).  For the first bring-up pass these only report
- * the register accesses so the protocol can be read off a boot; reads answer
- * zero.  Once the sequence is known the same hooks implement it and raise
- * the completion interrupt.
+ * The AES/XART windows (gh.h).  AppleVirtualPlatformXART (on behalf of
+ * AppleVPKeyStore) configures the engine, pushes a command into its FIFO and
+ * then sleeps until the completion interrupt.  This models enough of the
+ * block for that handshake:
+ *
+ *   - 0x100/0x200 are the command FIFO ports (push_command writes words there);
+ *   - 0x18 bit 0 is the command-complete status the ISR reads and clears
+ *     write-1-to-clear; a read returns it set once a command has completed;
+ *   - the completion SPI is pended on the guest's next idle (WFI) trap, once a
+ *     burst of FIFO words has actually been pushed and the driver has gone to
+ *     sleep, so the interrupt cannot land before the command is in flight.
+ *
+ * The crypto results are not computed yet; the command completes with the
+ * (zero) register contents, enough to get past the family's bring-up
+ * handshake.  Real transforms come next if the key path needs them.
  */
+#define GH_AES_REG_WORDS  0x100u	/* covers every offset seen so far */
+
+static u32 gh_aes_regs[2][GH_AES_REG_WORDS];
+static u32 gh_aes_status18;	/* command-complete bits, write-1-to-clear */
+static u32 gh_aes_done30;	/* completed-command count for reg 0x30 */
+static u32 gh_aes_fifo_n;	/* FIFO words pushed since the last completion */
+static u32 gh_aes_settle;	/* idle traps since the burst (let it queue) */
+static u32 gh_aes_fifo_logged;
+
 static int gh_aes_owns(u64 ipa)
 {
 	return (ipa >= GH_AES0_BASE && ipa < GH_AES0_BASE + GH_AES_WINDOW_SIZE) ||
 	       (ipa >= GH_AES1_BASE && ipa < GH_AES1_BASE + GH_AES_WINDOW_SIZE);
 }
 
-static u64 gh_aes_off(u64 ipa)
+static int gh_aes_win(u64 ipa)
 {
-	return ipa - (ipa >= GH_AES1_BASE ? GH_AES1_BASE : GH_AES0_BASE);
+	return ipa >= GH_AES1_BASE;
+}
+
+static u32 gh_aes_off(u64 ipa)
+{
+	return (u32)(ipa - (ipa >= GH_AES1_BASE ? GH_AES1_BASE : GH_AES0_BASE));
+}
+
+/* The command FIFO ports: push_command writes 0x100 or 0x200 depending on the
+ * core count at start. */
+static int gh_aes_is_fifo(u32 off)
+{
+	return off == 0x100u || off == 0x200u;
+}
+
+/*
+ * The completion interrupt.  HCR_EL2.IMO is 0, so pending the SPI in the
+ * distributor delivers it straight to the guest at EL1, exactly as
+ * lantern_pend_gic() does for the GPU.  Delivery is deferred to the guest's
+ * next idle/WFI trap: by then the command has been pushed and the driver's
+ * in-flight count is set, so the interrupt cannot race the sleep that follows.
+ */
+static void gh_aes_deliver_irq(void)
+{
+	volatile u32 *ispendr;
+
+	if (!gh_aes_fifo_n)
+		return;
+	/* Let the driver finish queuing the command before the completion
+	 * lands: wait for one idle trap after the FIFO burst. */
+	if (gh_aes_settle++ < 1u)
+		return;
+	gh_aes_settle = 0;
+	gh_aes_fifo_n = 0;
+	/* 0x18: bit 0 = command FIFO done, bit 5 = command complete (the ISR
+	 * tail-calls _completeAES on bit 5).  0x30 low byte = the number of
+	 * completed commands _completeAES drains from its queue. */
+	gh_aes_status18 |= 0x21u;
+	gh_aes_done30 = 1u;
+	ispendr = (volatile u32 *)(gh_gicd_base() + 0x200u +
+				   4u * (GH_AES_IRQ_ID / 32u));
+	*ispendr = 1u << (GH_AES_IRQ_ID % 32u);
+	gh_uart_puts("aes: pended completion irq\n");
+	gh_loghex("aes irq ", GH_AES_IRQ_ID);
 }
 
 static u64 gh_aes_read(u64 ipa, u32 size)
 {
-	static u32 logged;
+	u32 off = gh_aes_off(ipa);
+	u32 word = off >> 2;
 
-	if (logged < 256) {
-		logged++;
-		gh_uart_puts("aes r ");
-		gh_loghex("off ", gh_aes_off(ipa));
-		gh_loghex("sz ", size);
+	(void)size;
+	if (off == 0x18u) {
+		if (gh_aes_fifo_logged < 96) {
+			gh_aes_fifo_logged++;
+			gh_uart_puts("aes r18 ");
+			gh_loghex("v ", gh_aes_status18);
+		}
+		return gh_aes_status18;
 	}
+	if (off == 0x30u) {		/* completed-command count */
+		u32 v = gh_aes_done30;
+
+		gh_aes_done30 = 0;
+		return v;
+	}
+	if ((off & 3u) == 0 && word < GH_AES_REG_WORDS)
+		return gh_aes_regs[gh_aes_win(ipa)][word];
 	return 0;
 }
 
 static void gh_aes_write(u64 ipa, u32 size, u64 value)
 {
-	static u32 logged;
+	u32 off = gh_aes_off(ipa);
+	u32 word = off >> 2;
+	u32 v = (u32)value;
 
-	if (logged < 256) {
-		logged++;
-		gh_uart_puts("aes w ");
-		gh_loghex("off ", gh_aes_off(ipa));
-		gh_loghex("val ", value);
-		gh_loghex("sz ", size);
+	(void)size;
+	if (off == 0x18u) {
+		gh_uart_puts("aes w18 ");
+		gh_loghex("v ", v);
+		gh_aes_status18 &= ~v;	/* write-1-to-clear */
+		return;
+	}
+	if ((off & 3u) == 0 && word < GH_AES_REG_WORDS)
+		gh_aes_regs[gh_aes_win(ipa)][word] = v;
+
+	if (gh_aes_is_fifo(off)) {
+		if (gh_aes_fifo_logged < 64) {
+			gh_aes_fifo_logged++;
+			gh_uart_puts("aes fifo w ");
+			gh_loghex("val ", v);
+		}
+		gh_aes_fifo_n++;
+		gh_aes_settle = 0;
 	}
 }
 
@@ -729,6 +818,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			gh_uart_puts("wfi: trapping guest WFI, polling Lantern IRQs\n");
 		}
 		gh_lantern_deliver_irqs();
+		gh_aes_deliver_irq();
 		return elr + 4;
 	}
 
@@ -736,7 +826,9 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		u64 fn = regs[0];
 		i64 ret;
 
-		/* A PSCI call is also a chance to hand over pending IRQs. */
+		/* A PSCI call is also a chance to hand over pending IRQs.  The AES
+	 * completion is deliberately not delivered here: it must wait for the
+	 * guest's idle trap so the command is fully queued before the ISR runs. */
 		gh_lantern_deliver_irqs();
 
 		if ((fn >> 24) == 0x84u || (fn >> 24) == 0xc4u)

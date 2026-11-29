@@ -66,7 +66,7 @@ static EFI_BOOT_SERVICES *BS;
  * tree (see the /cpus count below).  A compiled-in number could disagree with
  * the tree the machine published, and ml_parse_cpu_topology() would then take
  * the boot arg's word over the hardware. */
-#define GH_CMD_LINE         "debug=0x14e -v -noprogress serial=3 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+#define GH_CMD_LINE         "debug=0x14e -v -noprogress serial=3 kextlog=0xfff keepsyms=1 exe_boothash_salt=0 -ignore_dpa"
 
 /* ------------------------------------------------------------------ */
 

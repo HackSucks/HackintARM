@@ -77,10 +77,16 @@ void gh_stage2_init(void);
  * registers, and that stalls loginwindow's session creation.  Trestle emulates
  * the two windows, so stage 2 leaves them out like Lantern's.  They sit in the
  * same unused peripheral window as Lantern, 0x12000 apart as on the AVP.
+ *
+ * GH_AES_IRQ_ID is the raw GIC id from the node's "interrupts" first cell
+ * (the ADT is <0x32 0x1>), the same convention Lantern's nodes use.  The
+ * command-completion interrupt is pended at GICD 0x200 + 4*(id/32) once a
+ * command has been pushed into the FIFO.
  */
 #define GH_AES0_BASE            0x0b020000ull
 #define GH_AES1_BASE            0x0b032000ull
 #define GH_AES_WINDOW_SIZE      0x00004000ull
+#define GH_AES_IRQ_ID           0x32u
 
 /*
  * The GPU's VRAM carveout: the top of DRAM.  Apple's iBoot fills /vram with a

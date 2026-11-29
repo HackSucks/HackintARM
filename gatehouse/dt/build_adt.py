@@ -1243,7 +1243,18 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("regulatory-model-number", s("HACKINTARM1")),
         ("region-info", s("LL/A")),
         ("country-of-origin", s("US")),
-        ("secure-root-prefix", s("md")),
+        # secure-root-prefix is deliberately absent (the reference ships "md").
+        # AppleARMPE::start reads it and, when present, casts it to OSData and
+        # stores it as the secure-root provider -- then leaves its "secure root
+        # ready" flag unset until the SEP calls callPlatformFunction
+        # ("SecureRootName").  This machine has no SEP (sepfw-load-at-boot is 0
+        # below), so nothing ever sets that flag: AppleS8000AESAccelerator::start
+        # blocks forever in callPlatformFunction("SecureRoot") and the AES
+        # accelerator is never registered, so AppleVirtualPlatformXART (and with
+        # it powerd and loginwindow) waits forever behind it.  With the property
+        # absent, AppleARMPE::start takes its "no secure root" path and sets the
+        # flag immediately; the AES driver already tolerates a missing secure
+        # root (it accepts kIOReturnUnsupported from SecureRoot and falls back).
         ("platform-name", bytes(32)),
         ("clock-frequency", u32(0)),
         ("time-stamp", s("Thu Jan 1 00:00:00 UTC 2026")),
