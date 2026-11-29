@@ -654,6 +654,49 @@ void gh_psci_bringup_secondaries(void)
 	}
 }
 
+/*
+ * The AES/XART windows (gh.h).  For the first bring-up pass these only report
+ * the register accesses so the protocol can be read off a boot; reads answer
+ * zero.  Once the sequence is known the same hooks implement it and raise
+ * the completion interrupt.
+ */
+static int gh_aes_owns(u64 ipa)
+{
+	return (ipa >= GH_AES0_BASE && ipa < GH_AES0_BASE + GH_AES_WINDOW_SIZE) ||
+	       (ipa >= GH_AES1_BASE && ipa < GH_AES1_BASE + GH_AES_WINDOW_SIZE);
+}
+
+static u64 gh_aes_off(u64 ipa)
+{
+	return ipa - (ipa >= GH_AES1_BASE ? GH_AES1_BASE : GH_AES0_BASE);
+}
+
+static u64 gh_aes_read(u64 ipa, u32 size)
+{
+	static u32 logged;
+
+	if (logged < 256) {
+		logged++;
+		gh_uart_puts("aes r ");
+		gh_loghex("off ", gh_aes_off(ipa));
+		gh_loghex("sz ", size);
+	}
+	return 0;
+}
+
+static void gh_aes_write(u64 ipa, u32 size, u64 value)
+{
+	static u32 logged;
+
+	if (logged < 256) {
+		logged++;
+		gh_uart_puts("aes w ");
+		gh_loghex("off ", gh_aes_off(ipa));
+		gh_loghex("val ", value);
+		gh_loghex("sz ", size);
+	}
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -727,6 +770,22 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 * map, not a device access: report it rather than returning
 		 * a plausible-looking zero.
 		 */
+		if ((iss & (1u << 24)) && gh_aes_owns(ipa)) {
+			if (is_write) {
+				u64 value = (srt == 31) ? 0 : regs[srt];
+
+				gh_aes_write(ipa, (u32)size, value & mask);
+			} else {
+				u64 value = gh_aes_read(ipa, (u32)size) & mask;
+
+				if (!(iss & (1u << 15)))	/* SF */
+					value &= 0xffffffffull;
+				if (srt != 31)
+					regs[srt] = value;
+			}
+			return elr + 4;
+		}
+
 		if ((iss & (1u << 24)) && gh_lantern_owns(ipa)) {
 			if (is_write) {
 				u64 value = (srt == 31) ? 0 : regs[srt];

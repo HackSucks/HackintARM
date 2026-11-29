@@ -892,6 +892,134 @@ static int patch_amfi_core_dump(u8 *img, u64 span, const gh_macho *m)
 }
 
 /*
+ * Do not let AMFI ask the platform for the AppleKeyStore service table.
+ *
+ * AMFI calls callPlatformFunction("AKSKernelServices") (AKS_services()).  In
+ * this environment that dispatch enters AppleVPKeyStore, which takes its
+ * IOCommandGate and then sleeps on an AppleARMPlatform mutex, so the key-store
+ * work-loop gate stays held.  powerd then blocks opening the key store
+ * (MKBDeviceUnlockedSinceBoot -> aks_get_lock_state -> IOServiceOpen), so it
+ * never services com.apple.PowerManagement.control, and loginwindow blocks in
+ * SLSSetLoginwindowConnection -> SLSUpdateSystemActivityWithLocation ->
+ * IOHIDPostEvent.  No session/UI is ever created; the screen stays black.
+ *
+ * AMFI already handles a failed lookup ("unable to get AKSKernelServices" /
+ * "const kks_services_t *AKS_services()"), so answer the call as failed
+ * instead of dispatching it.  The call is an authenticated indirect call right
+ * after the "AKSKernelServices" string is turned into an OSSymbol, followed by
+ * "cbz w0"; rewrite that one instruction to "mov w0, #1" and the cbz takes
+ * AMFI's error path.  The locator verifies the shape and leaves anything else
+ * alone.
+ */
+static int patch_amfi_aks_services(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char name[] = "AKSKernelServices";
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, at, q;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	str = find_cstring(img, span, name);
+	if (str == (u64)-1) {
+		gh_uart_puts("aks: string not found\n");
+		return 0;
+	}
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1) {
+		gh_uart_puts("aks: reference not found\n");
+		return 0;
+	}
+	for (at = ref; at + 8 <= span && at < ref + 0x100; at += 4) {
+		/* BLRAA Xt, Xn: the authenticated indirect call. */
+		if ((rd32(img + at) & 0xfffffc00u) != 0xd73f0800u) {
+			continue;
+		}
+		/* It is followed by "cbz w0, <success path>". */
+		if ((rd32(img + at + 4) & 0xff00001fu) != 0x34000000u) {
+			continue;
+		}
+		wr32(img + at, 0x52800020u);	/* mov w0, #1 */
+		/*
+		 * The shipped failure path then authenticates the cached-
+		 * services global (never populated here) with autda, which
+		 * PAC-panics on the NULL pointer: ldr x16, [x19]; autda x16,
+		 * x17; xpacd; cmp; brk.  Skip that check and go straight to
+		 * the epilogue, which returns the (zero) loaded pointer.
+		 */
+		for (q = at + 4; q + 4 <= span && q < at + 0xa0; q += 4) {
+			if (rd32(img + q) == 0xdac11a30u &&
+			    rd32(img + q - 12) == 0xf9400270u) {
+				wr32(img + q, 0x14000006u);	/* b +0x18 */
+				break;
+			}
+		}
+		gh_loghex("AMFI AKSKernelServices -> fail: ", 1);
+		return 1;
+	}
+	gh_uart_puts("aks: call shape unexpected, left alone\n");
+	return 0;
+}
+
+/*
+ * Do not wait on the host "SecureRoot" platform function.
+ *
+ * AppleVPKeyStore implements callPlatformFunction("AKSKernelServices") by
+ * calling callPlatformFunction("SecureRoot") inside its command-gate action.
+ * "SecureRoot" is a host service (like "SecureRootName"): no provider is
+ * registered in this environment, and AppleARMPE::callPlatformFunction spins
+ * on a completion flag waiting for one.  While it spins it holds the key-store
+ * gate, so powerd's aks_get_lock_state -> IOServiceOpen blocks, powerd stops
+ * servicing com.apple.PowerManagement.control, and loginwindow blocks in
+ * SLSSetLoginwindowConnection -> SLSUpdateSystemActivityWithLocation.
+ *
+ * The call sites ignore the result (they release the symbol and continue), so
+ * skip the dispatch: NOP the authenticated indirect call that
+ * IOPlatformExpert::callPlatformFunction is invoked through.  It is found by
+ * the "SecureRoot" string, its adrp+add, and the "movk x16, #0x988" PAC
+ * modifier that immediately precedes the blraa.  The AppleARMPE comparison of
+ * the same name uses a different modifier and is left alone.
+ */
+static int patch_apple_secure_root(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char name[] = "SecureRoot";
+	const u64 len = sizeof(name) - 1;
+	u64 delta = kc_link_delta(m);
+	u64 i, ref, q;
+	int sites = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	for (i = 0; i + len < span; i++) {
+		if (img[i] != (u8)name[0]) {
+			continue;
+		}
+		if (gh_memcmp(img + i, name, len) != 0 || img[i + len] != 0) {
+			continue;
+		}
+		ref = find_adrp_add(img, span, delta, delta + i);
+		if (ref == (u64)-1) {
+			continue;
+		}
+		for (q = ref + 4; q + 8 <= span && q < ref + 0x120; q += 4) {
+			if ((rd32(img + q) & 0xfffffc00u) != 0xd73f0800u) {
+				continue;	/* not BLRAA */
+			}
+			if (rd32(img + q - 4) != 0xf2e13110u &&
+			    (rd32(img + q - 4) & 0xffffffe0u) != 0xf2e13100u) {
+				continue;	/* not the callPlatformFunction PAC */
+			}
+			wr32(img + q, ARM64_NOP);
+			sites++;
+			break;
+		}
+	}
+	gh_loghex("vm platform SecureRoot calls skipped: ", (u64)sites);
+	return sites;
+}
+
+/*
  * Boot probes for the display swap path.
  *
  * The guest has a paravirtual display but never presents a frame.  The first
@@ -1177,6 +1305,12 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
 
 	/* AMFI's core-dump policy, answered "allow" (see above). */
 	applied += patch_amfi_core_dump(img, span, m);
+
+	/* AMFI's AKSKernelServices dispatch, answered "failed" (see above). */
+	applied += patch_amfi_aks_services(img, span, m);
+
+	/* Host "SecureRoot" platform calls, not dispatched (see above). */
+	applied += patch_apple_secure_root(img, span, m);
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);

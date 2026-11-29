@@ -70,6 +70,19 @@ void gh_stage2_init(void);
 #define GH_LANTERN_WINDOW_SIZE  0x00010000ull
 
 /*
+ * The virtual AES/XART crypto engine (compatible "aes,s8000"), which
+ * AppleVirtualPlatformXART drives on behalf of AppleVPKeyStore.  powerd's
+ * key-store open (AppleKeyStore::handleOpen -> xart_locker_call ->
+ * AppleVirtualPlatformXART) waits forever when nothing answers these
+ * registers, and that stalls loginwindow's session creation.  Trestle emulates
+ * the two windows, so stage 2 leaves them out like Lantern's.  They sit in the
+ * same unused peripheral window as Lantern, 0x12000 apart as on the AVP.
+ */
+#define GH_AES0_BASE            0x0b020000ull
+#define GH_AES1_BASE            0x0b032000ull
+#define GH_AES_WINDOW_SIZE      0x00004000ull
+
+/*
  * The GPU's VRAM carveout: the top of DRAM.  Apple's iBoot fills /vram with a
  * range like this, and IOSurfaceRoot::start registers the "PurpleGfxMem"
  * memory region from it; IOMobileFramebufferLegacy::create_default_fb_surface

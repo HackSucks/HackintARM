@@ -139,6 +139,15 @@ GICR_FRAME = 0x20000
 PL031_PHYS = 0x09010000            # PL031 RTC
 PL031_SIZE = 0x1000
 
+# The virtual AES/XART crypto engine ("aes,s8000"), emulated by Trestle.  Two
+# 16 KiB windows, 0x12000 apart as on the AVP; placed in the same unused
+# peripheral window as Lantern (below the PCIe MMIO32 window) so stage 2 can
+# leave them out without shadowing a real device.  Keep in step with gh.h.
+AES0_PHYS = 0x0B020000
+AES1_PHYS = 0x0B032000
+AES_SIZE = 0x4000
+AES_SPI = 0x32                     # raw GIC interrupt id, as the reference ADT
+
 # Lantern's two windows.  Stage 2 (gatehouse/src/stage2.c) traps exactly these
 # addresses, so this table and the page-table holes have to agree.
 #
@@ -265,6 +274,7 @@ PHANDLE_ARM_IO = 0x36
 PHANDLE_UART0 = 0x38
 PHANDLE_GIC = 0x39
 PHANDLE_PL031_RTC = 0x3D
+PHANDLE_AES = 0x3E
 PHANDLE_PCIE = 0x3F
 # Kept for the numbering, but not published by this machine: see the note above
 # /arm-io in build().  Trestle's AVP machine does carry the node.
@@ -660,6 +670,24 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("reg", u64(PL031_PHYS - SOC_BASE, PL031_SIZE)),
     )
 
+    # The virtual AES/XART crypto engine.  AppleVirtualPlatformXART binds to
+    # "aes,s8000" and AppleVPKeyStore drives it during the key-store open; with
+    # no node the client waits forever for it (powerd, then loginwindow).  The
+    # windows are emulated by Trestle, so the regs are published here.
+    aes = node(
+        "aes",
+        ("interrupt-parent", u32(PHANDLE_GIC)),
+        ("compatible", s("aes,s8000")),
+        ("reg", u64(AES0_PHYS - SOC_BASE, AES_SIZE,
+                    AES1_PHYS - SOC_BASE, AES_SIZE)),
+        ("interrupts", u32(AES_SPI, 1)),
+        ("AAPL,phandle", u32(PHANDLE_AES)),
+        ("clock-gates", u32(0x30)),
+        ("device_type", s("aes")),
+        ("name", s("aes")),
+        ("aes-version", u32(3)),
+    )
+
     # There is no PL061 button controller here.
     #
     # On the AVP the buttons hang off a PL061 GPIO controller with
@@ -788,7 +816,7 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         # third cell (the window size) is what iBoot publishes; 0 for the base
         # means "no SoC" and disables the serial console entirely.
         ("ranges", u64(0, SOC_BASE, SOC_SIZE)),
-        children=[gic, uart, pl031_rtc, pcie] + lantern_nodes,
+        children=[gic, uart, pl031_rtc, aes, pcie] + lantern_nodes,
     )
 
     # ---------------------------------------------------------------------

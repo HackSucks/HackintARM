@@ -104,7 +104,9 @@ static int s2_in_ram(u64 pa, u64 base, u64 top)
 	return pa >= base && pa < top;
 }
 
-/* Does [lo, hi) touch either Lantern window? */
+/* Does [lo, hi) touch an emulated device window?  Lantern's two windows and
+ * the AES/XART engine's two are all left out of stage 2 so the guest's
+ * accesses trap to Trestle. */
 static int s2_lantern_hit(u64 lo, u64 hi)
 {
 	u32 w;
@@ -116,6 +118,10 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 		if (base && lo < end && hi > base)
 			return 1;
 	}
+	if (lo < GH_AES0_BASE + GH_AES_WINDOW_SIZE && hi > GH_AES0_BASE)
+		return 1;
+	if (lo < GH_AES1_BASE + GH_AES_WINDOW_SIZE && hi > GH_AES1_BASE)
+		return 1;
 	return 0;
 }
 
