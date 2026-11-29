@@ -259,6 +259,32 @@ BTM on demand (57 s after the capture in that boot), and BTM then logs
 So `loginwindow` blocks in LaunchServices/BTM before it creates any window;
 that is why no setup/login UI ever appears.
 
+### The deadlock that stops the UI
+
+A later stackshot (captured after BTM was up, with the full symbolized
+`spindump`) shows the real chain — every thread blocked for 400+ seconds:
+
+- `loginwindow` main thread: `SLSSetLoginwindowConnection` (SkyLight) →
+  `create_session_owner_by_setting_loginwindow_connection` →
+  `SLSUpdateSystemActivityWithLocation` → `IOHIDPostEvent` →
+  `io_pm_hid_event_report_activity` → `mach_msg` to
+  `com.apple.PowerManagement.control` (owned by `powerd`) → blocked on a
+  turnstile waiting for `powerd`.
+- `powerd` "aks-client-queue": `MKBDeviceUnlockedSinceBoot` →
+  `aks_get_lock_state` → `IOServiceOpen` → `AppleVPKeyStore::newUserClient` →
+  `IOCommandGate::runAction` → `IOWorkLoop::closeGate` → blocked.
+- `kernel_task` "thread call kernel #1": AMFI →
+  `IOPlatformExpert::callPlatformFunction("AKSKernelServices")` →
+  `AppleVPKeyStore` (holds the command gate) → `AppleARMPlatform` →
+  `lck_mtx_sleep` → stuck.
+
+So an AMFI thread call into `AppleVPKeyStore` holds the key-store work-loop
+gate while sleeping on an `AppleARMPlatform` mutex; `powerd` cannot open the
+key store, so it never services `com.apple.PowerManagement.control`;
+`loginwindow` blocks reporting activity, so `SLSSetLoginwindowConnection`
+never returns and no session/UI is created.  (The earlier BTM wait was a
+separate, transient query.)
+
 ### The next diagnosis
 
 1. Rebuild with `mkcombined -data-inject` to install `/var/db/.AppleSetupDone`
