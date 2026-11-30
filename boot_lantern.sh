@@ -28,6 +28,20 @@ CPUS=${CPUS:-1}
 MON=${MON:-/tmp/qmon.sock}
 TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 
+# Keep the device tree's CPU count in step with -smp.  /cpus and the GIC
+# redistributor region must match the vCPUs QEMU actually creates, or
+# AppleARMGICv3 panics "CPU count (N) is larger than redistributor count (M)".
+# RAM is already dynamic (Gatehouse rewrites it at handover); the CPU count
+# can be, because the ESP is a plain FAT image we can update in place.
+if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; then
+	python3 "$ROOT/gatehouse/dt/build_adt.py" \
+		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
+		--cpus "$CPUS" --lantern --gsrp syscfg >/dev/null
+	mcopy -o -i "$ROOT/build/esp.img" \
+		"$ROOT/build/esp/gatehouse/gatehouse.adt" \
+		::/gatehouse/gatehouse.adt >/dev/null 2>&1 || true
+fi
+
 mkdir -p build/run
 QLOG=build/run/qemu-$TAG.log
 LLOG=build/run/lantern-$TAG.log
