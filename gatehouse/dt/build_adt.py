@@ -210,6 +210,15 @@ PCIE_ECAM_SIZE = 0x01000000         # 16 MB: 16 buses of 1 MB
 PCIE_MMIO_PCI_BASE = 0x10000000    # PCI side of the 32-bit MMIO window
 PCIE_MMIO_CPU_BASE = 0x10000000    # ... and its CPU side (identity mapped)
 PCIE_MMIO_SIZE = 0x2eff0000
+# With highmem on -- required for more than 3 GiB of guest RAM -- QEMU's 64-bit
+# PCIe MMIO window is at 0x80_0000_0000 (512 GiB).  UEFI puts the modern-only
+# virtio 64-bit BARs there, so /arm-io/pcie must translate that window too or
+# the guest cannot resolve the root disk's transport (the boot then stops in
+# the boot picker waiting for a root).  The parent is SoC-relative, like the
+# low window.
+PCIE_MMIO64_PCI_BASE = 0x8000000000
+PCIE_MMIO64_CPU_BASE = 0x8000000000
+PCIE_MMIO64_SIZE = 0x8000000000
 # INTx pin 0 of device 0 is GIC id 35 (SPI 3); gpex swizzles (dev + pin) % 4.
 # The AVP publishes 0x40 here because its first INTx is raw GIC id 0x40, which
 # is exactly what QEMU's own vmapple wires (irqmap[VMAPPLE_PCIE] = 0x20 SPI).
@@ -373,6 +382,20 @@ def u32(*values):
 
 def u64(*values):
     return struct.pack("<%dQ" % len(values), *values)
+
+
+def pcie_ranges_entry(flags, pci_base, cpu_base, size):
+    """One <child:3, parent:2, size:2> ranges group, cells low-word first.
+
+    The ADT stores the 64-bit address words little-endian (low word first),
+    unlike a DTB's big-endian cells; the existing 32-bit window and the working
+    reg encoding confirm it.  The parent address is SoC-relative.
+    """
+    parent = cpu_base - SOC_BASE
+    return u32(flags,
+               pci_base & 0xFFFFFFFF, (pci_base >> 32) & 0xFFFFFFFF,
+               parent & 0xFFFFFFFF, (parent >> 32) & 0xFFFFFFFF,
+               size & 0xFFFFFFFF, (size >> 32) & 0xFFFFFFFF)
 
 
 class Node:
@@ -761,11 +784,13 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         # CPU-side address is SoC-relative like every other address in this
         # table: the authentic AVP node says PCI 0x50000000 -> CPU 0x40000000
         # with the SoC base at 0x10000000, which is the identity mapping QEMU's
-        # vmapple implements (and gets right against the same ADT).
-        ("ranges", u32(0x02000000,
-                       PCIE_MMIO_PCI_BASE, 0,
-                       PCIE_MMIO_CPU_BASE - SOC_BASE, 0,
-                       PCIE_MMIO_SIZE, 0)),
+        # vmapple implements (and gets right against the same ADT).  The second
+        # group is the 64-bit window highmem adds; see PCIE_MMIO64_* above.
+        ("ranges",
+         pcie_ranges_entry(0x02000000, PCIE_MMIO_PCI_BASE,
+                           PCIE_MMIO_CPU_BASE, PCIE_MMIO_SIZE) +
+         pcie_ranges_entry(0x03000000, PCIE_MMIO64_PCI_BASE,
+                           PCIE_MMIO64_CPU_BASE, PCIE_MMIO64_SIZE)),
         # XNU's "interrupts" cells are raw GIC ids, so the INTx base is a raw
         # id too: SPI 3 is GIC id 35.
         ("interrupt-base", u32(PCIE_INTX_BASE)),

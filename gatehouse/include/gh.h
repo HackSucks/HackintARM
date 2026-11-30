@@ -48,6 +48,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs);
  * map.  gh_memory_discover() must succeed before anything asks for a base or
  * size; gatehouse never assumes an address or a capacity. */
 int gh_memory_discover(EFI_BOOT_SERVICES *bs);
+/* The loader's own image, which discovery must not report as guest RAM. */
+void gh_memory_set_loader(u64 base, u64 size);
 u64 gh_memory_base(void);
 u64 gh_memory_top(void);
 u64 gh_memory_size(void);

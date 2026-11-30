@@ -107,42 +107,61 @@ static volatile struct lantern_mailbox *find_mailbox(void *ram, uint64_t ram_byt
 					base = m->ram_base;
 					size = m->ram_size;
 					found = m->self_phys;
-					if (m->abi_version != LANTERN_ABI_VERSION ||
-					    m->struct_size != sizeof(*m) ||
-					    size == 0 || base + size < base ||
-					    found < base || found >= base + size ||
-					    pos + i * (size_t)host_page_size +
-					    within != found - base) {
-						fprintf(stderr,
-							"lantern-host: mailbox at %#" PRIx64
-							" does not describe this RAM "
-							"(abi %u size %u)\n",
-							found, m->abi_version,
-							m->struct_size);
+					{
+						uint64_t off = pos +
+						    i * (size_t)host_page_size +
+						    within;
+						uint64_t derived;
+
+						if (m->abi_version !=
+						    LANTERN_ABI_VERSION ||
+						    m->struct_size != sizeof(*m) ||
+						    size == 0 || base + size < base ||
+						    found < base ||
+						    found >= base + size ||
+						    found < off) {
+							fprintf(stderr,
+							    "lantern-host: mailbox at %#" PRIx64
+							    " does not describe this RAM "
+							    "(abi %u size %u)\n",
+							    found, m->abi_version,
+							    m->struct_size);
+							free(resident);
+							return NULL;
+						}
+						/*
+						 * The mailbox's ram_base is the
+						 * guest's managed DRAM window; the
+						 * file, however, starts at the
+						 * machine's RAM base, which can be
+						 * lower (the loader image is cut
+						 * out of the window).  The file
+						 * offset of the mailbox gives the
+						 * true base of byte 0.
+						 */
+						derived = found - off;
+						if (have_expect &&
+						    derived != expect_base) {
+							fprintf(stderr,
+							    "lantern-host: RAM base %#" PRIx64
+							    ", expected %#" PRIx64 "\n",
+							    derived, expect_base);
+							free(resident);
+							return NULL;
+						}
+						if (found - derived > ram_bytes ||
+						    ram_bytes == 0) {
+							fprintf(stderr,
+							    "lantern-host: mailbox RAM window "
+							    "is outside the file\n");
+							free(resident);
+							return NULL;
+						}
+						*ram_base = derived;
+						*ram_size = ram_bytes;
 						free(resident);
-						return NULL;
+						return m;
 					}
-					if (have_expect && base != expect_base) {
-						fprintf(stderr,
-							"lantern-host: mailbox says RAM "
-							"base %#" PRIx64 ", expected "
-							"%#" PRIx64 "\n", base,
-							expect_base);
-						free(resident);
-						return NULL;
-					}
-					if (found - base > ram_bytes ||
-					    size > ram_bytes) {
-						fprintf(stderr,
-							"lantern-host: mailbox RAM window "
-							"is outside the file\n");
-						free(resident);
-						return NULL;
-					}
-					*ram_base = base;
-					*ram_size = size;
-					free(resident);
-					return m;
 				}
 			}
 		}

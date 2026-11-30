@@ -1381,9 +1381,22 @@ static int load_and_jump(void)
 
 unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 {
-	(void)image_handle;
+	EFI_GUID li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+	EFI_LOADED_IMAGE *li = 0;
+
 	ST = st;
 	BS = st->BootServices;
+
+	/*
+	 * Remember where the firmware loaded this PE.  The guest gets one
+	 * contiguous DRAM window, and on a large machine the loader can land in
+	 * the middle of it; discovery cuts this range out so XNU cannot reuse
+	 * (and overwrite) the loader's code and EL2 state.
+	 */
+	if (!EFI_ERROR(BS->HandleProtocol(image_handle, &li_guid, (void **)&li)) &&
+	    li && li->ImageBase && li->ImageSize) {
+		gh_memory_set_loader((u64)li->ImageBase, li->ImageSize);
+	}
 
 	gh_uart_init();
 	banner();

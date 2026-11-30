@@ -40,6 +40,57 @@ static struct gh_run gh_runs[GH_RAM_RUNS];
 static u64 gh_ram_base;
 static u64 gh_ram_top;
 
+/* The loader's own image, excluded from the RAM it reports to the guest: XNU
+ * takes one contiguous DRAM window and would otherwise reuse (and overwrite)
+ * Gatehouse's code, EL2 stacks and stage-2 tables -- which sit wherever the
+ * firmware loaded the PE.  Set from efi_main before discovery. */
+static u64 gh_loader_lo;
+static u64 gh_loader_hi;
+
+void gh_memory_set_loader(u64 base, u64 size)
+{
+	gh_loader_lo = base;
+	gh_loader_hi = (size && base + size > base) ? base + size : 0;
+}
+
+/* Cut [lo, hi) out of the usable runs, splitting one that contains it. */
+static void gh_memory_exclude(u32 *pn, u64 lo, u64 hi)
+{
+	u32 i, n = *pn;
+
+	if (!hi || hi <= lo) {
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		struct gh_run r = gh_runs[i];
+
+		if (hi <= r.lo || lo >= r.hi) {
+			continue;
+		}
+		if (lo <= r.lo && hi >= r.hi) {
+			u32 j;
+
+			for (j = i; j + 1 < n; j++) {
+				gh_runs[j] = gh_runs[j + 1];
+			}
+			n--;
+			i--;
+		} else if (lo <= r.lo) {
+			gh_runs[i].lo = hi;
+		} else if (hi >= r.hi) {
+			gh_runs[i].hi = lo;
+		} else {
+			if (n < GH_RAM_RUNS) {
+				gh_runs[n].lo = hi;
+				gh_runs[n].hi = r.hi;
+				n++;
+			}
+			gh_runs[i].hi = lo;
+		}
+	}
+	*pn = n;
+}
+
 static int gh_memory_usable(u32 type)
 {
 	switch (type) {
@@ -157,6 +208,16 @@ int gh_memory_discover(EFI_BOOT_SERVICES *bs)
 	if (dropped) {
 		gh_log("memory          : map too large, extra descriptors ignored\n");
 	}
+
+	/*
+	 * Keep the loader out of the guest's DRAM.  XNU takes one contiguous
+	 * window and will reuse anything in it; on a large machine the firmware
+	 * may load this PE in the middle of RAM, and then XNU overwrites the
+	 * EL2 stacks and stage-2 tables (a random instruction abort later in
+	 * the boot).  Reporting the runs with the image cut out moves the
+	 * window past it.
+	 */
+	gh_memory_exclude(&n, gh_loader_lo, gh_loader_hi);
 
 	gh_memory_merge(n);
 

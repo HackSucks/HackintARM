@@ -36,7 +36,8 @@ OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o
 HDRS := $(wildcard include/*.h)
 
 LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
-           /nodefaultlib /out:$(TARGET) /debug:none /opt:noref
+           /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
+           /base:0x40200000
 
 .PHONY: all clean
 all: $(TARGET)

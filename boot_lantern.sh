@@ -6,6 +6,8 @@
 #   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
 #   ROOTFMT   qcow2|raw (default qcow2)
 #   MEM       guest RAM (default 3G)
+#   RAMFILE   backing file for guest RAM (default /tmp/lantern.shm, tmpfs);
+#             point this at a real disk for MEM above the host's free RAM
 #   CPUS      vCPU count; the ADT is regenerated to match (default 2)
 #   TB_SIZE   TCG translation cache in MiB (default 2048)
 #   CONFIG    optional config.txt to install on the ESP for this boot
@@ -75,7 +77,7 @@ pkill -9 -x lantern-host 2>/dev/null || true
 pkill -9 -x qemu-system-aar 2>/dev/null || true
 sleep 1
 
-SHM_FILE=/tmp/lantern.shm
+SHM_FILE=${RAMFILE:-/tmp/lantern.shm}
 rm -f "$SHM_FILE"
 truncate -s "$MEM" "$SHM_FILE"
 
@@ -101,7 +103,7 @@ fi
 read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
 qemu-system-aarch64 \
 	-accel "tcg,thread=multi,tb-size=$TB_SIZE" \
-	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,highmem=off,memory-backend=lantern_ram" \
+	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,memory-backend=lantern_ram" \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
 	-m "$MEM" \

@@ -262,7 +262,8 @@ Useful variables (see the headers of the scripts):
 | `TB_SIZE=` | TCG translation cache in MiB (default 2048) |
 | `CONFIG=` | `config.txt` to install on the ESP for this boot |
 | `QEMU_EXTRA=` | extra QEMU args (e.g. `-device ramfb` to give the firmware a GOP) |
-| `MEM=` | guest RAM (the Lantern shared file is the same size) |
+| `MEM=` | guest RAM (any size; highmem is on and the ADT describes the 64-bit PCIe window) |
+| `RAMFILE=` | guest RAM backing file (default `/tmp/lantern.shm`; use disk for large `MEM`) |
 | `TAG=` | names the run's logs under `build/run/` |
 | `MON=` | QEMU monitor socket |
 | `KERNEL=` | kernel collection to boot (`qemu/run.sh`) |
@@ -277,6 +278,15 @@ Useful variables (see the headers of the scripts):
 Partition in `build/esp`, and starts QEMU with AAVMF, GICv3 and a GDB stub on
 `:1234` (opt-in with `GDB=1`). `boot_lantern.sh` uses the same `build/esp` but
 adds the shared RAM object, the host consumer and the Lantern machine flags.
+
+RAM above 3 GiB works: QEMU's `highmem` is on, `/arm-io/pcie` describes the
+64-bit MMIO window the modern virtio BARs are placed in, and Gatehouse links
+the PE at 0x40200000 so its own image sits below the DRAM window it reports to
+XNU (XNU reuses anything inside that window, which would otherwise clobber the
+EL2 stacks and stage-2 tables). The CPU count is independent: the ADT is
+regenerated per `CPUS`. More vCPUs speed up parallel daemon bring-up but not
+the single-threaded OOBE render, which is CPU-bound under TCG (8 vCPUs can be
+*slower* there than 4).
 
 Root images are assembled by `tools/mkcombined`; the current bring-up images are
 40 GB containers with the decrypted dyld shared cache and the transplanted

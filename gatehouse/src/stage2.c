@@ -61,8 +61,8 @@
  * need an L2 and two more L3 tables.  The pools are generous because a
  * missing table would silently drop memory; the builder logs if it runs out
  * instead of corrupting a neighbour. */
-#define S2_MAX_L2      8
-#define S2_MAX_L3      16
+#define S2_MAX_L2      16
+#define S2_MAX_L3      32
 
 static u64 s2_l1[S2_ENTRIES] __attribute__((aligned(4096)));
 static u64 s2_l2_pool[S2_MAX_L2][S2_ENTRIES] __attribute__((aligned(4096)));

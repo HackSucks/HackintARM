@@ -204,7 +204,7 @@ mcopy -s -i "$ESPIMG" "$ESP/gatehouse" ::/gatehouse
 # memory map, so MEM is the only place a capacity is chosen and every value
 # here follows it.  The host adapter learns the window from the mailbox in
 # the guest's RAM, not from a hardcoded base.
-MACHINE="virt,gic-version=3,highmem-ecam=off,highmem=off"
+MACHINE="virt,gic-version=3,highmem-ecam=off"
 LANTERN_ARGS=()
 RAMFILE=""
 HOSTPID=""
@@ -260,21 +260,16 @@ QARGS=(
   # all; it also matches the reference platform, whose ECAM is low
   # (0x40000000).  See PCIE_ECAM_PHYS in gatehouse/dt/build_adt.py.
   #
-  # highmem=off removes QEMU's 64-bit PCI MMIO aperture (0x8000000000..).
-  # Without it, UEFI allocates the modern virtio BAR (BAR4: 64-bit
-  # prefetchable, 16 KB, and the only place a modern-only virtio device puts
-  # its common/notify/device config) up in that aperture, where nothing in the
-  # guest's tree describes it: the AVP's /arm-io/pcie carries a single 32-bit
-  # "ranges" entry because Apple's own PCIe devices are 32-bit only.  XNU then
-  # has no IODeviceMemory for the virtio transport, the transport never brings
-  # up AppleVirtIOBlock, no IOMedia appears and the kernel sits in the boot
-  # picker waiting for a root.  With the aperture gone, UEFI falls back to
-  # placing 64-bit BARs inside the 32-bit window (0x10000000..0x13ff0000),
-  # which our "ranges" already describes.  The price is the RAM above 4G:
-  # highmem=off leaves 3G at 0x40000000..0x100000000 with the default MEM.
+  # highmem is on (the machine default).  QEMU then exposes RAM above 4 GiB,
+  # which is required for a 6/8 GiB guest (the NPC-tablet / M1 profiles), and a
+  # 64-bit PCI MMIO aperture at 0x8000000000.  UEFI allocates the modern
+  # virtio BAR (BAR4: 64-bit prefetchable, 16 KB) up in that aperture, so
+  # /arm-io/pcie now describes it too (PCIE_MMIO64_* in build_adt.py); without
+  # that range XNU has no IODeviceMemory for the transport, AppleVirtIOBlock
+  # never starts, and the kernel sits in the boot picker waiting for a root.
   # Gatehouse reads the firmware memory map on every boot and rewrites
-  # /chosen dram-base and dram-size, /pram and the /arm-io window to match,
-  # so MEM is the only place a capacity is chosen.
+  # /chosen dram-base and dram-size, so MEM is the only place a capacity is
+  # chosen; a 6 GiB guest is one contiguous [0x40000000, 0x1c0000000) run.
   -M "$MACHINE"
   -cpu "$CPU"
   -m "$MEM"
