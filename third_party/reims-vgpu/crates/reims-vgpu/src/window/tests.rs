@@ -205,7 +205,7 @@ fn a_window_display_has_every_callback() {
     (core.cursor_move_handler().unwrap())();
     assert_eq!(*log.lock(), ["host mode 640x480 0x7"]);
     let window = d.window().unwrap();
-    assert_eq!((window.port(), window.title()), (1, "Reims vGPU (port 1)"));
+    assert_eq!((window.port(), window.title()), (1, "Lantern powered by reims-vgpu (port 1)"));
     assert!(!window.match_host_screen() && !window.is_closed());
     assert_eq!(core.size_in_millimeters(), (400.0, 300.0));
     assert_eq!(core.scale_factor(), 0);

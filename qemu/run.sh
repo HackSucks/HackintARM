@@ -141,6 +141,12 @@ mkdir -p "$ESP/EFI/BOOT" "$ESP/gatehouse"
 cp "$GH/BOOTAA64.EFI" "$ESP/EFI/BOOT/BOOTAA64.EFI"
 cp "$KERNEL" "$ESP/gatehouse/kernel"
 cp "$ROOT/build/gatehouse.adt" "$ESP/gatehouse/gatehouse.adt"
+# The boot configuration read by Gatehouse (see gatehouse/include/config.h).
+# A user-edited copy on the ESP wins only until the next run.sh, which stages a
+# fresh ESP; edit gatehouse/config.txt to change the shipped defaults.
+if [[ -f "$GH/config.txt" ]]; then
+  cp "$GH/config.txt" "$ESP/gatehouse/config.txt"
+fi
 if [[ -f "$TRUSTCACHE" ]]; then
   cp "$TRUSTCACHE" "$ESP/gatehouse/trustcache"
 else

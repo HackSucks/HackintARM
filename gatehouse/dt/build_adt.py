@@ -980,9 +980,11 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
     chosen = node(
         "chosen",
         ("AAPL,phandle", u32(PHANDLE_CHOSEN)),
-        # Gatehouse overrides this with GH_CMD_LINE; keep the two in step --
-        # including cpus=N, which Gatehouse derives from this same tree's
-        # /cpus child count (see gh_adt_count_children() in src/adt.c).
+        # Placeholder for tools that read /chosen/boot-args.  The command line
+        # XNU actually parses is boot_args.CommandLine, which Gatehouse builds
+        # at boot from its base flags plus config.txt (see include/config.h);
+        # the `cpus=%d` here is just the tree's default.  Keep the flags in
+        # spirit in step, but the loader's string wins.
         ("boot-args", s("debug=0x14e -v -noprogress serial=3 cpus=%d "
                         "kextlog=0xfff keepsyms=1 exe_boothash_salt=0" % cpus)),
         # IOKitBSDInit() (IOKit/IOKitBSDInit.cpp) reads this to find the root

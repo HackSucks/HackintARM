@@ -1,0 +1,33 @@
+# Gatehouse boot configuration.
+#
+# This file lives on the ESP next to the kernel, as \gatehouse\config.txt.
+# Gatehouse reads it at boot, so these settings can change without rebuilding
+# anything.  An absent file, or a key left commented out, uses the default
+# shown.  The format is one `key=value` per line; `#` starts a comment.
+#
+# After editing a copy on the ESP, no rebuild is needed -- just reboot:
+#
+#   mcopy -o -i build/esp.img config.txt ::/gatehouse/config.txt
+
+# Extra kernel boot arguments, appended to Gatehouse's own.  Example:
+#   bootargs=-x -lilubetaall
+bootargs=
+
+# Show the kernel's early and regular boot log on the serial port.  This is the
+# OpenCore `-v` equivalent: 1 adds `-v kextlog=0xfff` and keeps the early
+# `debug=` printing; 0 boots quiet (Gatehouse's own output still goes to the
+# serial port).
+boot-log=1
+
+# Ask for the Apple logo and progress bar by dropping `-noprogress`.
+# NOTE: this needs a boot framebuffer.  Until Gatehouse publishes one the
+# default of 0 keeps PE_init_iokit() from asserting on a zero display size.
+boot-logo=0
+
+# XNU serial console mode (`serial=`): 0 none, 1 output, 2 input,
+# 3 output+input.  3 is what exposes hw.serialdebugmode to launchd.
+serial=3
+
+# `debug=` flags in hex.  0x14e enables the early kernel print log (plus the
+# KDP bits); set 0 to silence it.
+debug=0x14e

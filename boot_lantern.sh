@@ -6,6 +6,8 @@
 #   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
 #   ROOTFMT   qcow2|raw (default qcow2)
 #   MEM       guest RAM (default 3G)
+#   CPUS      vCPU count; the ADT is regenerated to match (default 1)
+#   CONFIG    optional config.txt to install on the ESP for this boot
 #   MON       QEMU monitor socket (default /tmp/qmon.sock)
 #   TAG       log tag (default timestamp)
 set -uo pipefail
@@ -40,6 +42,15 @@ if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; the
 	mcopy -o -i "$ROOT/build/esp.img" \
 		"$ROOT/build/esp/gatehouse/gatehouse.adt" \
 		::/gatehouse/gatehouse.adt >/dev/null 2>&1 || true
+fi
+
+# Optional boot configuration: CONFIG=/path/to/config.txt installs that file
+# as \gatehouse\config.txt for this boot (boot args, boot log, logo, serial and
+# debug flags -- see gatehouse/config.txt).  Without CONFIG the ESP keeps
+# whatever config.txt it already carries.
+if [ -n "${CONFIG:-}" ] && [ -f "$CONFIG" ] && [ -f "$ROOT/build/esp.img" ]; then
+	mcopy -o -i "$ROOT/build/esp.img" "$CONFIG" ::/gatehouse/config.txt \
+		>/dev/null 2>&1 || true
 fi
 
 mkdir -p build/run

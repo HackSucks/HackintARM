@@ -187,6 +187,15 @@ int gh_lantern_configure_adt(const u8 *dt, u64 size)
 	return 0;
 }
 
+/*
+ * Per-access MMIO tracing.  Off by default: each line is a slow EL2 UART
+ * write, and the guest polls the FIFO doorbell thousands of times, so the
+ * log is pure boot cost.  Build with -DGH_LANTERN_TRACE=1 to bring it back.
+ */
+#ifndef GH_LANTERN_TRACE
+#define GH_LANTERN_TRACE 0
+#endif
+
 /* Lines traced per device before only a periodic count is printed. */
 #define LANTERN_TRACE_LIMIT     96u
 #define LANTERN_TRACE_PERIOD    0x3ffu
@@ -517,6 +526,7 @@ void gh_lantern_deliver_irqs(void) { }
 static void lantern_trace(struct lantern_dev *dev, int write, u32 off,
 			  u32 size, u64 value, u64 pc, const char *name)
 {
+#if GH_LANTERN_TRACE
 	gh_uart_puts("lantern: ");
 	gh_uart_puts(dev->name);
 	gh_uart_puts(write ? " wr  off " : " rd  off ");
@@ -530,10 +540,12 @@ static void lantern_trace(struct lantern_dev *dev, int write, u32 off,
 	gh_uart_puts(" pc ");
 	gh_uart_puthex(pc);
 	gh_uart_putc('\n');
+#endif
 }
 
 static void lantern_count(struct lantern_dev *dev, int write)
 {
+#if GH_LANTERN_TRACE
 	u32 n = write ? dev->writes : dev->reads;
 
 	if (n >= LANTERN_TRACE_LIMIT && (n & LANTERN_TRACE_PERIOD) == 0) {
@@ -543,6 +555,10 @@ static void lantern_count(struct lantern_dev *dev, int write)
 		gh_uart_puthex(n);
 		gh_uart_putc('\n');
 	}
+#else
+	(void)dev;
+	(void)write;
+#endif
 }
 
 /*
@@ -557,9 +573,11 @@ static void lantern_pend_gic(u32 id)
 	    (volatile u32 *)(gh_gicd_base() + 0x200u + 4u * (id / 32u));
 
 	*ispendr = 1u << (id % 32u);
+#if GH_LANTERN_TRACE
 	gh_uart_puts("lantern: pended irq ");
 	gh_uart_puthex(id);
 	gh_uart_putc('\n');
+#endif
 }
 
 u64 gh_lantern_mmio_read(u64 ipa, u32 size, u64 pc)

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 HackintARM contributors
+
+/*
+ * gatehouse/include/config.h - the optional `/gatehouse/config.txt` settings.
+ *
+ * Gatehouse reads one small `key=value` file from the ESP, next to the kernel
+ * (`\gatehouse\config.txt`).  It lets a boot be adjusted without rebuilding
+ * the loader: the extra kernel boot arguments, whether the boot log is shown,
+ * whether the Apple logo/progress bar is requested, and the serial/debug
+ * flags.  Missing file, missing keys and blank values all fall back to the
+ * shipped defaults, so a machine with no config.txt boots exactly as it did
+ * before this file existed.
+ *
+ * The parser is deliberately tiny (no libc, fixed-size fields): it is the
+ * bootloader's only text configuration surface, not a general-purpose one.
+ */
+#ifndef GATEHOUSE_CONFIG_H
+#define GATEHOUSE_CONFIG_H
+
+#include "gh.h"
+
+#define GH_CONFIG_BOOTARGS_MAX 256
+#define GH_CONFIG_DEFAULT_DEBUG 0x14eu
+
+struct gh_config {
+	/* Extra kernel boot arguments, appended verbatim. */
+	char bootargs[GH_CONFIG_BOOTARGS_MAX];
+
+	/* 1 = show the kernel's early and regular boot log (the `-v` /
+	 * OpenCore-equivalent): adds `-v kextlog=0xfff` and keeps the early
+	 * `debug=` printing. 0 = quiet. */
+	int boot_log;
+
+	/* 1 = ask for the Apple logo and progress bar, i.e. do not pass
+	 * `-noprogress`. 0 = the bring-up default: no boot graphics. */
+	int boot_logo;
+
+	/* XNU `serial=` console mode: bit 0 output, bit 1 input, bit 3 base tty.
+	 * 3 is output+input, which is what makes `hw.serialdebugmode` appear. */
+	int serial;
+
+	/* `debug=` flags.  `debug_set` says whether the user chose them; when
+	 * it is 0 the loader uses GH_CONFIG_DEFAULT_DEBUG (or drops them
+	 * entirely if boot_log is off). */
+	int debug_set;
+	u32 debug;
+};
+
+void gh_config_defaults(struct gh_config *c);
+
+/*
+ * Parse the file contents.  Lines are `key=value`; surrounding whitespace is
+ * trimmed; `#` at the start of a line and unknown keys are ignored.  Returns
+ * the number of settings applied, or -1 on a NULL argument.  `buf` need not
+ * be NUL-terminated.
+ */
+int gh_config_parse(struct gh_config *c, const char *buf, u64 len);
+
+/* Print the resolved settings, one compact line each, over the UART. */
+void gh_config_describe(const struct gh_config *c);
+
+#endif /* GATEHOUSE_CONFIG_H */

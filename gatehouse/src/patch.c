@@ -1255,44 +1255,6 @@ applied += patch_probe(img, span, "threadsignal",
 	return applied;
 }
 
-/* Decode a B.cond target; (u64)-1 when `insn` is not a B.cond. */
-static u64 bcond_target(u32 insn, u64 pc)
-{
-	i64 imm;
-
-	if ((insn & 0xff000010u) != 0x54000000u) {
-		return (u64)-1;
-	}
-	imm = (i64)((insn >> 5) & 0x3ffffu);
-	if (imm & (1 << 18)) {
-		imm -= (1 << 19);
-	}
-	return pc + (u64)(imm << 2);
-}
-
-/* Encode "b <target>" at `pc`; 0 when out of range or unaligned. */
-static u32 encode_b(u64 pc, u64 target)
-{
-	i64 off = (i64)(target - pc);
-
-	if ((off & 3) != 0 || off < -(1 << 27) || off >= (1 << 27)) {
-		return 0;
-	}
-	return 0x14000000u | ((u32)(off >> 2) & 0x03ffffffu);
-}
-
-/* Encode "b.<cond> <target>" at `pc`; 0 when out of range or unaligned. */
-static u32 encode_bcond(u32 cond, u64 pc, u64 target)
-{
-	i64 off = (i64)(target - pc);
-
-	if ((off & 3) != 0 || off < -(1 << 20) || off >= (1 << 20)) {
-		return 0;
-	}
-	return 0x54000000u | (((u32)(off >> 2) & 0x7ffffu) << 5) |
-	    (cond & 0xfu);
-}
-
 /*
  * The virtual SEP is absent, so AppleVirtualPlatformXART::load() cannot read
  * the NVMe EAN: ean() blocks and then panics, and a NULL EAN faults in

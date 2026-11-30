@@ -673,6 +673,13 @@ void gh_psci_bringup_secondaries(void)
  */
 #define GH_AES_REG_WORDS  0x100u	/* covers every offset seen so far */
 
+/* Per-access AES tracing is off by default: the key store issues thousands of
+ * commands and every trace line is a slow EL2 UART write.  Build with
+ * -DGH_AES_TRACE=1 to bring it back. */
+#ifndef GH_AES_TRACE
+#define GH_AES_TRACE 0
+#endif
+
 static u32 gh_aes_regs[2][GH_AES_REG_WORDS];
 static u32 gh_aes_status18;	/* command-complete bits, write-1-to-clear */
 static u32 gh_aes_done30;	/* id of the last completed command (reg 0x30) */
@@ -717,7 +724,7 @@ static void gh_aes_deliver_irq(void)
 
 	if (!gh_aes_cmd_pending)
 		return;
-	if (gh_aes_fifo_logged < 4096) {
+	if (GH_AES_TRACE && gh_aes_fifo_logged < 4096) {
 		gh_aes_fifo_logged++;
 		gh_uart_puts("aes: try\n");
 		gh_loghex("seq ", gh_aes_cmd_seq);
@@ -738,9 +745,11 @@ static void gh_aes_deliver_irq(void)
 	ispendr = (volatile u32 *)(gh_gicd_base() + 0x200u +
 				   4u * (GH_AES_IRQ_ID / 32u));
 	*ispendr = 1u << (GH_AES_IRQ_ID % 32u);
-	gh_uart_puts("aes: pended completion irq\n");
-	gh_loghex("aes irq ", GH_AES_IRQ_ID);
-	gh_loghex("aes seq ", gh_aes_cmd_seq);
+	if (GH_AES_TRACE) {
+		gh_uart_puts("aes: pended completion irq\n");
+		gh_loghex("aes irq ", GH_AES_IRQ_ID);
+		gh_loghex("aes seq ", gh_aes_cmd_seq);
+	}
 }
 
 /*
@@ -759,8 +768,10 @@ static void gh_aes_complete_now(void)
 	ispendr = (volatile u32 *)(gh_gicd_base() + 0x200u +
 				   4u * (GH_AES_IRQ_ID / 32u));
 	*ispendr = 1u << (GH_AES_IRQ_ID % 32u);
-	gh_uart_puts("aes: pended completion irq\n");
-	gh_loghex("aes seq ", gh_aes_cmd_seq);
+	if (GH_AES_TRACE) {
+		gh_uart_puts("aes: pended completion irq\n");
+		gh_loghex("aes seq ", gh_aes_cmd_seq);
+	}
 }
 
 static u64 gh_aes_read(u64 ipa, u32 size)
@@ -770,7 +781,7 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 
 	(void)size;
 	if (off == 0x18u) {
-		if (gh_aes_fifo_logged < 4096) {
+		if (GH_AES_TRACE && gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes r18 ");
 			gh_loghex("v ", gh_aes_status18);
@@ -778,7 +789,7 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 		return gh_aes_status18;
 	}
 	if (off == 0x30u) {		/* id of the last completed command */
-		if (gh_aes_fifo_logged < 4096) {
+		if (GH_AES_TRACE && gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes r30 ");
 			gh_loghex("v ", gh_aes_done30);
@@ -802,8 +813,10 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 
 	(void)size;
 	if (off == 0x18u) {
-		gh_uart_puts("aes w18 ");
-		gh_loghex("v ", v);
+		if (GH_AES_TRACE) {
+			gh_uart_puts("aes w18 ");
+			gh_loghex("v ", v);
+		}
 		gh_aes_status18 &= ~v;	/* write-1-to-clear */
 		return;
 	}
@@ -811,7 +824,7 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 		gh_aes_regs[gh_aes_win(ipa)][word] = v;
 
 	if (gh_aes_is_fifo(off)) {
-		if (gh_aes_fifo_logged < 4096) {
+		if (GH_AES_TRACE && gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes fifo w ");
 			gh_loghex("val ", v);

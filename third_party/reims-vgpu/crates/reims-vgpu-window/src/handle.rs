@@ -60,7 +60,7 @@ use crate::policy;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a window's title starts with.
-pub const TITLE: &str = "Reims vGPU";
+pub const TITLE: &str = "Lantern powered by reims-vgpu";
 
 /// The title of the window of the display on `port`: [`TITLE`], then " (port N)" for a port N
 /// other than 0. The display's name is not in it.
@@ -583,12 +583,12 @@ impl Window {
 mod tests {
     use super::*;
 
-    /// "Reims vGPU", then the port when it is not 0
+    /// "Lantern powered by reims-vgpu", then the port when it is not 0
     #[test]
     fn a_window_s_title_is_reims_vgpu_and_its_port() {
-        assert_eq!(title(0), "Reims vGPU");
-        assert_eq!(title(1), "Reims vGPU (port 1)");
-        assert_eq!(title(7), "Reims vGPU (port 7)");
+        assert_eq!(title(0), "Lantern powered by reims-vgpu");
+        assert_eq!(title(1), "Lantern powered by reims-vgpu (port 1)");
+        assert_eq!(title(7), "Lantern powered by reims-vgpu (port 7)");
     }
 
     /// Events go to the host's callbacks in order while the window lives; its end, inside the

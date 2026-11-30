@@ -11,12 +11,14 @@ Gatehouse — Trestle at EL2, XNU at EL1 — with **working SMP**, to `launchd`,
 `loginwindow` and a running `WindowServer`, and **macOS draws through Lantern**:
 the paravirtual GPU registers, the display links, the guest presents frames and
 the host encodes them 1:1 into a window. The first-boot **Setup Assistant
-(OOBE) renders** — the screenshot below is its language chooser.
+(OOBE) renders** — the screenshot below is its "hello" greeting, the first
+screen, before language selection.
 
 ![macOS Setup Assistant running under HackintARM](docs/oobe.png)
 
-*The macOS 27 Setup Assistant, drawn through Lantern (reims-vgpu on Vulkan) on
-QEMU `virt`: the language chooser of the first-boot OOBE.*
+*The macOS 27 Setup Assistant's "hello" screen — the first OOBE screen, before
+language selection — drawn through Lantern (reims-vgpu on Vulkan) on QEMU
+`virt`.*
 
 The remaining frontier is getting all the way through the Setup Assistant to a
 usable desktop: the key store (AKS) and a few daemons are still degraded. See
@@ -94,7 +96,7 @@ HackintARM is an umbrella project. All three parts are bridge-themed.
 | Sub-project | Role | Code |
 |---|---|---|
 | **Gatehouse** | The freestanding UEFI bootloader. Loads the kernel collection, builds the Apple Device Tree (ADT), supplies NVRAM, the trust cache and boot arguments, and jumps to XNU. Portable: the only board-specific input is the ADT description. | [`gatehouse/`](gatehouse/) |
-| **Trestle** | The platform layer at EL2. Provides the AVP devices and services macOS expects — device tree, NVRAM, RTC, panic log, PCIe, stage 2, and the trapped paravirtual GPU/IOSurface windows — on machines that do not implement Apple's paravirtual interfaces. | [`trestle/`](trestle/) |
+| **Trestle** | The platform layer at EL2. Provides the AVP devices and services macOS expects — device tree, NVRAM, RTC, panic log, PCIe, stage 2, and the trapped paravirtual GPU/IOSurface windows — on machines that do not implement Apple's paravirtual interfaces. It is **already on the boot path**: Gatehouse builds Trestle's device tree and installs and runs its EL2 vectors, stage 2 and MMIO traps today; the [`trestle/`](trestle/) library is the in-progress extraction of that code into a reusable, host-tested form. | [`gatehouse/src/`](gatehouse/src/), [`trestle/`](trestle/) |
 | **Lantern** | The paravirtual GPU. Speaks VMApple's graphics protocol to the guest and translates it to a real GPU: Vulkan first, bare-metal GPU backends later. | [`docs/lantern.md`](docs/lantern.md) |
 
 Trestle is designed to be machine-portable: device models never hard-code an
@@ -152,6 +154,75 @@ compatibility work happens in Gatehouse at load time, not in Apple's binaries.
 
 ---
 
+## Build and boot
+
+Three artefacts: the bootloader ESP (`build/esp.img`), the root disk
+(`combined.img`) and the GPU host (`lantern/host/lantern-host`).
+
+The root disk is built from a decrypted macOS restore image. If you do not
+already have one, produce it first; the extraction pipeline is described in
+[`docs/ipsw.md`](docs/ipsw.md):
+
+```sh
+python3 tools/ipsw_extract.py ...     # pull the members out of the IPSW
+python3 tools/im4p_extract.py ...     # unwrap IMG4/IM4P
+python3 tools/aea_decrypt.py ...      # decrypt the AEA root to raw APFS
+tools/mkisc ...                       # build the iSC/xART container
+```
+
+Then:
+
+```sh
+# 1. Bootloader + ESP: a 128 MiB FAT image holding Gatehouse, the ADT, the
+#    kernel collection, the trust cache and config.txt.  KERNEL and the trust
+#    cache come from the decrypted IPSW (see docs/ipsw.md).
+make -C gatehouse LANTERN=1
+mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
+python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
+    --cpus 2 --lantern --gsrp syscfg
+cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
+cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
+cp gatehouse/config.txt build/esp/gatehouse/config.txt
+cp kernel/kernelcache.release.vma2.kc build/esp/gatehouse/kernel
+cp kernel/trustcache.release.vma2 build/esp/gatehouse/trustcache
+rm -f build/esp.img && truncate -s 128M build/esp.img
+mkfs.vfat -F 32 build/esp.img
+mcopy -s -i build/esp.img build/esp/EFI ::/EFI
+mcopy -s -i build/esp.img build/esp/gatehouse ::/gatehouse
+
+# 2. Root disk: a combined System + Data + Preboot APFS container, plus the
+#    iSC partition macOS 27 expects (-isc).  -dyld installs the decrypted dyld
+#    shared cache.  -size must leave room for the source plus Data/Preboot;
+#    40 GiB is the bring-up size.  See tools/mkcombined/README.md.
+(cd tools/mkcombined && go build -o ../../build/bin/mkcombined .)
+build/bin/mkcombined -src /path/to/System-root.img -out combined.img \
+    -size 42949672960 -isc isc-container.img -dyld /path/to/dyld
+
+# 3. GPU host.  Build the vendored reims-vgpu dist where boot_lantern.sh
+#    expects it, then build the consumer against its pkg-config file.
+(cd third_party/reims-vgpu && cargo xtask dist --platform vulkan \
+    --profile release --out ../../build/reims-dist-2)
+export PKG_CONFIG_PATH="$PWD/build/reims-dist-2/lib/pkgconfig"
+make -C lantern/host
+
+# 4. Boot.  ROOTFMT is raw for the combined image, qcow2 for an overlay.
+CPUS=2 ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
+```
+
+`boot_lantern.sh` boots the existing `build/esp.img`, regenerates the ADT with
+the same `CPUS` it gives `-smp`, starts `lantern-host` with the session's
+Wayland/X11 display so its SDL window opens, and boots QEMU `virt` with
+`virtualization=on`. `qemu/run.sh` is the alternative: with `LANTERN=1` it
+rebuilds and stages the ESP itself, then boots the same machine.
+
+The boot is tunable without a rebuild through
+[`\gatehouse\config.txt`](docs/config.md): extra kernel boot args, the boot log
+(the OpenCore `-v` equivalent), the Apple logo/progress-bar request, and the
+serial/debug flags. `boot_lantern.sh` accepts `CONFIG=/path/to/config.txt` to
+install one for a single boot.
+
+---
+
 ## Bring-up machine
 
 The current target is QEMU `virt` on an x86-64 host, using TCG (software CPU)
@@ -183,6 +254,7 @@ Useful variables (see the headers of the scripts):
 |---|---|
 | `ROOTIMG=`, `ROOTFMT=` | root disk and its format (`raw` or `qcow2`) |
 | `CPUS=` | vCPU count; the ADT is regenerated to match (`-smp`) |
+| `CONFIG=` | `config.txt` to install on the ESP for this boot |
 | `MEM=` | guest RAM (the Lantern shared file is the same size) |
 | `TAG=` | names the run's logs under `build/run/` |
 | `MON=` | QEMU monitor socket |
@@ -277,6 +349,8 @@ the EL2 side that traps the two windows and forwards them to the host.
 
 - [`docs/lantern.md`](docs/lantern.md) — Lantern architecture, PVG device
   contract, and bring-up phases
+- [`docs/config.md`](docs/config.md) — `\gatehouse\config.txt`: boot args, boot
+  log, Apple logo/progress, serial and debug flags
 - [`docs/bringup.md`](docs/bringup.md) — current boot status, the
   WindowServer wall, and how to diagnose it in the guest
 - [`docs/ipsw.md`](docs/ipsw.md) — the restore image and its contents
@@ -307,8 +381,9 @@ tree.
    Vulkan via reims-vgpu's `Platform` backend.
 3. **Scanout** — done: the host window opens under SDL/Wayland and encodes every
    guest frame; the OOBE now draws.
-4. **Trestle** — move the same device models onto the boot path, replacing
-   QEMU's machine description.
+4. **Trestle library** — extract the EL2 platform layer that already runs in
+   Gatehouse into the standalone, host-tested `trestle/` device models, so the
+   machine description, not the bootloader, carries the devices.
 5. **Bare metal** — EFI + Trestle + a native GPU backend, with only the
    `Platform` and machine description differing.
 

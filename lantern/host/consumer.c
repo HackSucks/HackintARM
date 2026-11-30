@@ -4,11 +4,19 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <reims_vgpu.h>
 #include "consumer.h"
+#include "lantern_version.h"
 
 static volatile sig_atomic_t stopping;
+/*
+ * Per-write MMIO tracing is off by default: the guest writes the GPU's FIFO
+ * doorbell in a tight loop (tens of thousands of writes), and a line each is
+ * pure log cost.  Set LANTERN_TRACE=1 to see every write.
+ */
+static int lantern_trace;
 struct irq_context {
 	const struct lantern_host_transport *transport;
 	uint32_t device;
@@ -91,9 +99,14 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	if (!transport || !transport->mailbox || !transport->memory_map ||
 	    !transport->memory_files)
 		return 2;
+	lantern_trace = getenv("LANTERN_TRACE") != NULL;
 	signal(SIGINT, stop);
 	signal(SIGTERM, stop);
-	rvg_log_set_handler(log_line, NULL, RVG_LOG_TRACE);
+	/* The library's own trace channel is quiet unless LANTERN_TRACE is set:
+	 * at RVG_LOG_TRACE the Rust side formats a line for every GPU operation,
+	 * which is pure overhead during bring-up. */
+	rvg_log_set_handler(log_line, NULL,
+			    lantern_trace ? RVG_LOG_TRACE : RVG_LOG_WARN);
 
 	iosfc_callbacks.struct_size = sizeof(iosfc_callbacks);
 	iosfc_callbacks.ctx = &iosfc_irq;
@@ -144,8 +157,8 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	display_config.struct_size = sizeof(display_config);
 	display_config.serial_number = 1;
 	display_config.port = 0;
-	display_config.name = "Lantern";
-	display_config.name_length = 7;
+	display_config.name = LANTERN_WINDOW_TITLE;
+	display_config.name_length = sizeof(LANTERN_WINDOW_TITLE) - 1;
 	/* QEMU's apple-gfx uses a 400x300 mm panel; a window adopts the screen's. */
 	display_config.width_millimeters = 400.0;
 	display_config.height_millimeters = 300.0;
@@ -163,7 +176,9 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	 * state is visible before the first request arrives.
 	 */
 	__atomic_store_n(&transport->mailbox->host_ready, 1, __ATOMIC_RELEASE);
-	fprintf(stderr, "lantern-host: consuming guest MMIO and FIFO requests\n");
+	fprintf(stderr,
+		"lantern-host: Lantern %s (reims-vgpu) consuming guest MMIO and FIFO requests\n",
+		LANTERN_VERSION);
 	while (!stopping) {
 		volatile struct lantern_mailbox *mailbox = transport->mailbox;
 		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
@@ -180,7 +195,8 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 
 			if (device == LANTERN_DEVICE_GFX) {
 				if (write) {
-					if (offset >= 0x1000 && offset <= 0x103c)
+					if (lantern_trace &&
+					    offset >= 0x1000 && offset <= 0x103c)
 						fprintf(stderr,
 							"lantern-host: gfx  wr %#04"
 							PRIx64 " = %#"

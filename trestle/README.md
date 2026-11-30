@@ -29,8 +29,8 @@ Trestle is:
 | The platform's own nodes (`platform_nodes.c`) | done, host-tested |
 | Early platform devices (RTC, power manager, panic log, CTRR) | done, host-tested |
 | Machine descriptions (QEMU virt, the AVP) | done |
-| EL2 trap layer (MMIO routing to device models) | planned |
-| Trestle on the boot path (Gatehouse calls `trestle_main`) | planned |
+| EL2 trap layer (MMIO routing to device models) | done in Gatehouse (`src/el2.S`, `lib.c`, `stage2.c`, `lantern.c`); this library's version is in progress |
+| Trestle on the boot path | done — Gatehouse builds Trestle's device tree and installs and runs its EL2 layer today; linking `trestle_main` into Gatehouse is the remaining refactor |
 
 ## Build
 

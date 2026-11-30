@@ -19,10 +19,11 @@ TARGETFLAGS := --target=aarch64-unknown-windows
 # u64 stores into one 16-byte store at an 8-byte offset.
 CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
            -fshort-wchar -mno-red-zone -mstrict-align -O2 -g -Wall -Wextra \
-           -Wno-unused-parameter -Iinclude -ffunction-sections -fdata-sections \
+           -Wno-unused-parameter -Iinclude -I../lantern/include \
+           -I../trestle/include -ffunction-sections -fdata-sections \
            -march=armv8-a+pauth
 ifdef LANTERN
-CFLAGS += -DGH_LANTERN_HOST_TRANSPORT=1 -I../lantern/include
+CFLAGS += -DGH_LANTERN_HOST_TRANSPORT=1
 endif
 
 ifdef STALL
@@ -30,7 +31,7 @@ CFLAGS += -DGH_ATTACH_STALL_MS=$(STALL)
 endif
 
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
-        src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c
+        src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c
 OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o
 HDRS := $(wildcard include/*.h)
 

@@ -30,8 +30,8 @@ The path below is implemented and exercised on QEMU `virt`:
   display links, and the guest presents frames. With `-smp 2` both CPUs run
   XNU; Gatehouse owns PSCI CPU bring-up because the platform's conduit is SMC
   and SMC at EL2 is UNDEFINED (see [`bringup.md`](bringup.md)).
-- The frontier is the first-boot Setup Assistant (OOBE): it does not draw yet
-  (black frame, live cursor). See [`bringup.md`](bringup.md).
+- The OOBE's "hello" screen draws; the frontier is now the key store (AKS).
+  See [`bringup.md`](bringup.md).
 
 The phase text in section 8 is the original plan and is kept for the record;
 where it says the FIFO has no consumer, that is no longer true.

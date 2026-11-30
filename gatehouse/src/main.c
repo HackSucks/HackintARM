@@ -11,7 +11,10 @@
  * beyond the device tree we *hand* to the kernel.
  */
 #include "gh.h"
+#include "config.h"
 #include "version.h"
+#include "trestle_version.h"
+#include "lantern_version.h"
 
 static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
@@ -41,38 +44,130 @@ static EFI_BOOT_SERVICES *BS;
 #define GH_PANIC_OFF        0x05800000ULL  /* from the image base (88 MiB) */
 #define GH_PANIC_SIZE       0x00080000ULL  /* 512 KiB, as iBoot uses */
 
-/* debug flags: 0x100 DB_KDP_GETC_ENA, 0x40 DB_KDP_BP_DIS, 0x08 DB_KPRT,
- * 0x04 DB_NMI, 0x02 DB_PRT.  DB_KPRT|DB_PRT make XNU emit its early boot log
- * on the serial console, which is our only window into the kernel before the
- * IOKit console driver exists. */
-/* -noprogress: PE_init_iokit() (pexpert/arm/pe_init.c) defaults show_progress
- * to TRUE on macOS and then walks default_progress.dy away from
- * display_size / 2.  Our boot_args carry no Video geometry (there is no
- * display in the ADT), so display_size is 0, the loop condition never fails
- * and the assert(*delta >= 0) trap fires.  A real vmapple guest has a
- * paravirtualised display; we simply have nothing to draw on. */
-/* serial=: XNU's pexpert decode of the boot-arg into `serialmode`
- * (osfmk/console/serial_protos.h) bit 0x01 = SERIALMODE_OUTPUT, 0x02 =
- * SERIALMODE_INPUT, 0x08 = SERIALMODE_BASE_TTY.  Output alone gives the
- * kernel's own printf and nothing else; SERIALMODE_INPUT is what starts
- * serial_keyboard_init()'s polling thread (osfmk/console/serial_general.c),
- * the only thing that ever feeds characters into the BSD console queue, and
- * XNU only exposes hw.serialdebugmode -- the sysctl launchd reads to decide
- * whether to load the serial console job -- when output *and* input are both
- * set (bsd/kern/kern_mib.c).  With serial=1 there is no way in at all.
+/*
+ * The kernel command line.
  *
- * cpus= is deliberately *not* here: the machine's CPU count is chosen once,
- * in the device tree, and the command line carries it back out of that same
- * tree (see the /cpus count below).  A compiled-in number could disagree with
- * the tree the machine published, and ml_parse_cpu_topology() would then take
- * the boot arg's word over the hardware. */
-#define GH_CMD_LINE         "debug=0x14e -v -noprogress serial=3 kextlog=0xfff keepsyms=1 exe_boothash_salt=0 -ignore_dpa"
+ * The flags most useful to tune are read from `/gatehouse/config.txt` (see
+ * include/config.h): the boot log (`-v`, the OpenCore-equivalent verbose
+ * mode), the Apple logo/progress bar (`boot-logo`, which drops `-noprogress`),
+ * the serial mode and the `debug=` bits.  This file composes the command line
+ * from that config and the shipped base below; an absent config.txt gives the
+ * same line Gatehouse has always passed.
+ *
+ * Why the flags exist:
+ *
+ *   debug= bits: 0x100 DB_KDP_GETC_ENA, 0x40 DB_KDP_BP_DIS, 0x08 DB_KPRT,
+ *   0x04 DB_NMI, 0x02 DB_PRT.  DB_KPRT|DB_PRT make XNU emit its early boot
+ *   log on the serial console, which is our only window into the kernel
+ *   before the IOKit console driver exists.
+ *
+ *   -noprogress: PE_init_iokit() (pexpert/arm/pe_init.c) defaults
+ *   show_progress to TRUE on macOS and then walks default_progress.dy away
+ *   from display_size / 2.  Our boot_args carry no Video geometry (there is
+ *   no display in the ADT), so display_size is 0, the loop condition never
+ *   fails and the assert(*delta >= 0) trap fires.  A real vmapple guest has a
+ *   paravirtualised display; we simply have nothing to draw on.  `boot-logo=1`
+ *   asks for it anyway, which is only meaningful once a boot framebuffer is
+ *   published.
+ *
+ *   serial=: XNU's pexpert decode of the boot-arg into `serialmode`
+ *   (osfmk/console/serial_protos.h) bit 0x01 = SERIALMODE_OUTPUT, 0x02 =
+ *   SERIALMODE_INPUT, 0x08 = SERIALMODE_BASE_TTY.  Output alone gives the
+ *   kernel's own printf and nothing else; SERIALMODE_INPUT is what starts
+ *   serial_keyboard_init()'s polling thread (osfmk/console/serial_general.c),
+ *   the only thing that ever feeds characters into the BSD console queue, and
+ *   XNU only exposes hw.serialdebugmode -- the sysctl launchd reads to decide
+ *   whether to load the serial console job -- when output *and* input are both
+ *   set (bsd/kern/kern_mib.c).  With serial=1 there is no way in at all.
+ *
+ *   cpus= is deliberately *not* here: the machine's CPU count is chosen once,
+ *   in the device tree, and the command line carries it back out of that same
+ *   tree (see the /cpus count below).  A compiled-in number could disagree
+ *   with the tree the machine published, and ml_parse_cpu_topology() would
+ *   then take the boot arg's word over the hardware.
+ */
+#define GH_CMD_BASE "keepsyms=1 exe_boothash_salt=0 -ignore_dpa"
+#define GH_CMDLINE_MAX (GH_CONFIG_BOOTARGS_MAX + 320)
 
 /* ------------------------------------------------------------------ */
 
 static void putc_(char c) { gh_uart_putc(c); }
 static void puts_(const char *s) { gh_uart_puts(s); }
 static void nl(void) { gh_uart_putc('\n'); }
+
+/* Bounded string append for the command line (no libc, no snprintf). */
+static void cmd_add(char *out, u64 cap, u64 *n, const char *s)
+{
+	while (*s && *n + 1 < cap) {
+		out[(*n)++] = *s++;
+	}
+	out[*n] = 0;
+}
+
+static void cmd_add_dec(char *out, u64 cap, u64 *n, int v)
+{
+	char b[12];
+	int i = 0, j;
+
+	if (v < 0) {
+		v = 0;
+	}
+	do {
+		b[i++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v && i < (int)sizeof(b) - 1);
+	for (j = 0; j < i / 2; j++) {
+		char t = b[j];
+		b[j] = b[i - 1 - j];
+		b[i - 1 - j] = t;
+	}
+	b[i] = 0;
+	cmd_add(out, cap, n, b);
+}
+
+static void cmd_add_hex(char *out, u64 cap, u64 *n, u32 v)
+{
+	char b[12];
+	int i = 0, sh, started = 0;
+
+	for (sh = 28; sh >= 0; sh -= 4) {
+		u32 nib = (v >> sh) & 0xfu;
+
+		if (nib || started || sh == 0) {
+			b[i++] = "0123456789abcdef"[nib];
+			started = 1;
+		}
+	}
+	b[i] = 0;
+	cmd_add(out, cap, n, b);
+}
+
+/*
+ * Compose the kernel command line from the shipped base and config.txt.
+ * Returns the length written (excluding the NUL).  The caller then appends
+ * cpus=N, the init/ramdisk suffix and any extra arguments.
+ */
+static u64 build_cmdline(char *out, u64 cap, const struct gh_config *c)
+{
+	u64 n = 0;
+
+	out[0] = 0;
+	cmd_add(out, cap, &n, GH_CMD_BASE);
+	if (c->debug_set || c->boot_log) {
+		cmd_add(out, cap, &n, " debug=0x");
+		cmd_add_hex(out, cap, &n,
+		    c->debug_set ? c->debug : GH_CONFIG_DEFAULT_DEBUG);
+	}
+	if (c->boot_log) {
+		cmd_add(out, cap, &n, " -v kextlog=0xfff");
+	}
+	if (!c->boot_logo) {
+		cmd_add(out, cap, &n, " -noprogress");
+	}
+	cmd_add(out, cap, &n, " serial=");
+	cmd_add_dec(out, cap, &n, c->serial);
+	return n;
+}
 
 static void print_ucs2(const CHAR16 *s)
 {
@@ -82,36 +177,33 @@ static void print_ucs2(const CHAR16 *s)
 	}
 }
 
-static void ucs2_to_ascii(char *dst, const CHAR16 *src, u64 cap)
-{
-	u64 i = 0;
-	if (cap == 0) {
-		return;
-	}
-	for (; src[i] && i + 1 < cap; i++) {
-		dst[i] = src[i] < 0x80 ? (char)src[i] : '?';
-	}
-	dst[i] = 0;
-}
-
 static void banner(void)
 {
 	char ver[8];
 
 	puts_("\n");
-	puts_("Gatehouse ");
+	puts_("================================================================\n");
+	puts_("  HackintARM\n");
+	puts_("  Apple Silicon macOS on non-Apple AArch64 hardware\n");
+	puts_("----------------------------------------------------------------\n");
+	puts_("  Gatehouse  ");
 	puts_(gh_version_string(ver));
-	puts_(", built with " GH_COMPILER " at " GH_BUILD_DATE " " GH_BUILD_TIME
-	    ", running on ");
+	puts_("   (" GH_COMPILER ")\n");
+	puts_("  Trestle    " TRESTLE_VERSION "   at EL2\n");
+	puts_("  Lantern    " LANTERN_VERSION "   (reims-vgpu)\n");
+	puts_("  built      " GH_BUILD_DATE " " GH_BUILD_TIME "\n");
+	puts_("  firmware   ");
 	print_ucs2(ST->FirmwareVendor);
 	nl();
-	puts_("---------------------------------\n");
+	puts_("  exception  EL");
+	gh_uart_putdec(gh_current_el());
+	nl();
+	puts_("================================================================\n");
 	puts_("Boots the macOS 27 VMApple kernel collection: Trestle owns EL2,\n");
 	puts_("XNU runs at EL1, and Lantern answers the paravirtual GPU traps.\n\n");
 	gh_loghex("system table    : ", (u64)ST);
 	gh_loghex("boot services   : ", (u64)BS);
 	gh_loghex("firmware rev    : ", (u64)ST->FirmwareRevision);
-	gh_loghex("exception level : ", gh_current_el());
 }
 
 static void dump_config_tables(void)
@@ -231,37 +323,20 @@ static void *read_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
 
 /* ------------------------------------------------------------------ */
 
-/*
- * Ask the firmware to make a range executable (and writable).  AAVMF maps
- * EfiLoaderData as no-execute, so the kernel image we just copied would fault
- * on its first instruction fetch.  On real hardware the loader owns the page
- * tables, but under UEFI we must go through the memory attribute protocol.
- */
-static void *find_config_table(EFI_GUID *want)
-{
-	UINTN i;
-	if (!ST->ConfigurationTable) {
-		return 0;
-	}
-	for (i = 0; i < ST->NumberOfTableEntries; i++) {
-		EFI_GUID *g = &ST->ConfigurationTable[i].VendorGuid;
-		if (g->Data1 == want->Data1 && g->Data2 == want->Data2 &&
-		    g->Data3 == want->Data3 &&
-		    *(u32 *)g->Data4 == *(u32 *)want->Data4 &&
-		    *(u32 *)(g->Data4 + 4) == *(u32 *)(want->Data4 + 4)) {
-			return ST->ConfigurationTable[i].VendorTable;
-		}
-	}
-	return 0;
-}
-
 static int make_range_executable(u64 base, u64 size)
 {
 	EFI_GUID g = EFI_MEMORY_ATTRIBUTE_PROTOCOL_GUID;
 	EFI_MEMORY_ATTRIBUTE_PROTOCOL *p = 0;
-	EFI_GUID dxe_g = EFI_DXE_SERVICES_TABLE_GUID;
 	EFI_DXE_SERVICES *dxe;
 	EFI_STATUS s;
+
+	/*
+	 * Ask the firmware to make a range executable (and writable).  AAVMF
+	 * maps EfiLoaderData as no-execute, so the kernel image we just copied
+	 * would fault on its first instruction fetch.  On real hardware the
+	 * loader owns the page tables, but under UEFI we must go through the
+	 * memory attribute protocol.
+	 */
 
 	/* Preferred: the UEFI 2.10 memory attribute protocol. */
 	s = BS->LocateProtocol(&g, 0, (void **)&p);
@@ -1100,17 +1175,36 @@ static int load_and_jump(void)
 		 * prompt.  An init override that also names an argument needs
 		 * RB_SINGLE for the same reason: it is the only thing that
 		 * makes XNU pass a second argv entry to PID 1.  Both belong to
-		 * the handover, so an ordinary boot leaves GH_CMD_LINE alone.
+		 * the handover, so an ordinary boot leaves the shipped command
+		 * line alone.
 		 */
 		/*
-		 * Bring-up handover: an optional one-line file on the ESP
-		 * with extra kernel boot arguments (ignition level, dyld
-		 * switches).  Absent by default, so an ordinary boot keeps
-		 * GH_CMD_LINE exactly as shipped; present only while a
-		 * diagnostic run needs a knob without rebuilding Gatehouse.
+		 * Optional configuration, all next to the kernel on the ESP:
+		 *
+		 *   \gatehouse\config.txt  boot args, boot log, logo/progress,
+		 *                          serial/debug (see include/config.h);
+		 *   \gatehouse\bootargs    the older one-line extra-args file.
+		 *
+		 * Both are absent on an ordinary boot, which then gets exactly
+		 * the command line Gatehouse always passed.
 		 */
+		struct gh_config cfg;
 		char extra[160];
+		u64 ei = 0;
+
 		extra[0] = 0;
+		gh_config_defaults(&cfg);
+		{
+			u64 csize = 0;
+			u8 *cfile = read_file_opt(root,
+			    L"\\gatehouse\\config.txt", &csize, 1);
+
+			if (cfile) {
+				gh_config_parse(&cfg, (const char *)cfile, csize);
+				BS->FreePool(cfile);
+			}
+			gh_config_describe(&cfg);
+		}
 		{
 			u64 bsize = 0;
 			u8 *bfile = read_file_opt(root,
@@ -1125,26 +1219,25 @@ static int load_and_jump(void)
 				}
 				while (k < bsize && bfile[k] != '\n' &&
 				    bfile[k] != '\r' &&
-				    k < sizeof(extra) - 1) {
-					extra[k] = bfile[k];
-					k++;
+				    ei < sizeof(extra) - 1) {
+					extra[ei++] = bfile[k++];
 				}
-				extra[k] = 0;
+				extra[ei] = 0;
 				if (extra[0]) {
 					gh_log("boot args extra : ");
 					gh_log(extra);
 					nl();
 				}
+				BS->FreePool(bfile);
 			}
 		}
-		char cmdline[sizeof(GH_CMD_LINE) + 176];
+
+		char cmdline[GH_CMDLINE_MAX];
 		const char *suffix = "";
-		u64 ci, cn = 0;
+		u64 cn;
 		int sz;
 
-		for (ci = 0; GH_CMD_LINE[ci]; ci++) {
-			cmdline[cn++] = GH_CMD_LINE[ci];
-		}
+		cn = build_cmdline(cmdline, sizeof(cmdline), &cfg);
 
 		/*
 		 * cpus=N, read back out of the tree's own /cpus count.  The
@@ -1159,24 +1252,13 @@ static int load_and_jump(void)
 			int ncpu = dtsize ?
 			    gh_adt_count_children((const u8 *)dt_phys, dtsize,
 			        "cpus") : -1;
-			char digits[4];
-			int nd = 0;
 
-			if (ncpu < 1)
+			if (ncpu < 1) {
 				ncpu = 1;
+			}
 			gh_secondary_count = (u32)ncpu;
-			cmdline[cn++] = ' ';
-			cmdline[cn++] = 'c';
-			cmdline[cn++] = 'p';
-			cmdline[cn++] = 'u';
-			cmdline[cn++] = 's';
-			cmdline[cn++] = '=';
-			do {
-				digits[nd++] = (char)('0' + ncpu % 10);
-				ncpu /= 10;
-			} while (ncpu && nd < (int)sizeof(digits));
-			while (nd > 0)
-				cmdline[cn++] = digits[--nd];
+			cmd_add(cmdline, sizeof(cmdline), &cn, " cpus=");
+			cmd_add_dec(cmdline, sizeof(cmdline), &cn, ncpu);
 		}
 
 		if (rd_len) {
@@ -1184,16 +1266,15 @@ static int load_and_jump(void)
 		} else if (init_arg) {
 			suffix = " -s";
 		}
-		for (ci = 0; suffix[ci]; ci++) {
-			cmdline[cn++] = suffix[ci];
+		cmd_add(cmdline, sizeof(cmdline), &cn, suffix);
+		if (cfg.bootargs[0]) {
+			cmd_add(cmdline, sizeof(cmdline), &cn, " ");
+			cmd_add(cmdline, sizeof(cmdline), &cn, cfg.bootargs);
 		}
 		if (extra[0]) {
-			cmdline[cn++] = ' ';
-			for (ci = 0; extra[ci]; ci++) {
-				cmdline[cn++] = extra[ci];
-			}
+			cmd_add(cmdline, sizeof(cmdline), &cn, " ");
+			cmd_add(cmdline, sizeof(cmdline), &cn, extra);
 		}
-		cmdline[cn] = 0;
 
 		/* The panic region the ADT advertises must be where the image
 		 * landed, must not collide with the image, device tree,

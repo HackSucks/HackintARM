@@ -20,8 +20,8 @@ EDK2 (QEMU virt)
         │                      PSCI, WFI polling
         └─ XNU at EL1          stock VMApple kernel
            └─ launchd          Early boot complete, multi-user
-              ├─ loginwindow   starts (fixed, see below)
-              └─ WindowServer  starts, then self-aborts  <- the current wall
+              ├─ loginwindow   starts
+              └─ WindowServer  starts and the OOBE draws  <- wall: key store (AKS)
 ```
 
 The machine is QEMU `virt` with `virtualization=on`. Gatehouse runs at EL2 (the
@@ -167,31 +167,29 @@ exception at EL2.
 
 ---
 
-## The current wall: the OOBE does not draw
+## The current wall: the key store (AKS)
 
-The GPU, display and window server are up. The wall that remains is visible on
-the screen: the guest presents a black frame, the pointer is live, and the
-first-boot Setup Assistant (OOBE) never draws.
+The black-frame stage below is history: with the AES/XART accelerator emulated
+in Trestle and the host display attached, the guest presents frames, the host
+window encodes them 1:1, and the OOBE's "hello" screen draws (see the README
+screenshot). The wall now is the key store.
 
-With SMP the milestone is slightly further along: `requests=122 guest=3
-host=3 linked=1`, `WindowServer[139]` and `loginwindow[132]` are both running,
-and there is no panic. The guest still presents only three frames, and they are
-black. QEMU sits at ~190% CPU, but that is largely the WFI trap polling Lantern
-IRQs instead of halting the vCPU, so it is not evidence that the UI is
-thrashing.
-`InstallerProgress[92]` repeatedly fails to reach `com.apple.dock.server`,
-`com.apple.windowmanager.server`, `com.apple.MenuBarAgent.systemservices` and
-`com.apple.tccd`, and `WindowServer`'s `com.apple.CARenderServer` activation
-warns "Operation already in progress" — the UI session never assembles.
+`AppleKeyStore` (`AppleVPKeyStore`) initializes — `safe xART is supported`,
+`oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
+command FIFO. The remaining failures are per-client:
 
-What is not established:
+- `AppleKeyStoreUserClient` opens from `contextstored` (and briefly
+  `audiomxd`) are denied by MACF; the key-store daemon itself is not denied.
+- `AppleVPKeyStore` rejects system-daemon operations with
+  `unexpected session uid: -1` → `kIOReturnNotPermitted`:
+  `AppleKeyStore::getSessionUID` reads the caller's audit-session uid and
+  rejects uids below 10 or -1, which those daemons have before a console/user
+  session exists. The OOBE (`loginwindow`) is not among the denied clients.
+- `pkd` crash-loops because the image's dyld shared cache lacks
+  `PlugInKitDaemon` (and a DriverKit dext lacks `DriverKit`) — an image
+  inconsistency, not the kernel.
 
-- whether `loginwindow` is waiting for `Setup Assistant` to attach, or whether
-  the OOBE process starts and renders black;
-- whether the black frame is the login background (expected before a session)
-  or a present-path problem (the cursor is an overlay and does not prove
-  composited content);
-- how much is simply TCG speed (two vCPUs, still slow).
+The black-frame diagnosis that follows is kept for the record.
 
 ### What has been tried
 
