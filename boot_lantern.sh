@@ -13,6 +13,14 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
+# lantern-host opens its display window through SDL.  Without a display in its
+# environment ("No available video device") no window opens and the library
+# never draws the guest's frames (host presents stay 0).  Fill in the host's
+# Wayland/Xwayland from the running session only when the caller has none.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/1000}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+export DISPLAY=${DISPLAY:-:0}
+
 ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
 ROOTFMT=${ROOTFMT:-raw}
 MEM=${MEM:-3G}
