@@ -17,8 +17,8 @@ LDLIBS += $(shell $(PKG_CONFIG) --libs $(PACKAGE))
 all: $(TARGET) lantern-probe
 
 
-$(TARGET): consumer.c shared_ram.c consumer.h ../include/transport.h
-	$(CC) $(CFLAGS) -I../include consumer.c shared_ram.c $(LDFLAGS) $(LDLIBS) -o $@
+$(TARGET): consumer.c shared_ram.c input.c consumer.h input.h ../include/transport.h
+	$(CC) $(CFLAGS) -I../include consumer.c shared_ram.c input.c $(LDFLAGS) $(LDLIBS) -o $@
 
 lantern-probe: probe.c
 	$(CC) $(CFLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@

@@ -689,6 +689,7 @@ static int load_and_jump(void)
 	u64 mb_off = 0;
 #endif
 	int init_arg = 0;
+	u32 intx_lines = 0;
 
 	root = open_root();
 	if (!root) {
@@ -920,9 +921,42 @@ static int load_and_jump(void)
 		gh_apply_fixups(&m, (u8 *)img);
 	}
 
+	/*
+	 * The device tree, in Apple's encoding (see dt/build_adt.py): XNU's
+	 * pexpert parses boot_args->deviceTreeP as an ADT, not as a .dtb.  It is
+	 * read before the kernel is patched, because its properties are machine
+	 * values -- the PCIe INTx fold below needs /arm-io/pcie's line count.
+	 */
+	dt_phys = img + dt_off;
+	dtfile = read_file(root, L"\\gatehouse\\gatehouse.adt", &dtsize);
+	if (dtfile && dtsize) {
+		if (dtsize > GH_DT_MAX) {
+			gh_log("device tree too large, truncating\n");
+			dtsize = GH_DT_MAX;
+		}
+		gh_memcpy((void *)dt_phys, dtfile, dtsize);
+		gh_loghex("device tree     : ", dt_phys);
+		gh_loghex("device tree size: ", dtsize);
+	} else {
+		gh_log("no device tree provided\n");
+		dtsize = 0;
+		dt_phys = 0;
+	}
+	if (dtsize) {
+		const u8 *v = 0;
+		u32 vlen = 0;
+
+		if (gh_adt_get_property((const u8 *)dt_phys, dtsize,
+		    "arm-io/pcie", "interrupt-line-count", &v, &vlen) == 0 &&
+		    vlen >= 4) {
+			intx_lines = (u32)v[0] | ((u32)v[1] << 8) |
+			    ((u32)v[2] << 16) | ((u32)v[3] << 24);
+		}
+	}
+
 	/* Deliberate deviations from the shipped image (see patch.c). */
 	{
-		int np = gh_patch_kernel((u8 *)img, span, &m);
+		int np = gh_patch_kernel((u8 *)img, span, &m, intx_lines);
 		gh_loghex("kernel patches  : ", (u64)np);
 	}
 
@@ -1007,24 +1041,9 @@ static int load_and_jump(void)
 	}
 
 	/*
-	 * The device tree, in Apple's encoding (see dt/build_adt.py): XNU's
-	 * pexpert parses boot_args->deviceTreeP as an ADT, not as a .dtb.
+	 * The device tree was read above, before the kernel was patched, so its
+	 * machine values were available to patch.c.  dt_phys/dtsize are live.
 	 */
-	dt_phys = img + dt_off;
-	dtfile = read_file(root, L"\\gatehouse\\gatehouse.adt", &dtsize);
-	if (dtfile && dtsize) {
-		if (dtsize > GH_DT_MAX) {
-			gh_log("device tree too large, truncating\n");
-			dtsize = GH_DT_MAX;
-		}
-		gh_memcpy((void *)dt_phys, dtfile, dtsize);
-		gh_loghex("device tree     : ", dt_phys);
-		gh_loghex("device tree size: ", dtsize);
-	} else {
-		gh_log("no device tree provided\n");
-		dtsize = 0;
-		dt_phys = 0;
-	}
 
 	/*
 	 * iBoot's other job for the kernel's trust caches: find the static cache

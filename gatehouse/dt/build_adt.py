@@ -130,6 +130,19 @@ GICR_PHYS = 0x080A0000
 # (0xF60000).  We describe exactly the CPUs we publish -- the `cpus=N` boot
 # argument below is the --cpus count -- so the region is N frames.
 GICR_FRAME = 0x20000
+# QEMU's GICv2m frame, instantiated with the machine's `msi=gicv2m` option
+# (its own DTB calls it v2m@8020000, compatible "arm,gic-v2m-frame").  The
+# AVP describes its MSI frame as the GIC's *third* reg region, selected by
+# /arm-io/pcie's msi-frame-index; that is what the guest's
+# AppleVirtualPlatformPCIEMSIController maps.  Publishing QEMU's frame there
+# makes MSI work with a real host device: the guest reads MSI_TYPER at
+# frame+8 for its SPI base/count (init()) and programs each device's MSI-X
+# table with getMessagedInterruptAddress() = frame+0x40, so a virtio device's
+# MSI write lands in QEMU's v2m and raises the SPI -- no INTx line, and no
+# sharing, so the NIC and every input/disk device get their own vector.
+# On a real machine Trestle, not QEMU, backs this window (see trestle/pcie.h).
+GICV2M_PHYS = 0x08020000
+GICV2M_SIZE = 0x1000
 
 # The rest of QEMU virt's device window, from the machine's own DTB
 # (-M virt,dumpdtb=...).  The authentic VMApple platform carries the same two
@@ -223,14 +236,25 @@ PCIE_MMIO64_SIZE = 0x8000000000
 # The AVP publishes 0x40 here because its first INTx is raw GIC id 0x40, which
 # is exactly what QEMU's own vmapple wires (irqmap[VMAPPLE_PCIE] = 0x20 SPI).
 PCIE_INTX_BASE = 35
-# msi-frame-index is deliberately *not* published: the AVP's MSI frame is a
-# GICv2m-shaped window at the GIC's third reg entry, and QEMU virt has no such
-# device (its MSI goes through an ITS, which the guest's GIC driver -- built
-# for the AVP -- does not drive).  Without the property the driver's
-# AppleVirtualPlatformPCIEMSIController maps the GIC's first region instead, so
-# MSI messages go nowhere; the virtio transport then uses INTx, exactly as it
-# does on QEMU's own vmapple, which has no MSI frame either (its
-# vmapple_compat_defaults exist because "there is no MSI(-X) support").
+# How many INTx lines this machine's root complex swizzles a slot onto.  A
+# standard PCIe root complex has four (INTA..INTD), so a device in slot 4 or
+# above shares the line of the slot four lower -- QEMU virt's pcie node says
+# exactly that with interrupt-map-mask = <0x1800 ...>, which keeps only the
+# low two device-number bits.  Apple's AVP instead gives every slot its own
+# line (its resolver computes interrupt-base + slot with no fold), which is
+# why this is a *machine* value and not a fixed kernel constant: the guest's
+# AppleVirtualPlatformPCIEInterruptResolver must fold the line only when the
+# host root complex does.  Gatehouse reads this and, when it is a power of
+# two, rewrites that fold into the resolver (see patch.c); 0 means "lines are
+# unique per slot, leave the resolver alone".
+PCIE_INTX_LINES = 4
+# The MSI frame is now published: QEMU virt can carry a real GICv2m alongside
+# GICv3 (`-M virt,msi=gicv2m`), so /arm-io/pcie sets msi-frame-index=2 and the
+# GIC node's third reg region points at it (see GICV2M_PHYS).  Without the
+# property the guest's AppleVirtualPlatformPCIEMSIController would map the
+# GIC's first region instead, MSI messages would go nowhere, and the virtio
+# transport would fall back to INTx -- which this guest cannot share, so a
+# fifth device (the keyboard) stops the boot.
 # QEMU virt's device tree advertises a PL061 at 0x09030000 with a gpio-keys
 # child, but the machine does not instantiate the controller, so no node for it
 # is published here: see the note above /arm-io in build().
@@ -687,7 +711,8 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("device_type", s("interrupt-controller")),
         ("AAPL,phandle", u32(PHANDLE_GIC)),
         ("reg", u64(GICD_PHYS - SOC_BASE, GICD_SIZE,
-                    GICR_PHYS - SOC_BASE, GICR_FRAME * cpus)),
+                    GICR_PHYS - SOC_BASE, GICR_FRAME * cpus,
+                    GICV2M_PHYS - SOC_BASE, GICV2M_SIZE)),
     )
 
     # The RTC.  QEMU virt has a real PL031; the authentic AVP carries both
@@ -756,11 +781,10 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
     #
     # The PCIe host bridge is the opposite case: QEMU virt does back one, the
     # AVP driver matches it through "pcie,vmapple1", and the root disk is
-    # behind it, so it is published.  What does not exist here is the MSI
-    # frame, which is why msi-frame-index is absent (see PCIE_INTX_BASE above);
-    # INTx and the ECAM are ordinary GPEX, so the only device that has to work
-    # over INTx is the virtio transport, which is what QEMU's own vmapple does
-    # too.
+    # behind it, so it is published.  The machine also backs the MSI frame now
+    # (QEMU's GICv2m, published as the GIC's third reg region and selected by
+    # msi-frame-index below), so the virtio transport uses MSI rather than
+    # INTx; see PCIE_INTX_LINES and GICV2M_PHYS above.
     pcie = node(
         "pcie",
         ("compatible", s("pcie,vmapple1")),
@@ -794,6 +818,14 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         # XNU's "interrupts" cells are raw GIC ids, so the INTx base is a raw
         # id too: SPI 3 is GIC id 35.
         ("interrupt-base", u32(PCIE_INTX_BASE)),
+        # The machine value behind the guest resolver's line fold; see
+        # PCIE_INTX_LINES above.  A driver that does not know the property
+        # ignores it, and Gatehouse reads it back before it patches the kernel.
+        ("interrupt-line-count", u32(PCIE_INTX_LINES)),
+        # Select the GIC's third reg region (see GICV2M_PHYS) as the MSI
+        # frame.  This is the authentic AVP value: the reference tree has the
+        # same property with the same 2, pointing at its own v2m-shaped frame.
+        ("msi-frame-index", u32(2)),
         ("device-interrupt-parent", u32(PHANDLE_GIC)),
     )
 

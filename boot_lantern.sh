@@ -5,10 +5,10 @@
 # Environment:
 #   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
 #   ROOTFMT   qcow2|raw (default qcow2)
-#   MEM       guest RAM (default 3G)
+#   MEM       guest RAM (default 6G)
 #   RAMFILE   backing file for guest RAM (default /tmp/lantern.shm, tmpfs);
 #             point this at a real disk for MEM above the host's free RAM
-#   CPUS      vCPU count; the ADT is regenerated to match (default 2)
+#   CPUS      vCPU count; the ADT is regenerated to match (default 4)
 #   TB_SIZE   TCG translation cache in MiB (default 2048)
 #   CONFIG    optional config.txt to install on the ESP for this boot
 #   QEMU_EXTRA  extra QEMU arguments, e.g. "-device ramfb" for a GOP framebuffer
@@ -29,15 +29,18 @@ export DISPLAY=${DISPLAY:-:0}
 
 ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
 ROOTFMT=${ROOTFMT:-raw}
-MEM=${MEM:-3G}
-# vCPUs.  Two is the known-good bring-up count; 4-6 can be faster on a big
-# host (macOS boots its daemons in parallel) and the ADT is regenerated to
-# match, but more vCPUs also contend harder under TCG.
-CPUS=${CPUS:-2}
+MEM=${MEM:-6G}
+# vCPUs.  Four is the sweet spot for TCG: enough to parallelise daemon
+# bring-up, not so many that the single-threaded OOBE render contends.  The
+# ADT is regenerated to match, so any count up to 8 works.
+CPUS=${CPUS:-4}
 # TCG translation cache, in MiB.  The stock 1 GiB fills and flushes repeatedly
 # during a macOS boot; a larger cache trades host RAM for far fewer flushes.
 TB_SIZE=${TB_SIZE:-2048}
 MON=${MON:-/tmp/qmon.sock}
+# QMP socket for input injection (lantern-host forwards the window's pointer
+# and keys into the guest's USB tablet/keyboard).
+QMP=${QMP:-/tmp/qmp.sock}
 TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 
 # Keep the device tree's CPU count in step with -smp.  /cpus and the GIC
@@ -83,7 +86,7 @@ truncate -s "$MEM" "$SHM_FILE"
 
 echo "Starting lantern-host (log: $LLOG)"
 export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
-$ROOT/lantern/host/lantern-host "$SHM_FILE" \
+QMP_SOCK="$QMP" $ROOT/lantern/host/lantern-host "$SHM_FILE" \
 	>"$LLOG" 2>&1 &
 LANTERN_PID=$!
 
@@ -101,22 +104,79 @@ fi
 # Extra QEMU arguments, e.g. QEMU_EXTRA="-device ramfb" to give the firmware a
 # GOP framebuffer for config.txt's boot-logo.  Word-split on whitespace.
 read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
+# PCI slot assignment is explicit so the INTx lines are deterministic.  QEMU
+# virt's gpex aliases slot 4+ back onto line (slot % 4) (interrupt-map-mask
+# keeps only the low two device-number bits), and Gatehouse teaches the
+# guest's resolver the same fold (patch.c, driven by /arm-io/pcie's
+# interrupt-line-count from build_adt.py).
+#
+# This guest cannot survive two devices on one INTx line: whichever pair
+# shares stalls the boot (two inputs stall at PCI configuration, an input and
+# the NIC stall network init, and even the two disks stall).  So with four or
+# fewer functions every device gets its own line:
+#
+#   slot 1 -> line 1   boot ESP disk (UEFI + Gatehouse reader)
+#   slot 2 -> line 2   NIC
+#   slot 3 -> line 3   virtio-tablet and/or virtio-keyboard
+#   slot 4 -> line 0   root volume
+#
+# With two inputs that is five functions and four lines, and no arrangement
+# fits: keyboard support therefore needs a real per-device vector (the GICv2m
+# MSI frame), not INTx.  INPUT=both is left wired for that work.
+#
+# Input devices.  The guest's own AppleVirtIOInput driver classifies a
+# virtio-input device from its capabilities: EV_ABS with ABS_X/ABS_Y is a
+# "Trackpad", EV_REL a "Mouse", EV_KEY a "Keyboard".  So virtio-tablet is the
+# absolute pointer and virtio-keyboard the keyboard.  INPUT selects which are
+# attached (tablet, keyboard, both, none, usb) for bring-up experiments.
+case "${INPUT:-both}" in
+	tablet)   INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3")
+		  ROOT_SLOT=0x4 ;;
+	keyboard) INPUT_ARGS=(-device "virtio-keyboard-pci,disable-legacy=on,addr=0x3")
+		  ROOT_SLOT=0x4 ;;
+	both)     INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3"
+			      -device "virtio-keyboard-pci,disable-legacy=on,addr=0x4")
+		  ROOT_SLOT=0x5 ;;
+	usb)      INPUT_ARGS=(-device "qemu-xhci,id=xhci,msi=off,msix=off,addr=0x3"
+			      -device usb-tablet,bus=xhci.0
+			      -device usb-kbd,bus=xhci.0)
+		  ROOT_SLOT=0x4 ;;
+	none)     INPUT_ARGS=()
+		  ROOT_SLOT=0x4 ;;
+	*)        INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3"
+			      -device "virtio-keyboard-pci,disable-legacy=on,addr=0x4")
+		  ROOT_SLOT=0x5 ;;
+esac
+DISK_ARGS=(
+	-drive "if=none,id=hd0,format=raw,file=$ROOT/build/esp.img"
+	-device "virtio-blk-pci,drive=hd0,disable-legacy=on,addr=0x1"
+	-drive "if=none,id=rootvol,format=$ROOTFMT,file=$ROOTIMG,cache=unsafe"
+	-device "virtio-blk-pci,drive=rootvol,disable-legacy=on,addr=$ROOT_SLOT"
+)
+# NIC: QEMU's automatic default NIC lands in slot 1, which would collide with
+# the ESP disk there, so add it explicitly in slot 2 instead.  NIC=none
+# disables it (bring-up only).
+case "${NIC:-user}" in
+	none) NIC_ARGS=(-nic none) ;;
+	*)    NIC_ARGS=(-netdev "user,id=net0"
+			-device "virtio-net-pci,netdev=net0,addr=0x2") ;;
+esac
 qemu-system-aarch64 \
 	-accel "tcg,thread=multi,tb-size=$TB_SIZE" \
-	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,memory-backend=lantern_ram" \
+	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m,memory-backend=lantern_ram" \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
 	-m "$MEM" \
 	-smp "$CPUS" \
 	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
-	-drive if=none,id=hd0,format=raw,file=$ROOT/build/esp.img \
-	-device virtio-blk-pci,drive=hd0,disable-legacy=on \
-	-drive if=none,id=rootvol,format="$ROOTFMT",file="$ROOTIMG",cache=unsafe \
-	-device virtio-blk-pci,drive=rootvol,disable-legacy=on \
+	"${DISK_ARGS[@]}" \
+	"${INPUT_ARGS[@]}" \
+	"${NIC_ARGS[@]}" \
 	-display none \
 	"${SERIAL_ARGS[@]}" \
 	-d guest_errors -D "build/run/guest-$TAG.log" \
 	-monitor "unix:$MON,server,nowait" \
+	-qmp "unix:$QMP,server=on,wait=off" \
 	"${EXTRA_ARGS[@]}" \
 	>"$QLOG" 2>&1 &
 

@@ -235,7 +235,7 @@ int gh_apply_fixups(const gh_macho *m, u8 *img);
  * the code they edit, which needs the segment table to turn a file offset
  * into the address the instruction will run at.
  */
-int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m);
+int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines);
 
 /*
  * Point XNU's PID 1 at another program (Linux's init=, for bring-up).  The

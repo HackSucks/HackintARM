@@ -8,6 +8,7 @@
 #include <time.h>
 #include <reims_vgpu.h>
 #include "consumer.h"
+#include "input.h"
 #include "lantern_version.h"
 
 static volatile sig_atomic_t stopping;
@@ -22,6 +23,26 @@ struct irq_context {
 	uint32_t device;
 };
 static void stop(int sig) { (void)sig; stopping = 1; }
+
+/* The paravirtual window's input goes into QEMU's USB tablet/keyboard. */
+static void win_pointer(void *ctx, uint16_t x, uint16_t y, uint16_t width,
+			uint16_t height, uint32_t buttons)
+{
+	(void)ctx;
+	lantern_input_pointer(x, y, width, height, buttons);
+}
+
+static void win_key(void *ctx, uint16_t usage, bool down)
+{
+	(void)ctx;
+	lantern_input_key(usage, down ? 1 : 0);
+}
+
+static void win_close(void *ctx)
+{
+	(void)ctx;
+	stopping = 1;
+}
 
 static void log_line(void *ctx, RvgLogLevel level, const char *target,
 		     size_t target_length, const char *message,
@@ -81,6 +102,7 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	RvgDeviceConfig gfx_config = {0};
 	RvgIOSurfaceDeviceConfig iosfc_config = {0};
 	RvgWindowConfig window_config = {0};
+	RvgWindowCallbacks win_cb = {0};
 	RvgDisplayConfig display_config = {0};
 	RvgDevice *gfx = NULL;
 	RvgIOSurfaceDevice *iosfc = NULL;
@@ -100,6 +122,7 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	    !transport->memory_files)
 		return 2;
 	lantern_trace = getenv("LANTERN_TRACE") != NULL;
+	lantern_input_init(getenv("QMP_SOCK"));
 	signal(SIGINT, stop);
 	signal(SIGTERM, stop);
 	/* The library's own trace channel is quiet unless LANTERN_TRACE is set:
@@ -151,6 +174,11 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 
 	window_config.struct_size = sizeof(window_config);
 	window_config.flags = RVG_WINDOW_MATCH_HOST_SCREEN;
+	win_cb.struct_size = sizeof(win_cb);
+	win_cb.pointer = win_pointer;
+	win_cb.key = win_key;
+	win_cb.close = win_close;
+	window_config.callbacks = &win_cb;
 	/* The reference wiring offers 1920x1080 first. */
 	window_config.mode_width = 1920;
 	window_config.mode_height = 1080;

@@ -232,6 +232,121 @@ static int patch_apple_pci_capability_search(u8 *img, u64 span)
 }
 
 /*
+ * PCIe INTx line numbering on a four-line root complex.
+ *
+ * AppleVirtualPlatformPCIEInterruptResolver::resolvePCIInterrupt() turns a
+ * PCIe device's interrupt into a GIC id as "interrupt-base + line".  That is
+ * correct for Apple's virtual platform, where the root complex gives every
+ * slot its own line, but a standard PCIe root complex has four INTx lines and
+ * swizzles (slot + pin) % 4.  QEMU virt's pcie node only decodes slots 0..3
+ * (interrupt-map-mask = <0x1800 ...>) and aliases slot 4+ back onto line 0,
+ * so a device in slot 4 or higher -- exactly where a second or third virtio
+ * device lands -- is armed on a GIC id the host never raises: the device is
+ * enumerated, no interrupt arrives, and its driver never starts.  That is
+ * why the OOBE reported no mouse even though the tablet was on the bus.
+ *
+ *	resolvePCIInterrupt(...):
+ *	  ...
+ *	  mov	x20, x2			; the device's line, straight from the argument
+ *	  ...
+ *	  cmp	w0, #4			; interrupt type
+ *	  b.ne	<error>
+ *	  ...
+ *	  mov	w23, #0
+ *	  ldr	w8, [x0]		; interrupt-base (e.g. 35)
+ *	  add	w8, w8, w20		; + line
+ *	  str	w8, [x19]		; *out
+ *
+ * The ldr/add/str triple is unique in the collection; the "mov x20, x2" that
+ * captures the line sits a fixed distance before it.  Replace *that* with
+ * "and w20, w2, #3", so the stored id folds the line into the four a standard
+ * root complex offers while the type check and every error path stay put.
+ * $mask is (lines - 1) for the machine, a power-of-two-1; on a machine whose
+ * lines are already unique (mask >= slots) the fold is a no-op, and on a
+ * four-line root complex it is exactly the difference between a device whose
+ * interrupt arrives and one that is simply dead.
+ */
+static int patch_apple_pcie_intx_swizzle(u8 *img, u64 span, u32 mask)
+{
+	static const u32 site[] = { 0xb9400008u, 0x0b140108u, 0xb9000268u };
+	u64 off = find_pattern(img, span, site, 3);
+	u64 mov;
+	u32 rd;
+
+	if (off == (u64)-1 || off < 0xac) {
+		return 0;
+	}
+	/* The load is preceded by "mov w23, #0" (the success return). */
+	if (rd32(img + off - 4) != 0x52800017u) {
+		return 0;
+	}
+	/* 0x2c bytes earlier: "cmp w0, #4" then "b.ne <error>". */
+	if (rd32(img + off - 0x2c) != 0x7100101fu ||
+	    (rd32(img + off - 0x28) & 0xff00001fu) != 0x54000001u) {
+		return 0;
+	}
+	/* The line argument is captured 0xac bytes earlier. */
+	mov = off - 0xac;
+	if (rd32(img + mov) != 0xaa0203f4u) {	/* mov x20, x2 */
+		return 0;
+	}
+	/* and w20, w2, #mask  (0x12000000 | (mask << 10) | (2 << 5) | 20) */
+	rd = 0x12000000u | ((mask & 0xfffu) << 10) | (2u << 5) | 20u;
+	wr32(img + mov, rd);
+	gh_loghex("PCIe INTx folded (and w20, w2, mask): ", mask);
+	return 1;
+}
+
+/*
+ * Adapt the guest's AVP MSI-frame type register to a standard SBSA GICv2m.
+ *
+ * AppleVirtualPlatformPCIEMSIController.cpp:64 requires the type register at
+ * frame+8 to have a "valid" bit (bit 31) and decodes it as
+ *
+ *	base  = type & 0x1fff
+ *	count = (type >> 16) & 0x1fff
+ *
+ * That is the AVP frame's layout.  A standard SBSA/GICv2m frame -- which both
+ * QEMU's arm-gicv2m and Trestle's PCIe model provide -- instead publishes
+ *
+ *	type = ((spi_base + 32) << 16) | num_spi
+ *
+ * with bit 31 RES0, and accepts an MSI whose data lies in
+ * [spi_base + 32, spi_base + 32 + num_spi).  Adapting the guest to the
+ * standard layout gives one code path on both hosts: drop the AVP valid-bit
+ * check and swap the base/count fields so the guest allocates exactly the
+ * SPIs the frame accepts (and wires to the GIC).
+ *
+ *	init():
+ *	  ldr	w8, [x0, #8]		; type register
+ *	  tbz	w8, #31, <assert>	; AVP "valid" bit
+ *	  ...
+ *	  ubfx	w2, w8, #16, #13	; count
+ *	  and	w1, w8, #0x1fff		; base
+ *
+ * The ldr/tbz pair is unique in the collection; the two decode instructions
+ * sit a fixed distance after it.
+ */
+static int patch_apple_msi_frame_typer(u8 *img, u64 span)
+{
+	static const u32 site[] = { 0xb9400808u, 0x36f80468u };
+	u64 off = find_pattern(img, span, site, 2);
+
+	if (off == (u64)-1) {
+		return 0;
+	}
+	if (rd32(img + off + 0x10) != 0x53107102u ||	/* ubfx w2, w8,#16,#13 */
+	    rd32(img + off + 0x14) != 0x12003101u) {	/* and  w1, w8,#0x1fff */
+		return 0;
+	}
+	wr32(img + off + 4, 0xd503201fu);	/* nop the AVP valid-bit check */
+	wr32(img + off + 0x10, 0x12003102u);	/* and  w2, w8, #0x1fff (count) */
+	wr32(img + off + 0x14, 0x53107101u);	/* ubfx w1, w8, #16, #13 (base) */
+	gh_loghex("MSI frame typer adapted to SBSA: ", 1);
+	return 1;
+}
+
+/*
  * Root-volume authentication when the root was not attested by the host.
  *
  * macOS 27 on Apple Virtual platforms treats the root filesystem as an
@@ -1292,7 +1407,7 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
-int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
+int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
 
@@ -1316,6 +1431,19 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);
+
+	/*
+	 * PCIe INTx swizzle: fold the device's line onto the machine's root
+	 * complex.  The count comes from the device tree (build_adt.py), so a
+	 * machine that gives every slot its own line is left alone.
+	 */
+	if (intx_lines >= 2 && (intx_lines & (intx_lines - 1)) == 0) {
+		applied += patch_apple_pcie_intx_swizzle(img, span,
+		    intx_lines - 1);
+	}
+
+	/* Adapt the AVP MSI-frame type register to a standard SBSA frame. */
+	applied += patch_apple_msi_frame_typer(img, span);
 
 	/* Root-volume authentication with no host attestation (see above). */
 	applied += patch_apple_root_auth(img, span, m);
