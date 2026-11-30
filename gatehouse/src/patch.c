@@ -1293,6 +1293,43 @@ static u32 encode_bcond(u32 cond, u64 pc, u64 target)
 	    (cond & 0xfu);
 }
 
+/*
+ * The virtual SEP is absent, so AppleVirtualPlatformXART::load() cannot read
+ * the NVMe EAN: ean() blocks and then panics, and a NULL EAN faults in
+ * AppleNVMeEAN::eanGetSize.  This is the minimal stand-in for a vSEP -- just
+ * enough for macOS to proceed: report IOReturn success from load() so the
+ * XART bring-up continues without an EAN.  The xART volume state is simply
+ * not loaded (a fresh-install key store has nothing to load yet).
+ */
+static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
+{
+	static const u64 va[2] = {
+		0xfffffe0008aa0868ull,		/* AppleVirtualPlatformXART::load */
+		0xfffffe0008aa0bbcull,		/* AppleVirtualPlatformXART::save */
+	};
+	u64 delta = kc_link_delta(m);
+	int i, n = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	for (i = 0; i < 2; i++) {
+		u64 fo = va[i] - delta;
+
+		if (fo + 8 > span ||
+		    rd32(img + fo) != ARM64_BTI_C ||
+		    rd32(img + fo + 4) != ARM64_PACIBSP) {
+			gh_uart_puts("xart: entry shape unexpected, left alone\n");
+			continue;
+		}
+		wr32(img + fo, 0x52800000u);		/* mov w0, #0 */
+		wr32(img + fo + 4, 0xd65f03c0u);	/* ret */
+		n++;
+	}
+	gh_loghex("XART load/save -> success: ", (u64)n);
+	return n ? 1 : 0;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
 {
 	int applied = 0;
@@ -1311,6 +1348,9 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m)
 
 	/* Host "SecureRoot" platform calls, not dispatched (see above). */
 	applied += patch_apple_secure_root(img, span, m);
+
+	/* No SEP -> no EAN; make XART::load() succeed without it (see above). */
+	applied += patch_sep_xart_load_skip(img, span, m);
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);

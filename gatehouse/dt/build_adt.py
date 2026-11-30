@@ -148,6 +148,13 @@ AES1_PHYS = 0x0B032000
 AES_SIZE = 0x4000
 AES_SPI = 0x32                     # raw GIC interrupt id, as the reference ADT
 
+# The virtual platform's "sealed registers" (AppleVirtualPlatformSealedRegisters,
+# compatible "avp,sealed-registers").  AppleKeyStore's avp_late_init waits for
+# the service this node's driver publishes, so the key store open stalls without
+# it.  A 256-byte window in the same unused peripheral window as the AES.
+SEALED_PHYS = 0x0B040000
+SEALED_SIZE = 0x100
+
 # Lantern's two windows.  Stage 2 (gatehouse/src/stage2.c) traps exactly these
 # addresses, so this table and the page-table holes have to agree.
 #
@@ -275,6 +282,7 @@ PHANDLE_UART0 = 0x38
 PHANDLE_GIC = 0x39
 PHANDLE_PL031_RTC = 0x3D
 PHANDLE_AES = 0x3E
+PHANDLE_SEALED = 0x3B              # avp-sealed-registers (the reference's id)
 PHANDLE_PCIE = 0x3F
 # Kept for the numbering, but not published by this machine: see the note above
 # /arm-io in build().  Trestle's AVP machine does carry the node.
@@ -688,6 +696,17 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("aes-version", u32(3)),
     )
 
+    # AppleVirtualPlatformSealedRegisters binds to this node (compatible
+    # "avp,sealed-registers"); AppleKeyStore::handleOpen -> avp_late_init waits
+    # for the service it publishes, so the key-store open stalls without it.
+    avp_sealed = node(
+        "avp-sealed-registers",
+        ("compatible", s("avp,sealed-registers")),
+        ("reg", u64(SEALED_PHYS - SOC_BASE, SEALED_SIZE)),
+        ("AAPL,phandle", u32(PHANDLE_SEALED)),
+        ("name", s("avp-sealed-registers")),
+    )
+
     # There is no PL061 button controller here.
     #
     # On the AVP the buttons hang off a PL061 GPIO controller with
@@ -816,7 +835,7 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         # third cell (the window size) is what iBoot publishes; 0 for the base
         # means "no SoC" and disables the serial console entirely.
         ("ranges", u64(0, SOC_BASE, SOC_SIZE)),
-        children=[gic, uart, pl031_rtc, aes, pcie] + lantern_nodes,
+        children=[gic, uart, pl031_rtc, aes, avp_sealed, pcie] + lantern_nodes,
     )
 
     # ---------------------------------------------------------------------

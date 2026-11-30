@@ -717,7 +717,7 @@ static void gh_aes_deliver_irq(void)
 
 	if (!gh_aes_cmd_pending)
 		return;
-	if (gh_aes_fifo_logged < 1024) {
+	if (gh_aes_fifo_logged < 4096) {
 		gh_aes_fifo_logged++;
 		gh_uart_puts("aes: try\n");
 		gh_loghex("seq ", gh_aes_cmd_seq);
@@ -770,7 +770,7 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 
 	(void)size;
 	if (off == 0x18u) {
-		if (gh_aes_fifo_logged < 1024) {
+		if (gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes r18 ");
 			gh_loghex("v ", gh_aes_status18);
@@ -778,7 +778,7 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 		return gh_aes_status18;
 	}
 	if (off == 0x30u) {		/* id of the last completed command */
-		if (gh_aes_fifo_logged < 1024) {
+		if (gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes r30 ");
 			gh_loghex("v ", gh_aes_done30);
@@ -787,6 +787,8 @@ static u64 gh_aes_read(u64 ipa, u32 size)
 	}
 	if (off == 0x24u)		/* bit 1 = engine/FIFO idle */
 		return gh_aes_regs[gh_aes_win(ipa)][word] | 0x2u;
+	if (off == 0x0cu)		/* status: report the block idle/ready */
+		return 0x3f80u;
 	if ((off & 3u) == 0 && word < GH_AES_REG_WORDS)
 		return gh_aes_regs[gh_aes_win(ipa)][word];
 	return 0;
@@ -809,7 +811,7 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 		gh_aes_regs[gh_aes_win(ipa)][word] = v;
 
 	if (gh_aes_is_fifo(off)) {
-		if (gh_aes_fifo_logged < 1024) {
+		if (gh_aes_fifo_logged < 4096) {
 			gh_aes_fifo_logged++;
 			gh_uart_puts("aes fifo w ");
 			gh_loghex("val ", v);
