@@ -385,6 +385,37 @@ static int lantern_wait(volatile u32 *p, u32 want, u64 ns)
 	return 0;
 }
 
+/*
+ * The mailbox is one request/response slot shared by every vCPU.  Without
+ * mutual exclusion two CPUs can both observe `state == EMPTY`, write their
+ * request fields, and store READY, so the host sees a garbled request and the
+ * other CPU waits for an answer that never matches.  The display path shows it
+ * first: the guest presents frames (its own counter rises) but the host stops
+ * encoding them.  Serialize the whole transaction.
+ */
+static u32 lantern_lock_word;
+
+static int lantern_lock(void)
+{
+	u64 start = lantern_counter();
+	u64 ticks = (lantern_counter_hz() / 1000000ull) * 50000ull; /* 50 ms */
+
+	while (__atomic_exchange_n(&lantern_lock_word, 1u,
+	    __ATOMIC_ACQUIRE) != 0) {
+		if (lantern_host_dead)
+			return -1;
+		if (lantern_counter() - start > ticks)
+			return -1;
+		__asm__ volatile("yield");
+	}
+	return 0;
+}
+
+static void lantern_unlock(void)
+{
+	__atomic_store_n(&lantern_lock_word, 0u, __ATOMIC_RELEASE);
+}
+
 static void lantern_shadow_write(struct lantern_dev *dev, u32 off, u64 value)
 {
 	int slot;
@@ -418,6 +449,9 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		gh_log("lantern: host did not start, using the register file\n");
 		return -1;
 	}
+	/* One mailbox: serialize the transaction across vCPUs. */
+	if (lantern_lock() != 0)
+		return -1;
 	if (lantern_wait(&mailbox->state, LANTERN_REQ_EMPTY,
 	    LANTERN_WAIT_NS) != 0)
 		goto lost;
@@ -436,11 +470,13 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 	__asm__ volatile("dmb sy" ::: "memory");
 	*out = mailbox->result;
 	__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY, __ATOMIC_RELEASE);
+	lantern_unlock();
 	if (++lantern_rpc_count == 1)
 		gh_log("lantern: host answered its first request\n");
 	return 0;
 
 lost:
+	lantern_unlock();
 	/*
 	 * Do not try to reclaim the transaction: the host may still complete
 	 * it, and a later request must not read that stale answer.  Retiring
