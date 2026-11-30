@@ -176,9 +176,15 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	 * state is visible before the first request arrives.
 	 */
 	__atomic_store_n(&transport->mailbox->host_ready, 1, __ATOMIC_RELEASE);
-	fprintf(stderr,
-		"lantern-host: Lantern %s (reims-vgpu) consuming guest MMIO and FIFO requests\n",
-		LANTERN_VERSION);
+	{
+		char lver[8];
+
+		fprintf(stderr,
+			"lantern-host: Lantern %s (%s, built %s %s) "
+			"consuming guest MMIO and FIFO requests\n",
+			lantern_version_string(lver), LANTERN_COMPILER,
+			LANTERN_BUILD_DATE, LANTERN_BUILD_TIME);
+	}
 	while (!stopping) {
 		volatile struct lantern_mailbox *mailbox = transport->mailbox;
 		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==

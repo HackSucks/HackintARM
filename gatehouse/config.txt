@@ -20,8 +20,10 @@ bootargs=
 boot-log=1
 
 # Ask for the Apple logo and progress bar by dropping `-noprogress`.
-# NOTE: this needs a boot framebuffer.  Until Gatehouse publishes one the
-# default of 0 keeps PE_init_iokit() from asserting on a zero display size.
+# Gatehouse publishes the firmware GOP framebuffer for this.  A firmware with
+# no GOP (QEMU `-display none` without a display device) leaves the boot
+# unchanged and logs `boot-logo: no GOP framebuffer; keeping -noprogress`.
+# Give QEMU one with QEMU_EXTRA="-device ramfb".
 boot-logo=0
 
 # XNU serial console mode (`serial=`): 0 none, 1 output, 2 input,

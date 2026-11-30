@@ -276,6 +276,57 @@ typedef struct {
 	EFI_STATUS (EFIAPI *ClearMemoryAttributes)(VOID *, UINT64, UINT64, UINT64);
 } EFI_MEMORY_ATTRIBUTE_PROTOCOL;
 
+/*
+ * EFI_GRAPHICS_OUTPUT_PROTOCOL (UEFI 2.10 section 12.9).  Gatehouse publishes
+ * the firmware framebuffer to XNU through boot_args.Video, so that the kernel's
+ * early boot graphics (Apple logo and progress bar) have somewhere to draw
+ * when config.txt asks for them.
+ */
+typedef enum {
+	PixelRedGreenBlueReserved8BitPerColor,
+	PixelBlueGreenRedReserved8BitPerColor,
+	PixelBitMask,
+	PixelBltOnly,
+	PixelFormatMax
+} EFI_GRAPHICS_PIXEL_FORMAT;
+
+typedef struct {
+	UINT32 RedMask;
+	UINT32 GreenMask;
+	UINT32 BlueMask;
+	UINT32 ReservedMask;
+} EFI_PIXEL_BITMASK;
+
+typedef struct {
+	UINT32                    Version;
+	UINT32                    HorizontalResolution;
+	UINT32                    VerticalResolution;
+	EFI_GRAPHICS_PIXEL_FORMAT PixelFormat;
+	EFI_PIXEL_BITMASK         PixelInformation;
+	UINT32                    PixelsPerScanLine;
+} EFI_GRAPHICS_OUTPUT_MODE_INFORMATION;
+
+typedef struct {
+	UINT32                                MaxMode;
+	UINT32                                Mode;
+	EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
+	UINTN                                 SizeOfInfo;
+	EFI_PHYSICAL_ADDRESS                  FrameBufferBase;
+	UINTN                                 FrameBufferSize;
+} EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE;
+
+typedef struct EFI_GRAPHICS_OUTPUT_PROTOCOL EFI_GRAPHICS_OUTPUT_PROTOCOL;
+struct EFI_GRAPHICS_OUTPUT_PROTOCOL {
+	EFI_STATUS (EFIAPI *QueryMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, UINT32,
+	    UINTN *, EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **);
+	EFI_STATUS (EFIAPI *SetMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, UINT32);
+	VOID *Blt;
+	EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
+};
+
+#define EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID \
+	EFI_GUID_INIT(0x9042a9de,0x23dc,0x4a38,0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a)
+
 typedef struct {
 	UINT32 Revision;
 	EFI_HANDLE ParentHandle;

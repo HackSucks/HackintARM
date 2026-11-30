@@ -179,7 +179,7 @@ static void print_ucs2(const CHAR16 *s)
 
 static void banner(void)
 {
-	char ver[8];
+	char ver[8], tver[8], lver[8];
 
 	puts_("\n");
 	puts_("================================================================\n");
@@ -188,10 +188,15 @@ static void banner(void)
 	puts_("----------------------------------------------------------------\n");
 	puts_("  Gatehouse  ");
 	puts_(gh_version_string(ver));
-	puts_("   (" GH_COMPILER ")\n");
-	puts_("  Trestle    " TRESTLE_VERSION "   at EL2\n");
-	puts_("  Lantern    " LANTERN_VERSION "   (reims-vgpu)\n");
-	puts_("  built      " GH_BUILD_DATE " " GH_BUILD_TIME "\n");
+	puts_("  " GH_COMPILER "  built " GH_BUILD_DATE " " GH_BUILD_TIME "\n");
+	puts_("  Trestle    ");
+	puts_(trestle_version_string(tver));
+	puts_("  " TRESTLE_COMPILER "  built " TRESTLE_BUILD_DATE " "
+	    TRESTLE_BUILD_TIME "\n");
+	puts_("  Lantern    ");
+	puts_(lantern_version_string(lver));
+	puts_("  " LANTERN_COMPILER "  built " LANTERN_BUILD_DATE " "
+	    LANTERN_BUILD_TIME "\n");
 	puts_("  firmware   ");
 	print_ucs2(ST->FirmwareVendor);
 	nl();
@@ -368,6 +373,35 @@ static int make_range_executable(u64 base, u64 size)
 	s = dxe->SetMemorySpaceAttributes(base, size, EFI_MEMORY_WB);
 	gh_loghex("set WB(RWX)      : ", s);
 	return EFI_ERROR(s) ? -1 : 0;
+}
+
+/*
+ * Read the firmware's current Graphics Output Protocol mode into `v`.  This is
+ * the framebuffer XNU's early boot graphics draw into.  Returns 0 when the
+ * firmware exposes no GOP (a headless machine with no display device), and
+ * then `v` is left empty so the caller keeps `-noprogress`.
+ */
+static int gop_video(struct gh_video *v)
+{
+	EFI_GUID g = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+	EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
+	EFI_STATUS s;
+
+	gh_memset(v, 0, sizeof(*v));
+	s = BS->LocateProtocol(&g, 0, (void **)&gop);
+	if (EFI_ERROR(s) || !gop || !gop->Mode || !gop->Mode->Info) {
+		return 0;
+	}
+	v->base = gop->Mode->FrameBufferBase;
+	v->width = gop->Mode->Info->HorizontalResolution;
+	v->height = gop->Mode->Info->VerticalResolution;
+	v->row_bytes = (u64)gop->Mode->Info->PixelsPerScanLine * 4u;
+	v->depth = 32;
+	if (!v->base || !v->width || !v->height) {
+		gh_memset(v, 0, sizeof(*v));
+		return 0;
+	}
+	return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1237,6 +1271,26 @@ static int load_and_jump(void)
 		u64 cn;
 		int sz;
 
+		/*
+		 * Publish the firmware framebuffer for the boot graphics, before
+		 * the command line is composed so `boot-logo` only drops
+		 * `-noprogress` when there is somewhere to draw.
+		 */
+		struct gh_video video;
+		gh_memset(&video, 0, sizeof(video));
+		if (cfg.boot_logo) {
+			if (gop_video(&video)) {
+				gh_loghex("video base      : ", video.base);
+				gh_loghex("video width     : ", video.width);
+				gh_loghex("video height    : ", video.height);
+				gh_loghex("video row bytes : ", video.row_bytes);
+			} else {
+				gh_uart_puts("boot-logo: no GOP framebuffer; "
+				    "keeping -noprogress\n");
+				cfg.boot_logo = 0;
+			}
+		}
+
 		cn = build_cmdline(cmdline, sizeof(cmdline), &cfg);
 
 		/*
@@ -1291,9 +1345,10 @@ static int load_and_jump(void)
 		gh_loghex("kernel window   : ", win_base);
 		gh_loghex("kernel window VA: ", win_virt);
 		gh_loghex("device tree VA  : ", dt_va);
+
 		sz = gh_bootargs_build((void *)ba_phys, win_virt, win_base,
 		    gh_memory_top() - win_base - GH_VRAM_SIZE, top_of_boot, dt_va,
-		    (u32)dtsize, cmdline);
+		    (u32)dtsize, cmdline, &video);
 		gh_uart_puts("boot_args size  : ");
 		gh_uart_putdec((u64)sz);
 		nl();

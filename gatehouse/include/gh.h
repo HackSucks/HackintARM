@@ -255,8 +255,22 @@ int gh_patch_init_argument(u8 *img, u64 span, u64 win, const gh_macho *m,
     const char *arg, u64 arg_off);
 
 /* bootargs.c */
+/*
+ * The firmware framebuffer Gatehouse publishes to XNU in boot_args.Video.
+ * `base` is 0 when there is no usable Graphics Output Protocol mode, in which
+ * case the kernel keeps its no-boot-graphics behaviour.
+ */
+struct gh_video {
+	u64 base;       /* physical framebuffer address */
+	u64 row_bytes;  /* bytes per scan line */
+	u64 width;      /* pixels */
+	u64 height;     /* pixels */
+	u64 depth;      /* bits per pixel */
+};
+
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
-    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline);
+    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline,
+    const struct gh_video *video);
 
 /*
  * adt.c - edit the device tree in memory.  iBoot fills /chosen/memory-map in

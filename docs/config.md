@@ -51,13 +51,20 @@ The older one-line `\gatehouse\bootargs` file is still read (after
 
 ## Apple logo and progress bar
 
-`boot-logo=1` removes `-noprogress`, which `PE_init_iokit()` uses to decide
-whether to draw the boot progress bar. Drawing it also needs a Video geometry
-in `boot_args`; Gatehouse does not publish one yet (the bring-up machine has no
-boot framebuffer), so with `boot-logo=1` the kernel can take the
-`assert(*delta >= 0)` trap in `PE_init_iokit()`. The default of `0` avoids it.
+`boot-logo=1` asks XNU to draw its boot progress graphics. Gatehouse publishes
+the firmware's Graphics Output Protocol (GOP) framebuffer in `boot_args.Video`
+and drops `-noprogress`, so `PE_init_iokit()` has a real display size and
+framebuffer instead of asserting on a zero one. If the firmware exposes no GOP,
+Gatehouse logs `boot-logo: no GOP framebuffer; keeping -noprogress` and the
+boot is unchanged.
 
-The knob is wired and ready: once a boot framebuffer (Video geometry / a
-`AAPL,boot-display` node) is published, `boot-logo=1` is the switch that turns
-the logo and progress bar on, independently of the boot log above it. Both can
-be on at once.
+`-display none` has no display device, so QEMU's EDK2 provides no GOP. Give it
+one explicitly when you want the logo:
+
+```sh
+QEMU_EXTRA="-device ramfb" CPUS=2 ./boot_lantern.sh
+```
+
+(With `-display none` the framebuffer is still drawn but not shown; add a QEMU
+display, or run on real hardware, to see it.) The switch is independent of
+`boot-log`: both can be on at once.

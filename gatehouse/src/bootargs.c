@@ -61,7 +61,8 @@ typedef char gh_assert_size[
 	(sizeof(gh_boot_args) == 0x480) ? 1 : -1];
 
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
-    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline)
+    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline,
+    const struct gh_video *video)
 {
 	gh_boot_args *b = (gh_boot_args *)dst;
 	u64 i, n;
@@ -78,6 +79,22 @@ int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
 	b->deviceTreeLength = dt_len;
 	b->bootFlags = 0;
 	b->memSizeActual = mem_size;
+
+	/*
+	 * boot_args.Video is how XNU's early boot graphics (pexpert) find the
+	 * framebuffer for the Apple logo and progress bar.  Publishing the
+	 * firmware GOP here is what makes config.txt's `boot-logo=1` safe: the
+	 * kernel draws instead of asserting on a zero display size.  v_display
+	 * is unused on arm64 and stays 0.
+	 */
+	if (video && video->base && video->width && video->height) {
+		b->Video.v_baseAddr = video->base;
+		b->Video.v_display = 0;
+		b->Video.v_rowBytes = video->row_bytes;
+		b->Video.v_width = video->width;
+		b->Video.v_height = video->height;
+		b->Video.v_depth = video->depth;
+	}
 
 	n = gh_strlen(cmdline);
 	if (n >= GH_BOOT_LINE_LENGTH) {

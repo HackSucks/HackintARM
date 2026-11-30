@@ -6,8 +6,10 @@
 #   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
 #   ROOTFMT   qcow2|raw (default qcow2)
 #   MEM       guest RAM (default 3G)
-#   CPUS      vCPU count; the ADT is regenerated to match (default 1)
+#   CPUS      vCPU count; the ADT is regenerated to match (default 2)
+#   TB_SIZE   TCG translation cache in MiB (default 2048)
 #   CONFIG    optional config.txt to install on the ESP for this boot
+#   QEMU_EXTRA  extra QEMU arguments, e.g. "-device ramfb" for a GOP framebuffer
 #   MON       QEMU monitor socket (default /tmp/qmon.sock)
 #   TAG       log tag (default timestamp)
 set -uo pipefail
@@ -26,7 +28,13 @@ export DISPLAY=${DISPLAY:-:0}
 ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
 ROOTFMT=${ROOTFMT:-raw}
 MEM=${MEM:-3G}
-CPUS=${CPUS:-1}
+# vCPUs.  Two is the known-good bring-up count; 4-6 can be faster on a big
+# host (macOS boots its daemons in parallel) and the ADT is regenerated to
+# match, but more vCPUs also contend harder under TCG.
+CPUS=${CPUS:-2}
+# TCG translation cache, in MiB.  The stock 1 GiB fills and flushes repeatedly
+# during a macOS boot; a larger cache trades host RAM for far fewer flushes.
+TB_SIZE=${TB_SIZE:-2048}
 MON=${MON:-/tmp/qmon.sock}
 TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 
@@ -88,8 +96,11 @@ if [ -n "${SER_SOCK:-}" ]; then
 else
 	SERIAL_ARGS=(-serial "file:$SLOG")
 fi
+# Extra QEMU arguments, e.g. QEMU_EXTRA="-device ramfb" to give the firmware a
+# GOP framebuffer for config.txt's boot-logo.  Word-split on whitespace.
+read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
 qemu-system-aarch64 \
-	-accel "tcg,thread=multi,tb-size=1024" \
+	-accel "tcg,thread=multi,tb-size=$TB_SIZE" \
 	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,highmem=off,memory-backend=lantern_ram" \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
@@ -104,6 +115,7 @@ qemu-system-aarch64 \
 	"${SERIAL_ARGS[@]}" \
 	-d guest_errors -D "build/run/guest-$TAG.log" \
 	-monitor "unix:$MON,server,nowait" \
+	"${EXTRA_ARGS[@]}" \
 	>"$QLOG" 2>&1 &
 
 QPID=$!

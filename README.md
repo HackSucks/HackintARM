@@ -103,6 +103,11 @@ Trestle is designed to be machine-portable: device models never hard-code an
 address; the machine description says where each device lives. That is what
 lets the same models serve QEMU `virt` now and bare metal later.
 
+All three are versioned the same way as Gatehouse itself: a `DDMMYY` build
+number with an optional `a`/`b` stage suffix (`gatehouse/include/version.h`,
+`trestle/include/trestle_version.h`, `lantern/include/lantern_version.h`). The
+boot banner prints each one with its compiler and build date.
+
 ### Lantern, in one paragraph
 
 VMApple exposes graphics as two paravirtual devices (`paravirtualizedgraphics,gpu`
@@ -254,7 +259,9 @@ Useful variables (see the headers of the scripts):
 |---|---|
 | `ROOTIMG=`, `ROOTFMT=` | root disk and its format (`raw` or `qcow2`) |
 | `CPUS=` | vCPU count; the ADT is regenerated to match (`-smp`) |
+| `TB_SIZE=` | TCG translation cache in MiB (default 2048) |
 | `CONFIG=` | `config.txt` to install on the ESP for this boot |
+| `QEMU_EXTRA=` | extra QEMU args (e.g. `-device ramfb` to give the firmware a GOP) |
 | `MEM=` | guest RAM (the Lantern shared file is the same size) |
 | `TAG=` | names the run's logs under `build/run/` |
 | `MON=` | QEMU monitor socket |
