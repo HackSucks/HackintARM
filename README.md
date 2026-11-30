@@ -8,12 +8,19 @@ and eventually no emulator at all.
 
 Today the macOS 27 "Golden Gate" VMApple kernel collection boots through
 Gatehouse — Trestle at EL2, XNU at EL1 — with **working SMP**, to `launchd`,
-`loginwindow` and a running `WindowServer`, and **macOS presents through
-Lantern**: the paravirtual GPU registers, the display links, and the guest
-submits frames. The remaining frontier is the first-boot Setup Assistant
-(OOBE), which does not draw yet — the window stays black while the pointer is
-live. See [`docs/bringup.md`](docs/bringup.md) for the evidence, the SMP
-bring-up, and the `/vram` carveout that unblocked the GPU.
+`loginwindow` and a running `WindowServer`, and **macOS draws through Lantern**:
+the paravirtual GPU registers, the display links, the guest presents frames and
+the host encodes them 1:1 into a window. The first-boot **Setup Assistant
+(OOBE) renders** — the screenshot below is its language chooser.
+
+![macOS Setup Assistant running under HackintARM](docs/oobe.png)
+
+*The macOS 27 Setup Assistant, drawn through Lantern (reims-vgpu on Vulkan) on
+QEMU `virt`: the language chooser of the first-boot OOBE.*
+
+The remaining frontier is getting all the way through the Setup Assistant to a
+usable desktop: the key store (AKS) and a few daemons are still degraded. See
+[`docs/bringup.md`](docs/bringup.md) for the evidence.
 
 ---
 
@@ -33,22 +40,23 @@ bring-up, and the `/vram` carveout that unblocked the GPU.
 | Guest display created; `loginwindow` lives | done |
 | `WindowServer` starts with a Metal device | done |
 | Display linked; guest presents frames | done |
-| Setup Assistant (OOBE) draws | **in progress — black frame, live cursor** |
+| Host window opens; host encodes frames 1:1 | done |
+| Setup Assistant (OOBE) draws | **done — see screenshot** |
+| Through the OOBE to a usable desktop | **in progress — key store / AKS** |
 | A usable desktop | pending |
 | Bare-metal AArch64 | after the QEMU `virt` target is complete |
 
 The current image reaches "Early boot complete. Continuing system boot", exits
-launchd's bootstrap mode, and runs the daemon set including `loginwindow` and
-`WindowServer`. With `-smp 2` both vCPUs run XNU, and the boot's `dlil_init`
-barrier completes. The kernel does not panic. At the milestone boot the host
-reported `requests=122 guest=3 host=3 linked=1`: `AppleParavirtGPU` registered,
-`WindowServer` created a Metal device (`com.apple.MTLCompilerService`) and
-stayed running, the display linked, and the guest presented three frames. The
-window is black and the pointer is live; the unified log still needs a capture
-to say why the UI session never assembles (the UI daemons are not found and
-`CARenderServer` activation warns "already in progress"). The working record,
-the SMP design, the `/vram` carveout, and the in-guest diagnostic channel are
-in [`docs/bringup.md`](docs/bringup.md).
+launchd's bootstrap mode, and runs the daemon set including `loginwindow`,
+`WindowServer` and the Setup Assistant. With `-smp 2` both vCPUs run XNU, and
+the boot's `dlil_init` barrier completes. The kernel does not panic. The guest's
+AES/XART accelerator is brought up (its `SecureRoot` and DPA handshakes are
+answered), so `AppleVPKeyStore` opens and `WindowServer` draws real frames; the
+Lantern host window encodes them 1:1 with the guest's presents. The key store
+is not fully clean yet — `AppleKeyStoreUserClient` opens from `contextstored`
+are denied by MACF, and `pkd` crash-loops because the image's dyld shared cache
+lacks `PlugInKitDaemon` — so the OOBE does not yet complete. The working record
+is in [`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
 [`gatehouse/src/patch.c`](gatehouse/src/patch.c) (in-memory fixups applied at
@@ -70,7 +78,9 @@ modified.
 - [x] `loginwindow` survives
 - [x] `AppleParavirtGPU` registers; WindowServer gets a Metal device
 - [x] Display links; the guest presents frames
-- [ ] Setup Assistant (OOBE) draws
+- [x] Host window opens; host encodes guest frames 1:1
+- [x] Setup Assistant (OOBE) draws
+- [ ] Through the OOBE to a usable desktop
 - [ ] A usable desktop
 - [ ] Trestle on the boot path instead of QEMU's machine
 - [ ] Real hardware
@@ -96,12 +106,15 @@ lets the same models serve QEMU `virt` now and bare metal later.
 VMApple exposes graphics as two paravirtual devices (`paravirtualizedgraphics,gpu`
 and `paravirtualizedgraphics,iosurface`) backed on real Apple hardware by
 `ParavirtualizedGraphics.framework`. HackintARM cannot link that framework, so
-Lantern replaces the host side. It reuses
+Lantern replaces the host side. It vendors
 [`steelbrain/reims-vgpu`](https://github.com/steelbrain/reims-vgpu) as the PVG
 protocol core — a clean-room, framework-free implementation with a C API and a
-swappable `Platform` backend — and adds only the device front-end, guest-memory
-mapping and display sink. See **[`docs/lantern.md`](docs/lantern.md)** for the
-architecture decision and bring-up plan.
+swappable `Platform` backend — with the local arm64-guest patches (16 KiB
+pages, a 256 GiB task length) under
+[`third_party/reims-vgpu`](third_party/reims-vgpu), and adds only the device
+front-end, guest-memory mapping and display sink. See
+**[`docs/lantern.md`](docs/lantern.md)** for the architecture decision and
+bring-up plan.
 
 ---
 
@@ -151,8 +164,15 @@ mandatory**: without it Gatehouse runs at EL1, stage 2 is never installed, the
 Lantern windows are not trapped, and the guest's first GPU access aborts.
 
 ```sh
-ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
+CPUS=2 ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
 ```
+
+`boot_lantern.sh` regenerates the ADT with the same `CPUS` it passes to `-smp`
+(the tree's `/cpus` and the GIC redistributor region must match the vCPUs QEMU
+creates), and gives `lantern-host` the session's Wayland/X11 display so
+reims-vgpu's SDL window opens and the library draws the guest's frames.
+Without a display in the environment no window opens and the host present count
+stays 0.
 
 The older [`qemu/run.sh`](qemu/run.sh) remains for non-Lantern boots and for
 its GDB helpers.
@@ -162,6 +182,7 @@ Useful variables (see the headers of the scripts):
 | Variable | Meaning |
 |---|---|
 | `ROOTIMG=`, `ROOTFMT=` | root disk and its format (`raw` or `qcow2`) |
+| `CPUS=` | vCPU count; the ADT is regenerated to match (`-smp`) |
 | `MEM=` | guest RAM (the Lantern shared file is the same size) |
 | `TAG=` | names the run's logs under `build/run/` |
 | `MON=` | QEMU monitor socket |
@@ -284,12 +305,13 @@ tree.
    MMIO register file, interrupts and guest-memory map up under QEMU `virt`.
 2. **PVG protocol** — FIFOs, resources, textures and command streams over
    Vulkan via reims-vgpu's `Platform` backend.
-3. **Scanout** — frames reach a real window and QMP `screendump`; `WindowServer`
-   and `loginwindow` stay alive.
+3. **Scanout** — done: the host window opens under SDL/Wayland and encodes every
+   guest frame; the OOBE now draws.
 4. **Trestle** — move the same device models onto the boot path, replacing
    QEMU's machine description.
 5. **Bare metal** — EFI + Trestle + a native GPU backend, with only the
    `Platform` and machine description differing.
 
-There is no reliable ETA. The boot-to-userland stage is done; the desktop and
-bare metal are large, device-specific projects.
+There is no reliable ETA. The boot-to-userland stage is done and the first-boot
+OOBE now draws; completing the Setup Assistant (the key store/AKS path) and a
+usable desktop, then bare metal, are large, device-specific projects.
