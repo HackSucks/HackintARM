@@ -36,8 +36,19 @@ static void qmp_drain(void)
 	if (qmp_fd < 0) {
 		return;
 	}
-	while (recv(qmp_fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
-		;
+	for (;;) {
+		ssize_t n = recv(qmp_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+
+		if (n <= 0) {
+			break;
+		}
+		buf[n] = 0;
+		/* A rejected command is otherwise invisible: the reply used to be
+		 * discarded, so a malformed event silently did nothing. */
+		if (strstr(buf, "\"error\"")) {
+			fprintf(stderr, "lantern-host: QMP rejected input: %s\n",
+				buf);
+		}
 	}
 }
 
@@ -130,7 +141,7 @@ static void qmp_event(const char *event)
 	}
 	snprintf(buf, sizeof(buf),
 		 "{\"execute\":\"input-send-event\",\"arguments\":"
-		 "\"events\":[%s]}}\n", event);
+		 "{\"events\":[%s]}}\n", event);
 	qmp_send(buf);
 }
 
