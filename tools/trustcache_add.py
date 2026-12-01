@@ -192,7 +192,9 @@ def main():
                     help="platform trust cache (IMG4 or raw module)")
     ap.add_argument("--out", dest="dst", required=True,
                     help="output raw trust cache module")
-    ap.add_argument("files", nargs="+", help="Mach-O files to trust")
+    ap.add_argument("files", nargs="*", help="Mach-O files to trust")
+    ap.add_argument("--merge", dest="merges", action="append", default=[],
+                    help="trust cache module (IMG4 or raw) whose entries are merged")
     args = ap.parse_args()
 
     payload = im4p_payload(open(args.src, "rb").read())
@@ -208,6 +210,20 @@ def main():
 
     known = {e[:20] for e in entries}
     added = 0
+    for path in args.merges:
+        mp = im4p_payload(open(path, "rb").read())
+        mv, _, mentries = parse_module(mp)
+        if mv == 1:
+            mentries = [e + b"\x00\x00" for e in mentries]
+        n = 0
+        for e in mentries:
+            if e[:20] in known:
+                continue
+            entries.append(e)
+            known.add(e[:20])
+            added += 1
+            n += 1
+        print("merged %d entries from %s" % (n, path), file=sys.stderr)
     for path in args.files:
         for digest, hash_type in cdhashes(path):
             if digest in known:

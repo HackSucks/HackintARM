@@ -28,8 +28,12 @@ func (v *fileValue) ReadAt(p []byte, off int64) (int, error) { return v.r.ReadAt
 func (v *fileValue) Size() int64                             { return v.size }
 
 func stamp(ns uint64) time.Time {
-	if ns == 0 {
-		return time.Time{}
+	// APFS can carry sentinel timestamps (all ones) that do not fit
+	// UnixNano's signed int64, and the writer refuses any time that does
+	// not round-trip through it.  A real Data volume has such an inode
+	// (META-INF, access time); present it as the zero time instead.
+	if ns == 0 || ns > uint64(1<<63-1) {
+		return time.Unix(0, 0)
 	}
 	return time.Unix(0, int64(ns))
 }
@@ -303,6 +307,9 @@ func installPath(root *apfswrite.Entry, path string, leaf *apfswrite.Entry) {
 	parts := strings.Split(path, "/")
 	cur := root
 	for _, name := range parts[:len(parts)-1] {
+		if name == "" {
+			continue /* tolerate a leading or doubled slash */
+		}
 		var next *apfswrite.Entry
 		for _, e := range cur.Children {
 			if e.Name == name && e.Mode.IsDir() {
@@ -409,6 +416,9 @@ func installHostDecmpfs(root *apfswrite.Entry, path, xattrSrc, forkSrc string) e
 func findEntry(root *apfswrite.Entry, path string) *apfswrite.Entry {
 	cur := root
 	for _, name := range strings.Split(path, "/") {
+		if name == "" {
+			continue /* tolerate a leading or doubled slash */
+		}
 		var next *apfswrite.Entry
 		for _, e := range cur.Children {
 			if e.Name == name {
@@ -689,6 +699,7 @@ func (m *multiFlag) Set(v string) error {
 
 func main() {
 	src := flag.String("src", "", "source APFS image")
+	dataSrc := flag.String("data-src", "", "existing combined image whose Data volume tree replaces the installer template")
 	out := flag.String("out", "", "output container image")
 	size := flag.Int64("size", 0, "container size in bytes")
 	subtree := flag.String("subtree", ".", "subtree to copy (as the new volume root)")
@@ -704,6 +715,8 @@ func main() {
 	flag.Var(&cryptexes, "cryptex", "cryptex APFS image whose volume-root tree is overlaid onto the System volume, repeatable")
 	var cryptexSkip multiFlag
 	flag.Var(&cryptexSkip, "cryptex-skip", "image-relative path to omit while overlaying cryptexes, repeatable")
+	var prebootCryptexes multiFlag
+	flag.Var(&prebootCryptexes, "preboot-cryptex", "cryptex APFS image grafted under the Preboot volume at <dest> (img:dest), repeatable")
 	var decmpfsInjects multiFlag
 	flag.Var(&decmpfsInjects, "inject-decmpfs", "xattrfile|forkfile|dstpath: install a decmpfs-compressed file verbatim, repeatable")
 	iscPath := flag.String("isc", "", "iSC container (tools/mkisc -container) to place before the main container in a GPT disk")
@@ -819,6 +832,25 @@ func main() {
 	// The Data volume is only described by the installer template, so host
 	// files have to be grafted onto that tree before the volume is written.
 	dataVolume := dataRoot(w)
+	if *dataSrc != "" {
+		// Preserve the state of an existing installation: take the Data
+		// volume's tree from a previous combined image instead of the
+		// installer template.  The System volume is still rebuilt from
+		// -src (so it can carry new cryptex overlays) and keeps the same
+		// volume UUID, so the Data volume still groups with it.
+		dc, dcloser, err := apfs.OpenImage(*dataSrc, nil)
+		must(err)
+		dv, err := dc.VolumeBySelector("role:data")
+		must(err)
+		dw := &walker{vol: dv, skip: map[string]int{}, skipPath: map[string]bool{}, flatten: *flatten}
+		dkids, err := dw.children(".")
+		must(err)
+		dataVolume = &apfswrite.Entry{Children: dkids}
+		// Keep the source image open: the writer streams file data from
+		// it during Create, long after the tree walk.
+		cryptexClosers = append(cryptexClosers, dcloser)
+		fmt.Fprintf(os.Stderr, "Data volume root from %s:role:data (%d entries)\n", *dataSrc, dw.count)
+	}
 	for _, spec := range dataInjects {
 		src, dst, ok := strings.Cut(spec, ":")
 		if !ok || src == "" || dst == "" {
@@ -835,34 +867,60 @@ func main() {
 			Name: "Macintosh HD", UUID: volUUID, Role: apfs.VolumeRoleSystem, Root: root,
 		})
 	} else {
+		// The per-install directory under /System/Volumes/Preboot is
+		// named by the value iBoot puts in /chosen/boot-uuid, which is
+		// what libignition uses as the "volume group uuid": it opens
+		// "<preboot mount>/<kern.bootuuid>".  This container carries no
+		// on-disk volume-group record (our writer has no support for
+		// one), so the kernel falls back to matching boot-uuid against
+		// the boot *volume* UUID and reports that as the group UUID.
+		// Name the directory accordingly.
+		//
+		// The system volume's /System/Cryptexes/{OS,App,Rosetta,
+		// ExclaveOS} entries are com.apple.fs.symlink links whose
+		// primary target is ../../System/Volumes/Preboot/Cryptexes/*
+		// and whose altlink is .../Cryptexes/Incoming/OS.  libignition
+		// opens the canonical root /System/Volumes/Preboot/Cryptexes/OS/
+		// during the cryptex1 graft; the Preboot volume must actually
+		// contain those directories or the graft aborts with ENOENT.
+		prebootVol := &apfswrite.Entry{Children: []*apfswrite.Entry{
+			dirEntry(uuidString(volUUID), prebootRoot.Children...),
+			dirEntry("Cryptexes",
+				dirEntry("OS"),
+				dirEntry("App"),
+				dirEntry("Rosetta"),
+				dirEntry("ExclaveOS"),
+				dirEntry("Incoming", dirEntry("OS")),
+			),
+		}}
+		// The SystemOS cryptex is a union graft onto "/" (handled by
+		// -cryptex above).  The App/Rosetta/ExclaveOS cryptexes instead
+		// appear at /System/Cryptexes/<name>, i.e. under the Preboot
+		// volume at Cryptexes/<name>; -preboot-cryptex puts their volume
+		// root there instead of clobbering the base system.
+		for _, spec := range prebootCryptexes {
+			img, dest, ok := strings.Cut(spec, ":")
+			if !ok || img == "" || dest == "" {
+				fmt.Fprintf(os.Stderr, "bad -preboot-cryptex %q: want img:dest\n", spec)
+				os.Exit(2)
+			}
+			cc, ccloser, err := apfs.OpenImage(img, nil)
+			must(err)
+			cv, err := cc.VolumeBySelector("0")
+			must(err)
+			cw := &walker{vol: cv, skip: map[string]int{}, skipPath: map[string]bool{}, flatten: *flatten}
+			ckids, err := cw.children(".")
+			must(err)
+			parts := strings.Split(dest, "/")
+			installPath(prebootVol, dest, dirEntry(parts[len(parts)-1], ckids...))
+			ccloser.Close()
+			fmt.Fprintf(os.Stderr, "grafted preboot cryptex %s at Preboot:%s (%d entries)\n", img, dest, cw.count)
+		}
+
 		specs = append(specs,
 			apfswrite.VolumeSpec{Name: "Macintosh HD", UUID: volUUID, Role: apfs.VolumeRoleSystem, VolumeGroupID: group, Root: root},
 			apfswrite.VolumeSpec{Name: "Macintosh HD - Data", Role: apfs.VolumeRoleData, VolumeGroupID: group, Root: dataVolume},
-			// The per-install directory under /System/Volumes/Preboot is
-			// named by the value iBoot puts in /chosen/boot-uuid, which is
-			// what libignition uses as the "volume group uuid": it opens
-			// "<preboot mount>/<kern.bootuuid>".  This container carries no
-			// on-disk volume-group record (our writer has no support for
-			// one), so the kernel falls back to matching boot-uuid against
-			// the boot *volume* UUID and reports that as the group UUID.
-			// Name the directory accordingly.
-			apfswrite.VolumeSpec{Name: "Preboot", Role: apfs.VolumeRolePreboot, Root: &apfswrite.Entry{Children: []*apfswrite.Entry{
-				dirEntry(uuidString(volUUID), prebootRoot.Children...),
-				// The system volume's /System/Cryptexes/{OS,App,Rosetta,
-				// ExclaveOS} entries are com.apple.fs.symlink links whose
-				// primary target is ../../System/Volumes/Preboot/Cryptexes/*
-				// and whose altlink is .../Cryptexes/Incoming/OS.  libignition
-				// opens the canonical root /System/Volumes/Preboot/Cryptexes/OS/
-				// during the cryptex1 graft; the Preboot volume must actually
-				// contain those directories or the graft aborts with ENOENT.
-				dirEntry("Cryptexes",
-					dirEntry("OS"),
-					dirEntry("App"),
-					dirEntry("Rosetta"),
-					dirEntry("ExclaveOS"),
-					dirEntry("Incoming", dirEntry("OS")),
-				),
-			}}},
+			apfswrite.VolumeSpec{Name: "Preboot", Role: apfs.VolumeRolePreboot, Root: prebootVol},
 		)
 	}
 

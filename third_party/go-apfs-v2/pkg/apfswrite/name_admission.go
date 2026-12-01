@@ -26,8 +26,8 @@ func validateCreationNames(target osversion.Version, volumes []VolumeSpec) error
 			children = append(children, &Entry{Name: file.Name})
 		}
 		active := map[*Entry]bool{}
-		var walk func([]*Entry) error
-		walk = func(entries []*Entry) error {
+		var walk func(path string, entries []*Entry) error
+		walk = func(path string, entries []*Entry) error {
 			names := map[string]string{}
 			for _, entry := range entries {
 				if entry == nil {
@@ -37,7 +37,7 @@ func validateCreationNames(target osversion.Version, volumes []VolumeSpec) error
 					return fmt.Errorf("apfswrite: cyclic directory tree: %w", syscall.EINVAL)
 				}
 				if err := apfs.ValidateCreateName(entry.Name, target); err != nil {
-					return fmt.Errorf("apfswrite: name %q: %w", entry.Name, err)
+					return fmt.Errorf("apfswrite: name %q at %q on volume %q: %w", entry.Name, path, volume.Name, err)
 				}
 				key := string(nameunicode.APFS(entry.Name, !volume.CaseSensitive))
 				if other, exists := names[key]; exists {
@@ -46,7 +46,7 @@ func validateCreationNames(target osversion.Version, volumes []VolumeSpec) error
 				names[key] = entry.Name
 				if entry.isDirEntry() {
 					active[entry] = true
-					if err := walk(entry.Children); err != nil {
+					if err := walk(path+"/"+entry.Name, entry.Children); err != nil {
 						return err
 					}
 					delete(active, entry)
@@ -54,7 +54,7 @@ func validateCreationNames(target osversion.Version, volumes []VolumeSpec) error
 			}
 			return nil
 		}
-		if err := walk(children); err != nil {
+		if err := walk("/", children); err != nil {
 			return err
 		}
 	}
