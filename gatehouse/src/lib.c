@@ -869,10 +869,20 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	 */
 	if (ec == ESR_EC_WFI_WFE) {
 		static int logged;
+		static u64 traps;
 
 		if (!logged) {
 			logged = 1;
 			gh_uart_puts("wfi: trapping guest WFI, polling Lantern IRQs\n");
+		}
+		/*
+		 * Rough rate probe: one line per 16 M WFI traps.  If the guest is
+		 * idle-spinning here the count climbs fast; if the traps are rare
+		 * the polling is not what costs the guest its CPU.
+		 */
+		if ((++traps & ((1ull << 24) - 1)) == 0) {
+			gh_uart_puts("wfi traps: ");
+			gh_loghex("", traps);
 		}
 		gh_lantern_deliver_irqs();
 		gh_aes_deliver_irq();

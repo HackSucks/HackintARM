@@ -179,9 +179,23 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	win_cb.key = win_key;
 	win_cb.close = win_close;
 	window_config.callbacks = &win_cb;
-	/* The reference wiring offers 1920x1080 first. */
+	/* The reference wiring offers 1920x1080 first.  Under TCG the guest's
+	 * WindowServer burns most of its CPU painting pixels, and both the guest
+	 * and the host pay per pixel, so a bring-up may offer a smaller mode:
+	 * LNT_MODE=WxH (e.g. 1280x720). */
 	window_config.mode_width = 1920;
 	window_config.mode_height = 1080;
+	{
+		const char *mode = getenv("LNT_MODE");
+		unsigned w = 0, h = 0;
+
+		if (mode && sscanf(mode, "%ux%u", &w, &h) == 2 &&
+		    w > 0 && w <= 0xffffu && h > 0 && h <= 0xffffu) {
+			window_config.mode_width = (uint16_t)w;
+			window_config.mode_height = (uint16_t)h;
+			fprintf(stderr, "lantern-host: guest mode %ux%u\n", w, h);
+		}
+	}
 	display_config.struct_size = sizeof(display_config);
 	display_config.serial_number = 1;
 	display_config.port = 0;
