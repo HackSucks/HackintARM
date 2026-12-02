@@ -298,34 +298,35 @@ static int patch_apple_pcie_intx_swizzle(u8 *img, u64 span, u32 mask)
 }
 
 /*
- * Adapt the guest's AVP MSI-frame type register to a standard SBSA GICv2m.
+ * Drop the guest's AVP MSI-frame "valid" bit check.
  *
- * AppleVirtualPlatformPCIEMSIController.cpp:64 requires the type register at
- * frame+8 to have a "valid" bit (bit 31) and decodes it as
- *
- *	base  = type & 0x1fff
- *	count = (type >> 16) & 0x1fff
- *
- * That is the AVP frame's layout.  A standard SBSA/GICv2m frame -- which both
- * QEMU's arm-gicv2m and Trestle's PCIe model provide -- instead publishes
- *
- *	type = ((spi_base + 32) << 16) | num_spi
- *
- * with bit 31 RES0, and accepts an MSI whose data lies in
- * [spi_base + 32, spi_base + 32 + num_spi).  Adapting the guest to the
- * standard layout gives one code path on both hosts: drop the AVP valid-bit
- * check and swap the base/count fields so the guest allocates exactly the
- * SPIs the frame accepts (and wires to the GIC).
+ * AppleVirtualPlatformPCIEMSIController.cpp:64 reads the type register at
+ * frame+8 and requires a "valid" bit (bit 31) before it trusts the frame:
  *
  *	init():
  *	  ldr	w8, [x0, #8]		; type register
  *	  tbz	w8, #31, <assert>	; AVP "valid" bit
  *	  ...
- *	  ubfx	w2, w8, #16, #13	; count
- *	  and	w1, w8, #0x1fff		; base
+ *	  ubfx	w2, w8, #16, #13	; the SPI base
+ *	  and	w1, w8, #0x1fff		; the count
+ *	  ...
+ *	  bl	<build the frame's state>
  *
- * The ldr/tbz pair is unique in the collection; the two decode instructions
- * sit a fixed distance after it.
+ * A standard SBSA/GICv2m frame -- which both QEMU's arm-gicv2m and Trestle's
+ * PCIe model provide -- publishes
+ *
+ *	type = ((base_spi + 32) << 16) | num_spi
+ *
+ * with bit 31 RES0 and the SPI base in the *high* field, which is exactly the
+ * field the driver already reads as the base (w2).  So the layout needs no
+ * translation at all: only the valid-bit check has to go, or the driver
+ * asserts on every SBSA frame.  (An earlier revision also swapped the two
+ * fields.  That is wrong -- it makes the driver allocate SPIs below the frame's
+ * accepted range, so the host silently drops every MSI: the guest's virtio
+ * input driver then never sees a completion interrupt and stops refilling its
+ * event queue, and clicks stop reaching the guest.)
+ *
+ * The ldr/tbz pair is unique in the collection.
  */
 static int patch_apple_msi_frame_typer(u8 *img, u64 span)
 {
@@ -340,9 +341,7 @@ static int patch_apple_msi_frame_typer(u8 *img, u64 span)
 		return 0;
 	}
 	wr32(img + off + 4, 0xd503201fu);	/* nop the AVP valid-bit check */
-	wr32(img + off + 0x10, 0x12003102u);	/* and  w2, w8, #0x1fff (count) */
-	wr32(img + off + 0x14, 0x53107101u);	/* ubfx w1, w8, #16, #13 (base) */
-	gh_loghex("MSI frame typer adapted to SBSA: ", 1);
+	gh_loghex("MSI frame valid-bit check dropped: ", 1);
 	return 1;
 }
 

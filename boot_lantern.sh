@@ -132,12 +132,14 @@ read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
 case "${INPUT:-both}" in
 	tablet)   INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3")
 		  ROOT_SLOT=0x4 ;;
+	mouse)    INPUT_ARGS=(-device "virtio-mouse-pci,disable-legacy=on,addr=0x3")
+		  ROOT_SLOT=0x4 ;;
 	keyboard) INPUT_ARGS=(-device "virtio-keyboard-pci,disable-legacy=on,addr=0x3")
 		  ROOT_SLOT=0x4 ;;
 	both)     INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3"
 			      -device "virtio-keyboard-pci,disable-legacy=on,addr=0x4")
 		  ROOT_SLOT=0x5 ;;
-	usb)      INPUT_ARGS=(-device "qemu-xhci,id=xhci,msi=off,msix=off,addr=0x3"
+	usb)      INPUT_ARGS=(-device "qemu-xhci,id=xhci,addr=0x3"
 			      -device usb-tablet,bus=xhci.0
 			      -device usb-kbd,bus=xhci.0)
 		  ROOT_SLOT=0x4 ;;
