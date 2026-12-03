@@ -512,6 +512,9 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 			return 0xfffffe000a72ada8ull;	/* cbz taken */
 		}
 		break;
+	case 30:			/* AES: sub w8,w8,#1 after getPhysicalAddress */
+		regs[8] = (u32)((u32)regs[8] - 1u);
+		break;
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
 			u64 signum = regs[1];
@@ -803,63 +806,85 @@ static u32 gh_aes_safe_rd(u64 phys)
 	return *(volatile u32 *)phys;
 }
 
-static void gh_aes_probe(const u32 *cmd, u32 n)
+/*
+ * The engine's transfer addresses are 36-bit physical addresses, but the
+ * 32-bit command words carry only the low half.  The high bits are packed
+ * into the word after the 0x50xxxxxx start word:
+ *   bits 0..9  = src[32..41], bits 16..25 = dst[32..41]
+ * Reconstruct the full physical so the model reads the real buffer.
+ */
+static int gh_aes_find_transfer(const u32 *cmd, u32 n, u64 *spa, u64 *dpa,
+				u32 *len)
 {
 	u32 k;
 
-	for (k = 0; k + 6 < n; k++) {
-		u32 s, d, len, key;
-		u64 pa;
+	for (k = 0; k + 5 < n; k++) {
+		u32 packed;
 
-		if ((cmd[k] >> 24) != 0x50u || cmd[k + 1] != 0x00010001u) {
+		if ((cmd[k] >> 24) != 0x50u) {
 			continue;
 		}
-		s = cmd[k + 2];
-		d = cmd[k + 3];
-		len = cmd[k + 4];
-		key = cmd[k + 6];
-		gh_uart_puts("AESP s=");
-		gh_uart_puthex(s);
-		gh_uart_puts(" d=");
-		gh_uart_puthex(d);
-		gh_uart_puts(" len=");
-		gh_uart_puthex(len);
-		gh_uart_puts(" key=");
-		gh_uart_puthex(key);
-		gh_uart_puts(" o380=");
-		gh_uart_puthex(gh_aes_safe_rd(s + 0x38000000u));
-		gh_uart_putc('\n');
-
-		/* src as the client process's user VA */
-		gh_uart_puts("AESU s=");
-		if (gh_guest_user_pa(s, &pa) == 0) {
-			gh_uart_puthex(pa);
-			gh_uart_puts("/");
-			gh_uart_puthex(gh_aes_safe_rd(pa));
-		} else {
-			gh_uart_puts("notrans");
-		}
-		/* key as the client process's user VA */
-		gh_uart_puts(" key=");
-		if (gh_guest_user_pa(key, &pa) == 0) {
-			gh_uart_puthex(pa);
-			gh_uart_puts("/");
-			gh_uart_puthex(gh_aes_safe_rd(pa));
-		} else {
-			gh_uart_puts("notrans");
-		}
-		/* src as low 32 bits of a kernel VA */
-		gh_uart_puts(" K:");
-		if (gh_guest_pa(0xfffffe0000000000ull | s, &pa) == 0) {
-			gh_uart_puthex(pa);
-			gh_uart_puts("/");
-			gh_uart_puthex(gh_aes_safe_rd(pa));
-		} else {
-			gh_uart_puts("notrans");
-		}
-		gh_uart_putc('\n');
-		break;
+		packed = cmd[k + 1];
+		*spa = ((u64)(packed & 0x3ffu) << 32) | cmd[k + 2];
+		*dpa = ((u64)((packed >> 16) & 0x3ffu) << 32) | cmd[k + 3];
+		*len = cmd[k + 4] & 0x00ffffffu;
+		return 1;
 	}
+	return 0;
+}
+
+/*
+ * Identity transform: copy src to dst.  Doing the same on encrypt and decrypt
+ * makes the key store round-trip, which is all it needs from us.  EL2 runs
+ * with its MMU off (Device-nGnRnE), so clean+invalidate the cache lines around
+ * each access so we observe the guest's writes and it observes ours.
+ */
+static void gh_aes_copy(u64 spa, u64 dpa, u32 len)
+{
+	u64 lo = gh_memory_base();
+	u64 hi = gh_memory_top();
+	u32 i;
+
+	if (!len || spa == dpa) {
+		return;			/* in-place: identity is a no-op */
+	}
+	if (spa < lo || spa + len > hi || dpa < lo || dpa + len > hi) {
+		return;			/* not guest DRAM: leave it alone */
+	}
+	for (i = 0; i + 4 <= len; i += 4) {
+		u32 w;
+
+		gh_dc_civac((spa + i) & ~63ull);
+		w = *(volatile u32 *)(spa + i);
+		*(volatile u32 *)(dpa + i) = w;
+	}
+	for (; i < len; i++) {
+		*(volatile u8 *)(dpa + i) = *(volatile u8 *)(spa + i);
+	}
+	for (i = 0; i < len; i += 64) {
+		gh_dc_civac((dpa + i) & ~63ull);
+	}
+}
+
+static void gh_aes_probe(const u32 *cmd, u32 n)
+{
+	u64 spa, dpa;
+	u32 len;
+
+	if (!gh_aes_find_transfer(cmd, n, &spa, &dpa, &len)) {
+		return;
+	}
+	gh_uart_puts("AESP s=");
+	gh_uart_puthex(spa);
+	gh_uart_puts(" d=");
+	gh_uart_puthex(dpa);
+	gh_uart_puts(" len=");
+	gh_uart_puthex(len);
+	gh_uart_puts(" s0=");
+	gh_uart_puthex(gh_aes_safe_rd(spa));
+	gh_uart_puts(" d0=");
+	gh_uart_puthex(gh_aes_safe_rd(dpa));
+	gh_uart_putc('\n');
 }
 
 static u64 gh_aes_read(u64 ipa, u32 size)
@@ -945,6 +970,19 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 			 */
 			if (GH_AES_TRACE) {
 				gh_aes_probe(gh_aes_cmd, gh_aes_cmd_n);
+			}
+			/*
+			 * Do the data movement for real: identity-copy the
+			 * transfer from src to dst (see gh_aes_copy).
+			 */
+			{
+				u64 spa, dpa;
+				u32 tlen;
+
+				if (gh_aes_find_transfer(gh_aes_cmd,
+				    gh_aes_cmd_n, &spa, &dpa, &tlen)) {
+					gh_aes_copy(spa, dpa, tlen);
+				}
 			}
 			gh_aes_cmd_n = 0;
 			gh_aes_cmd_seq = v & 0xffu;

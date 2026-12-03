@@ -1588,6 +1588,46 @@ patch_apple_s8000aes_unmapped(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
+/*
+ * Probe the AES data buffers' real physical addresses.
+ *
+ * IOAESAccelerator::performAES(IOMemoryDescriptor*, IOMemoryDescriptor*, ...)
+ * calls IOMemoryDescriptor::getPhysicalAddress() for src and dst and then
+ * branch-tests the result's page alignment.  Log x0 immediately after each
+ * call (probe 30 emulates the displaced `sub w8,w8,#1`).  Comparing these
+ * with the DPA in the later AES command word gives the DPA->PA delta the
+ * engine model must apply.
+ */
+static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
+{
+	static const u64 sites[] = {
+		0xfffffe0009305494ull,	/* src getPhysicalAddress return */
+		0xfffffe00093054acull,	/* dst getPhysicalAddress return */
+	};
+	u64 delta = kc_link_delta(m);
+	int n = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+		u64 fo = sites[i] - delta;
+
+		if (fo + 4 > span) {
+			continue;
+		}
+		if (rd32(img + fo) != 0x51000508u) {	/* sub w8,w8,#1 */
+			continue;
+		}
+		wr32(img + fo, 0xd4000002u | (0x4d1eu << 5));
+		n++;
+	}
+	if (n) {
+		gh_loghex("aes: PA probe armed: ", (u64)n);
+	}
+	return n ? 1 : 0;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1612,6 +1652,7 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
+	applied += patch_aes_pa_probe(img, span, m);
 	/*
 	 * NOTE: forcing the AES kext's internal IODMACommands to kUnmapped was
 	 * tried and is not needed -- the engine's addresses are SoC-relative
