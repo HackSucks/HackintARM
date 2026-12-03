@@ -1426,8 +1426,9 @@ static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
 {
 	u64 va = 0xfffffe000a71faa4ull;	/* IOMapper::setMapperRequired(bool) */
 	u64 va2 = 0xfffffe000a71f240ull;	/* IOMapper::start: gSystem = this */
+	u64 va3 = 0xfffffe000a732554ull;	/* IORangeAllocator::init: mov x1,#0 */
 	u64 delta = kc_link_delta(m);
-	u64 fo, fo2;
+	u64 fo, fo2, fo3;
 	int n = 0;
 
 	if (delta == (u64)-1) {
@@ -1448,7 +1449,24 @@ static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
 		wr32(img + fo2, ARM64_NOP);	/* str x19, [x1] (gSystem) */
 		n++;
 	}
-	gh_loghex("imapper: no-mapper patches applied: ", (u64)n);
+	/*
+	 * IORangeAllocator::init() seeds its free list with
+	 * deallocate(0, endOfRange + 1), i.e. a fragment from address 0.
+	 * IOPlatformExpert::start() builds the platform "Platform Memory
+	 * Ranges" with withRange(0xffffffff, ...), so the DMA range is
+	 * [0, 0xffffffff] -- which on this QEMU-derived layout includes the
+	 * SoC/device window (0x08000000..0x40000000).  IOMallocContiguous then
+	 * places the AES engine's buffers in device space, where QEMU has no
+	 * RAM, so the emulated AES reads zeros.  Seed the fragment from
+	 * RAM_BASE (0x40000000) instead, so the range is [1 GiB, 5 GiB) -- real
+	 * DRAM -- and DMA buffers land in backed memory.
+	 */
+	fo3 = va3 - delta;
+	if (fo3 + 4 <= span && rd32(img + fo3) == 0xd2800001u) {
+		wr32(img + fo3, 0xd2a80001u);	/* mov x1,#0x40000000 */
+		n++;
+	}
+	gh_loghex("imapper: physical-range patches applied: ", (u64)n);
 	return n ? 1 : 0;
 }
 
