@@ -853,6 +853,24 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 				}
 				gh_uart_putc('\n');
 			}
+			/*
+			 * Probe: the driver hands the engine a SoC-relative address
+			 * (0x08..0x0c xxxxxxxx).  If it is simply DRAM minus
+			 * (SOC_BASE - RAM_BASE) = 0x38000000, the candidate read
+			 * below lands in real RAM and shows the buffer.
+			 */
+			if (GH_AES_TRACE && gh_aes_cmd_n >= 11) {
+				u32 s = gh_aes_cmd[8] + 0x38000000u;
+				u32 d = gh_aes_cmd[9] + 0x38000000u;
+				volatile u32 *sp = (volatile u32 *)(u64)s;
+				volatile u32 *dp = (volatile u32 *)(u64)d;
+
+				gh_uart_puts("aes phys");
+				gh_loghex(" src0 ", sp[0]);
+				gh_loghex(" src1 ", sp[1]);
+				gh_loghex(" dst0 ", dp[0]);
+				gh_loghex(" dst1 ", dp[1]);
+			}
 			gh_aes_cmd_n = 0;
 			gh_aes_cmd_seq = v & 0xffu;
 			gh_aes_cmd_pending = 0;
