@@ -1407,6 +1407,41 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 }
 
 /*
+ * Force the "no system mapper" path so IODMACommand descriptors carry physical
+ * addresses.
+ *
+ * IOMapper::setMapperRequired(hasMapper) stores kHasMapper (2) into gSystem when
+ * hasMapper is true, else kNoMapper (0); IODMACommand consults gSystem to decide
+ * whether to run its DMA address through a mapper.  This machine has no IOMMU --
+ * the AVP's is an AppleVirtIOIOMMU PCI function (vendor 0x1af4 device 0x001a) we
+ * do not model -- so whatever mapper is in play only produces IOVAs in the
+ * /arm-io ranges window (0x08xxxxxxxx), which the emulated AES engine cannot
+ * resolve to DRAM.  Turn the function's leading `cbz w0, <no-mapper>` into an
+ * unconditional branch so it always takes the kNoMapper path, and every DMA
+ * descriptor (AES included) is then a physical address.
+ *
+ * Address is for 26A428 (vma2); a by-name lookup is the intended replacement.
+ */
+static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
+{
+	u64 va = 0xfffffe000a71faa4ull;	/* IOMapper::setMapperRequired(bool) */
+	u64 delta = kc_link_delta(m);
+	u64 fo;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	fo = va - delta;
+	if (fo + 4 > span || rd32(img + fo) != 0x340000a0u) {
+		gh_uart_puts("imapper: shape unexpected, left alone\n");
+		return 0;
+	}
+	wr32(img + fo, 0x14000005u);	/* b +0x14 -> the kNoMapper path */
+	gh_uart_puts("imapper: forced no-mapper (physical DMA)\n");
+	return 1;
+}
+
+/*
  * Give the emulated AES engine physical addresses instead of DART IOVAs.
  *
  * AppleS8000AES looks up the DART mapper in start() and stores it at self+0x1b8
@@ -1478,6 +1513,9 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
+
+	/* No IOMMU modelled: force IODMACommand onto the physical path. */
+	applied += patch_apple_imapper_nomapper(img, span, m);
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);
