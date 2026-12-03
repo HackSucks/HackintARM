@@ -30,6 +30,10 @@ ifdef STALL
 CFLAGS += -DGH_ATTACH_STALL_MS=$(STALL)
 endif
 
+ifdef AES_TRACE
+CFLAGS += -DGH_AES_TRACE=1
+endif
+
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c
 OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o

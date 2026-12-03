@@ -1406,6 +1406,54 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
+/*
+ * Give the emulated AES engine physical addresses instead of DART IOVAs.
+ *
+ * AppleS8000AES looks up the DART mapper in start() and stores it at self+0x1b8
+ * (a `str x0,[x20,#440]` immediately before the "using DART Mapper" log), then
+ * creates every IODMACommand with it.  The mapper turns each buffer's physical
+ * segments into IOVAs in the 0x08xxxxxx window.  This machine has no DART
+ * hardware, so that window is meaningless to Gatehouse and the "engine" reads
+ * nothing (the key store gets zeros back).  Storing NULL into that field makes
+ * IODMACommand take its no-mapper path, so gen64IOVMSegments returns the
+ * physical segment, which Gatehouse's AES/XART model can actually read/write.
+ */
+static int patch_apple_s8000aes_mapper(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char name[] =
+	    "AppleS8000AES::start: using DART Mapper: %p\n";
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, at;
+	u32 insn;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	str = find_cstring(img, span, name);
+	if (str == (u64)-1) {
+		gh_uart_puts("aes mapper: string not found\n");
+		return 0;
+	}
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1) {
+		gh_uart_puts("aes mapper: reference not found\n");
+		return 0;
+	}
+	/* The mapper store precedes that adrp by 0xc bytes. */
+	if (ref < 0xc) {
+		return 0;
+	}
+	at = ref - 0xc;
+	insn = rd32(img + at);
+	if (insn != 0xf900de80u) {	/* str x0, [x20,#440] */
+		gh_loghex("aes mapper: store unexpected: ", insn);
+		return 0;
+	}
+	wr32(img + at, 0xf900de9fu);	/* str xzr, [x20,#440] */
+	gh_uart_puts("aes: DART mapper disabled (physical DMA)\n");
+	return 1;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1427,6 +1475,9 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* No SEP -> no EAN; make XART::load() succeed without it (see above). */
 	applied += patch_sep_xart_load_skip(img, span, m);
+
+	/* No DART hardware: give the AES engine physical DMA addresses. */
+	applied += patch_apple_s8000aes_mapper(img, span, m);
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);
