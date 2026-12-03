@@ -807,39 +807,55 @@ static void gh_aes_probe(const u32 *cmd, u32 n)
 {
 	u32 k;
 
-	for (k = 0; k + 5 < n; k++) {
-		u32 s, len;
-		u64 va, pa;
+	for (k = 0; k + 6 < n; k++) {
+		u32 s, d, len, key;
+		u64 pa;
 
 		if ((cmd[k] >> 24) != 0x50u || cmd[k + 1] != 0x00010001u) {
 			continue;
 		}
 		s = cmd[k + 2];
+		d = cmd[k + 3];
 		len = cmd[k + 4];
+		key = cmd[k + 6];
 		gh_uart_puts("AESP s=");
 		gh_uart_puthex(s);
 		gh_uart_puts(" d=");
-		gh_uart_puthex(cmd[k + 3]);
+		gh_uart_puthex(d);
 		gh_uart_puts(" len=");
 		gh_uart_puthex(len);
+		gh_uart_puts(" key=");
+		gh_uart_puthex(key);
 		gh_uart_puts(" o380=");
 		gh_uart_puthex(gh_aes_safe_rd(s + 0x38000000u));
-		gh_uart_puts(" o080=");
-		gh_uart_puthex(gh_aes_safe_rd(s + 0x08000000u));
-		gh_uart_puts(" key=");
-		gh_uart_puthex(cmd[k + 5]);
 		gh_uart_putc('\n');
 
-		va = 0xfffffe0000000000ull | s;
-		gh_uart_puts("AESV va=");
-		gh_uart_puthex(va);
-		if (gh_guest_pa(va, &pa) == 0) {
-			gh_uart_puts(" pa=");
+		/* src as the client process's user VA */
+		gh_uart_puts("AESU s=");
+		if (gh_guest_user_pa(s, &pa) == 0) {
 			gh_uart_puthex(pa);
-			gh_uart_puts(" w=");
+			gh_uart_puts("/");
 			gh_uart_puthex(gh_aes_safe_rd(pa));
 		} else {
-			gh_uart_puts(" notrans");
+			gh_uart_puts("notrans");
+		}
+		/* key as the client process's user VA */
+		gh_uart_puts(" key=");
+		if (gh_guest_user_pa(key, &pa) == 0) {
+			gh_uart_puthex(pa);
+			gh_uart_puts("/");
+			gh_uart_puthex(gh_aes_safe_rd(pa));
+		} else {
+			gh_uart_puts("notrans");
+		}
+		/* src as low 32 bits of a kernel VA */
+		gh_uart_puts(" K:");
+		if (gh_guest_pa(0xfffffe0000000000ull | s, &pa) == 0) {
+			gh_uart_puthex(pa);
+			gh_uart_puts("/");
+			gh_uart_puthex(gh_aes_safe_rd(pa));
+		} else {
+			gh_uart_puts("notrans");
 		}
 		gh_uart_putc('\n');
 		break;
