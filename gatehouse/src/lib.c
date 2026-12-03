@@ -687,6 +687,9 @@ static u32 gh_aes_cmd_seq;	/* seq from the last 0x880000NN end marker */
 static int gh_aes_cmd_pending;	/* a command was pushed, awaiting idle */
 static u32 gh_aes_settle;	/* idle traps since the marker (let it queue) */
 static u32 gh_aes_fifo_logged;
+static u32 gh_aes_cmd[64];	/* current command words, up to the end marker */
+static u32 gh_aes_cmd_n;
+static int gh_aes_cmd_dumped;
 
 static int gh_aes_owns(u64 ipa)
 {
@@ -835,7 +838,22 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 		 * expects back from reg 0x30 when it completes.  That marker is
 		 * the only completion arming we need.
 		 */
+		if (gh_aes_cmd_n < 64)
+			gh_aes_cmd[gh_aes_cmd_n++] = v;
 		if ((v >> 24) == 0x88u) {
+			if (GH_AES_TRACE && gh_aes_cmd_dumped < 10) {
+				u32 k;
+
+				gh_aes_cmd_dumped++;
+				gh_uart_puts("aes CMD n=");
+				gh_uart_putdec(gh_aes_cmd_n);
+				for (k = 0; k < gh_aes_cmd_n; k++) {
+					gh_uart_putc(' ');
+					gh_uart_puthex(gh_aes_cmd[k]);
+				}
+				gh_uart_putc('\n');
+			}
+			gh_aes_cmd_n = 0;
 			gh_aes_cmd_seq = v & 0xffu;
 			gh_aes_cmd_pending = 0;
 			gh_aes_complete_now();
