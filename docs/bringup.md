@@ -178,6 +178,19 @@ screenshot). The wall now is the key store.
 `oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
 command FIFO. The remaining failures are per-client:
 
+### AES transfer addresses are 36-bit (fixed)
+
+The engine's 32-bit command words carry only the low half of each DMA address;
+the high bits ride in the word after the `0x50xxxxxx` start word — bits 0..9 =
+src[32..41], bits 16..25 = dst[32..41] (the packing in `_prepareTransfer`). With
+RAM above 4 GiB every buffer has bit 32 set, so reading only the low word sent
+the model to the wrong page and every buffer looked zero. A probe at
+`IOAESAccelerator::performAES`'s `getPhysicalAddress()` showed the real PA
+(e.g. `0x10b38d400`) beside the truncated command value (`0x0b38d400`).
+Gatehouse now rebuilds `PA = (high << 32) | low` and does an identity
+`src -> dst` copy (clean+invalidate around the EL2 Device accesses). That took
+`AppleVPKeyStore` `sel 17` failures from ~131 to ~0.
+
 - `AppleKeyStoreUserClient` opens from `contextstored` (and briefly
   `audiomxd`) are denied by MACF; the key-store daemon itself is not denied.
 - `AppleVPKeyStore` rejects system-daemon operations with
