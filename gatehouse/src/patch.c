@@ -1425,20 +1425,31 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
 {
 	u64 va = 0xfffffe000a71faa4ull;	/* IOMapper::setMapperRequired(bool) */
+	u64 va2 = 0xfffffe000a71f240ull;	/* IOMapper::start: gSystem = this */
 	u64 delta = kc_link_delta(m);
-	u64 fo;
+	u64 fo, fo2;
+	int n = 0;
 
 	if (delta == (u64)-1) {
 		return 0;
 	}
 	fo = va - delta;
-	if (fo + 4 > span || rd32(img + fo) != 0x340000a0u) {
-		gh_uart_puts("imapper: shape unexpected, left alone\n");
-		return 0;
+	if (fo + 4 <= span && rd32(img + fo) == 0x340000a0u) {
+		wr32(img + fo, 0x14000005u);	/* b +0x14 -> kNoMapper path */
+		n++;
 	}
-	wr32(img + fo, 0x14000005u);	/* b +0x14 -> the kNoMapper path */
-	gh_uart_puts("imapper: forced no-mapper (physical DMA)\n");
-	return 1;
+	/*
+	 * The system mapper's start() also stores itself into gSystem, which
+	 * would put a real mapper back after the call above.  Drop that store
+	 * so gSystem stays kNoMapper and IODMACommand keeps physical addresses.
+	 */
+	fo2 = va2 - delta;
+	if (fo2 + 4 <= span && rd32(img + fo2) == 0xf9000033u) {
+		wr32(img + fo2, ARM64_NOP);	/* str x19, [x1] (gSystem) */
+		n++;
+	}
+	gh_loghex("imapper: no-mapper patches applied: ", (u64)n);
+	return n ? 1 : 0;
 }
 
 /*
