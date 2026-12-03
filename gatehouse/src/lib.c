@@ -789,6 +789,63 @@ static void gh_aes_complete_now(void)
 	}
 }
 
+/*
+ * Diagnostic: the AES engine's transfer addresses are device addresses, not
+ * directly readable physicals (reading one from EL2 faults).  Probe the
+ * plausible translations safely, only touching QEMU RAM, and try the value as
+ * the low 32 bits of a kernel VA.
+ */
+static u32 gh_aes_safe_rd(u64 phys)
+{
+	if (phys < 0x40000000ull || phys >= 0x1c0000000ull) {
+		return 0xdead0000u;	/* outside QEMU RAM: do not touch */
+	}
+	return *(volatile u32 *)phys;
+}
+
+static void gh_aes_probe(const u32 *cmd, u32 n)
+{
+	u32 k;
+
+	for (k = 0; k + 5 < n; k++) {
+		u32 s, len;
+		u64 va, pa;
+
+		if ((cmd[k] >> 24) != 0x50u || cmd[k + 1] != 0x00010001u) {
+			continue;
+		}
+		s = cmd[k + 2];
+		len = cmd[k + 4];
+		gh_uart_puts("AESP s=");
+		gh_uart_puthex(s);
+		gh_uart_puts(" d=");
+		gh_uart_puthex(cmd[k + 3]);
+		gh_uart_puts(" len=");
+		gh_uart_puthex(len);
+		gh_uart_puts(" o380=");
+		gh_uart_puthex(gh_aes_safe_rd(s + 0x38000000u));
+		gh_uart_puts(" o080=");
+		gh_uart_puthex(gh_aes_safe_rd(s + 0x08000000u));
+		gh_uart_puts(" key=");
+		gh_uart_puthex(cmd[k + 5]);
+		gh_uart_putc('\n');
+
+		va = 0xfffffe0000000000ull | s;
+		gh_uart_puts("AESV va=");
+		gh_uart_puthex(va);
+		if (gh_guest_pa(va, &pa) == 0) {
+			gh_uart_puts(" pa=");
+			gh_uart_puthex(pa);
+			gh_uart_puts(" w=");
+			gh_uart_puthex(gh_aes_safe_rd(pa));
+		} else {
+			gh_uart_puts(" notrans");
+		}
+		gh_uart_putc('\n');
+		break;
+	}
+}
+
 static u64 gh_aes_read(u64 ipa, u32 size)
 {
 	u32 off = gh_aes_off(ipa);
@@ -866,41 +923,12 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 				gh_uart_putc('\n');
 			}
 			/*
-			 * Probe: commands put the transfer at a fixed place after
-			 * the `0x50000010 0x00010001` marker pair:
-			 *   src, dst, len|flags, 0x60000001, key, 0x880000NN
-			 * Earlier commands have extra preamble words, so scan for
-			 * the marker rather than assume an index.
+			 * Probe the transfer's device addresses: try the two
+			 * plausible DRAM translations and the low-32-bits-of-a-
+			 * kernel-VA interpretation, reading only QEMU RAM.
 			 */
 			if (GH_AES_TRACE) {
-				u32 k;
-
-				for (k = 0; k + 5 < gh_aes_cmd_n; k++) {
-					u32 s, d, len;
-
-					if ((gh_aes_cmd[k] >> 24) != 0x50u ||
-					    gh_aes_cmd[k + 1] != 0x00010001u) {
-						continue;
-					}
-					s = gh_aes_cmd[k + 2];
-					d = gh_aes_cmd[k + 3];
-					len = gh_aes_cmd[k + 4];
-					gh_uart_puts("AESP s=");
-					gh_uart_puthex(s);
-					gh_uart_puts(" d=");
-					gh_uart_puthex(d);
-					gh_uart_puts(" len=");
-					gh_uart_puthex(len);
-					gh_uart_puts(" raw=");
-					gh_uart_puthex(*(volatile u32 *)(u64)s);
-					gh_uart_puts(" ram=");
-					gh_uart_puthex(*(volatile u32 *)(u64)
-					    (s + 0x38000000u));
-					gh_uart_puts(" key=");
-					gh_uart_puthex(gh_aes_cmd[k + 5]);
-					gh_uart_putc('\n');
-					break;
-				}
+				gh_aes_probe(gh_aes_cmd, gh_aes_cmd_n);
 			}
 			gh_aes_cmd_n = 0;
 			gh_aes_cmd_seq = v & 0xffu;
