@@ -142,6 +142,11 @@ static void gh_memory_merge(u32 n)
 	for (i = 0; i < out; i++) {
 		u64 len = gh_runs[i].hi - gh_runs[i].lo;
 
+		gh_uart_puts("memory          : run ");
+		gh_uart_puthex(gh_runs[i].lo);
+		gh_uart_puts(" - ");
+		gh_uart_puthex(gh_runs[i].hi);
+		gh_uart_putc('\n');
 		if (len > best) {
 			best = len;
 			gh_ram_base = gh_runs[i].lo;

@@ -500,6 +500,18 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 			return 0xfffffe00094c2f88u;	/* guest's own log path */
 		}
 		break;
+	case 29:			/* dmaCommandOperation: gSystem check */
+		if (hits[29] <= 8) {
+			gh_uart_puts("gSys x9=");
+			gh_uart_puthex(regs[9]);
+			gh_uart_puts(" w8=");
+			gh_uart_puthex(regs[8]);
+			gh_uart_putc('\n');
+		}
+		if (regs[9] == 0) {
+			return 0xfffffe000a72ada8ull;	/* cbz taken */
+		}
+		break;
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
 			u64 signum = regs[1];
@@ -854,22 +866,41 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 				gh_uart_putc('\n');
 			}
 			/*
-			 * Probe: the driver hands the engine a SoC-relative address
-			 * (0x08..0x0c xxxxxxxx).  If it is simply DRAM minus
-			 * (SOC_BASE - RAM_BASE) = 0x38000000, the candidate read
-			 * below lands in real RAM and shows the buffer.
+			 * Probe: commands put the transfer at a fixed place after
+			 * the `0x50000010 0x00010001` marker pair:
+			 *   src, dst, len|flags, 0x60000001, key, 0x880000NN
+			 * Earlier commands have extra preamble words, so scan for
+			 * the marker rather than assume an index.
 			 */
-			if (GH_AES_TRACE && gh_aes_cmd_n >= 11) {
-				u32 s = gh_aes_cmd[8] + 0x38000000u;
-				u32 d = gh_aes_cmd[9] + 0x38000000u;
-				volatile u32 *sp = (volatile u32 *)(u64)s;
-				volatile u32 *dp = (volatile u32 *)(u64)d;
+			if (GH_AES_TRACE) {
+				u32 k;
 
-				gh_uart_puts("aes phys");
-				gh_loghex(" src0 ", sp[0]);
-				gh_loghex(" src1 ", sp[1]);
-				gh_loghex(" dst0 ", dp[0]);
-				gh_loghex(" dst1 ", dp[1]);
+				for (k = 0; k + 5 < gh_aes_cmd_n; k++) {
+					u32 s, d, len;
+
+					if ((gh_aes_cmd[k] >> 24) != 0x50u ||
+					    gh_aes_cmd[k + 1] != 0x00010001u) {
+						continue;
+					}
+					s = gh_aes_cmd[k + 2];
+					d = gh_aes_cmd[k + 3];
+					len = gh_aes_cmd[k + 4];
+					gh_uart_puts("AESP s=");
+					gh_uart_puthex(s);
+					gh_uart_puts(" d=");
+					gh_uart_puthex(d);
+					gh_uart_puts(" len=");
+					gh_uart_puthex(len);
+					gh_uart_puts(" raw=");
+					gh_uart_puthex(*(volatile u32 *)(u64)s);
+					gh_uart_puts(" ram=");
+					gh_uart_puthex(*(volatile u32 *)(u64)
+					    (s + 0x38000000u));
+					gh_uart_puts(" key=");
+					gh_uart_puthex(gh_aes_cmd[k + 5]);
+					gh_uart_putc('\n');
+					break;
+				}
 			}
 			gh_aes_cmd_n = 0;
 			gh_aes_cmd_seq = v & 0xffu;

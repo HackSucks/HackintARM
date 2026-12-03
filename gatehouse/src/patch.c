@@ -1422,13 +1422,15 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
  *
  * Address is for 26A428 (vma2); a by-name lookup is the intended replacement.
  */
-static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
+static int __attribute__((unused))
+patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
 {
 	u64 va = 0xfffffe000a71faa4ull;	/* IOMapper::setMapperRequired(bool) */
 	u64 va2 = 0xfffffe000a71f240ull;	/* IOMapper::start: gSystem = this */
 	u64 va3 = 0xfffffe000a732554ull;	/* IORangeAllocator::init: mov x1,#0 */
+	u64 va4 = 0xfffffe000a72aaf0ull;	/* IOMemoryDescriptor: cbz x9,[gSystem] */
 	u64 delta = kc_link_delta(m);
-	u64 fo, fo2, fo3;
+	u64 fo, fo2, fo3, fo4;
 	int n = 0;
 
 	if (delta == (u64)-1) {
@@ -1466,7 +1468,18 @@ static int patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
 		wr32(img + fo3, 0xd2a80001u);	/* mov x1,#0x40000000 */
 		n++;
 	}
-	gh_loghex("imapper: physical-range patches applied: ", (u64)n);
+	/*
+	 * Probe: report IOMapper::gSystem at the descriptor walk and branch
+	 * exactly as the original `cbz x9, <skip>` would (lib.c probe 29).
+	 * This tells us whether descriptors are being mapped to DVAs and what
+	 * the system mapper pointer is, without changing behaviour.
+	 */
+	fo4 = va4 - delta;
+	if (fo4 + 4 <= span && rd32(img + fo4) == 0xb40015c9u) {
+		wr32(img + fo4, 0xd4000002u | (0x4d1du << 5));
+		n++;
+	}
+	gh_loghex("imapper: physical-DMA patches applied: ", (u64)n);
 	return n ? 1 : 0;
 }
 
@@ -1518,6 +1531,63 @@ static int patch_apple_s8000aes_mapper(u8 *img, u64 span, const gh_macho *m)
 	return 1;
 }
 
+/*
+ * Make AppleS8000AES's IODMACommands unmapped.
+ *
+ * Even with a NULL mapper, IODMACommand::initWithSpecification() substitutes
+ * IOMapper::gSystem whenever the mapping options are not kUnmapped:
+ *
+ *     if (!mapper && (kUnmapped != MAPTYPE(mappingOptions))) {
+ *             IOMapper::checkForSystemMapper();
+ *             mapper = IOMapper::gSystem;
+ *     }
+ *
+ * and the *system* mapper turns a buffer's physical segments into IOVAs in
+ * the SoC window (0x08..0x0d xxxxxxxx).  This machine has no IOMMU behind
+ * that window, so the emulated AES engine (Gatehouse gh_aes_*) reads zeros.
+ *
+ * AppleS8000AES::start() creates every one of its IODMACommands (the 4 KiB
+ * dkey buffer plus the two 0x20-entry descriptor rings) with mappingOptions
+ * = kMapped (0).  Rewrite those three call sites to kUnmapped (3): with
+ * kUnmapped the fallback above is skipped, the mapper stays NULL, and
+ * genIOVMSegments() returns the buffers' real physical addresses, which the
+ * engine model can read and write.
+ *
+ * Addresses are 26A428/vma2; by-name lookup is the planned replacement.
+ */
+static int __attribute__((unused))
+patch_apple_s8000aes_unmapped(u8 *img, u64 span, const gh_macho *m)
+{
+	/* mov w3, #0 (mappingOptions = kMapped) at the three
+	 * IODMACommand::withSpecification() call sites. */
+	static const u64 sites[] = {
+		0xfffffe00086eda50ull,
+		0xfffffe00086edbb0ull,
+		0xfffffe00086edbd8ull,
+	};
+	u64 delta = kc_link_delta(m);
+	int n = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+		u64 fo = sites[i] - delta;
+
+		if (fo + 4 > span) {
+			continue;
+		}
+		if (rd32(img + fo) != 0x52800003u) {	/* mov w3, #0 */
+			gh_loghex("aes unmapped: site unexpected ", sites[i]);
+			continue;
+		}
+		wr32(img + fo, 0x52800063u);		/* mov w3, #3 */
+		n++;
+	}
+	gh_loghex("aes: IODMACommands made unmapped: ", (u64)n);
+	return n ? 1 : 0;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1542,9 +1612,22 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
+	/*
+	 * NOTE: forcing the AES kext's internal IODMACommands to kUnmapped was
+	 * tried and is not needed -- the engine's addresses are SoC-relative
+	 * DPAs, not gSystem IOVAs.  Left disabled to keep the boot stable.
+	 */
+	/* applied += patch_apple_s8000aes_unmapped(img, span, m); */
 
-	/* No IOMMU modelled: force IODMACommand onto the physical path. */
-	applied += patch_apple_imapper_nomapper(img, span, m);
+	/*
+	 * NOTE (SEP bring-up): forcing IOMapper::gSystem to kNoMapper was tried
+	 * and reverted.  It is not the source of the AES engine's addresses
+	 * (a runtime probe showed gSystem == 0 there anyway), and zeroing the
+	 * system mapper breaks the paravirtual GPU's resource heap (it needs
+	 * the mapped DVA path).  The platform's own mapper selection is left
+	 * alone; the AES engine-address translation is handled in gh_aes_*.
+	 */
+	/* applied += patch_apple_imapper_nomapper(img, span, m); */
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);
