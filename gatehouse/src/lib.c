@@ -515,6 +515,40 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	case 30:			/* AES: sub w8,w8,#1 after getPhysicalAddress */
 		regs[8] = (u32)((u32)regs[8] - 1u);
 		break;
+	case 31: {			/* _make_new_key: after _wrap_key */
+		/* log the stored stack canary at [x29-72] and emulate
+		 * `ldr x19,[sp,#8]` with sp = x29-0x120 */
+		u64 fp = regs[29], pa;
+		gh_uart_puts("MNKafter ");
+		if (gh_guest_pa(fp - 72u, &pa) == 0) {
+			gh_dc_civac(pa);
+			gh_uart_puthex(*(volatile u64 *)pa);
+		} else {
+			gh_uart_puts("notrans");
+		}
+		gh_uart_putc('\n');
+		if (gh_guest_pa(fp - 0x120u + 8u, &pa) == 0) {
+			gh_dc_civac(pa);
+			regs[19] = *(volatile u64 *)pa;
+		}
+		break;
+	}
+	case 32: {			/* _make_new_key: before _wrap_key */
+		u64 fp = regs[29];
+		gh_uart_puts("MNKbefore ");
+		{
+			u64 pa;
+			if (gh_guest_pa(fp - 72u, &pa) == 0) {
+				gh_dc_civac(pa);
+				gh_uart_puthex(*(volatile u64 *)pa);
+			} else {
+				gh_uart_puts("notrans");
+			}
+		}
+		gh_uart_putc('\n');
+		regs[1] = fp - 0x120u + 0x10u;	/* add x1, sp, #0x10 */
+		break;
+	}
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
 			u64 signum = regs[1];
@@ -807,27 +841,33 @@ static u32 gh_aes_safe_rd(u64 phys)
 }
 
 /*
- * The engine's transfer addresses are 36-bit physical addresses, but the
- * 32-bit command words carry only the low half.  The high bits are packed
- * into the word after the 0x50xxxxxx start word:
- *   bits 0..9  = src[32..41], bits 16..25 = dst[32..41]
- * Reconstruct the full physical so the model reads the real buffer.
+ * The engine's transfer descriptor is four words, built by
+ * AppleS8000AESAccelerator::_prepareTransfer (AppleS8000AES.cpp):
+ *
+ *   word 0 = 0x50000000 | flags | (length & 0xffffff)   <- opcode AND byte length
+ *   word 1 = dst[32..41] in bits 0..9 | src[32..41] in bits 16..25
+ *   word 2 = src low 32 bits
+ *   word 3 = dst low 32 bits
+ *
+ * The physical addresses are 36-bit, so the high bits ride in word 1.  Read the
+ * length from word 0 (NOT a later trailer word -- the trailer's low bits are
+ * not the transfer size) and reconstruct both full physicals.
  */
 static int gh_aes_find_transfer(const u32 *cmd, u32 n, u64 *spa, u64 *dpa,
 				u32 *len)
 {
 	u32 k;
 
-	for (k = 0; k + 5 < n; k++) {
+	for (k = 0; k + 4 <= n; k++) {
 		u32 packed;
 
 		if ((cmd[k] >> 24) != 0x50u) {
 			continue;
 		}
 		packed = cmd[k + 1];
-		*spa = ((u64)(packed & 0x3ffu) << 32) | cmd[k + 2];
-		*dpa = ((u64)((packed >> 16) & 0x3ffu) << 32) | cmd[k + 3];
-		*len = cmd[k + 4] & 0x00ffffffu;
+		*spa = ((u64)((packed >> 16) & 0x3ffu) << 32) | cmd[k + 2];
+		*dpa = ((u64)(packed & 0x3ffu) << 32) | cmd[k + 3];
+		*len = cmd[k] & 0x00ffffffu;
 		return 1;
 	}
 	return 0;

@@ -1628,6 +1628,92 @@ static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
+/*
+ * AppleVPKeyStore::_wrap_key_generic (RFC 3394 AES key wrap) reads the wrapped
+ * length from [sp,#12] and memcpy's that many bytes into the caller's buffer.
+ * That length can exceed the caller's stack buffer (it is only checked against
+ * a caller-supplied maximum), which corrupts the stack canary in
+ * _make_new_key.  The validated wrapped size is in [sp,#8]; use that instead so
+ * the copy cannot overrun.  (Observed during OOBE key creation.)
+ */
+static int __attribute__((unused)) patch_vpkeystore_wrap_clamp(u8 *img, u64 span, const gh_macho *m)
+{
+	u64 va = 0xfffffe00089f9a20ull;	/* ldr w28,[sp,#12] */
+	u64 delta = kc_link_delta(m);
+	u64 fo;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	fo = va - delta;
+	if (fo + 4 > span || rd32(img + fo) != 0xb9400ffcu) {
+		return 0;
+	}
+	wr32(img + fo, 0xb9400bfcu);	/* ldr w28,[sp,#8] */
+	gh_uart_puts("vpk: wrap length clamped to wrapped size\n");
+	return 1;
+}
+
+/*
+ * Diagnostic: _make_new_key calls an external stub with the address of its
+ * 0xC0-byte stack buffer (+8) right after zeroing it.  That call is the prime
+ * suspect for the stack-canary overflow seen when applekeystored creates a key
+ * during OOBE.  NOP it so the buffer stays zeroed and see whether the overflow
+ * (and panic) goes away.
+ */
+static int __attribute__((unused)) patch_vpkeystore_mnk_stub(u8 *img, u64 span, const gh_macho *m)
+{
+	u64 va = 0xfffffe00089876b4ull;	/* bl <external stub> */
+	u64 delta = kc_link_delta(m);
+	u64 fo;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	fo = va - delta;
+	if (fo + 4 > span || rd32(img + fo) != 0x9402b082u) {
+		return 0;
+	}
+	wr32(img + fo, ARM64_NOP);
+	gh_uart_puts("vpk: _make_new_key buffer-init stub skipped\n");
+	return 1;
+}
+
+/*
+ * Diagnostic: sample _make_new_key's stored stack canary before and after the
+ * wrap so one boot identifies which step corrupts it.  0x8987774 is the
+ * `add x1,sp,#0x10` before the _wrap_key call; 0x8987790 is `ldr x19,[sp,#8]`
+ * just after it.  Both are emulated in lib.c (probes 32 and 31).
+ */
+static int patch_vpkeystore_canary_probe(u8 *img, u64 span, const gh_macho *m)
+{
+	static const u64 sites[] = {
+		0xfffffe0008987774ull,	/* add x1,sp,#0x10 (before) */
+		0xfffffe0008987790ull,	/* ldr x19,[sp,#8] (after) */
+	};
+	static const u32 want[] = { 0x910043e1u, 0xf94007f3u };
+	static const u32 imm[] = { 0x4d20u, 0x4d1fu };
+	u64 delta = kc_link_delta(m);
+	int n = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+		u64 fo = sites[i] - delta;
+
+		if (fo + 4 > span || rd32(img + fo) != want[i]) {
+			continue;
+		}
+		wr32(img + fo, 0xd4000002u | (imm[i] << 5));
+		n++;
+	}
+	if (n) {
+		gh_loghex("vpk: canary probes armed: ", (u64)n);
+	}
+	return n ? 1 : 0;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1653,6 +1739,10 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
 	applied += patch_aes_pa_probe(img, span, m);
+	/* Diagnostic only (disabled): */
+	/* applied += patch_vpkeystore_wrap_clamp(img, span, m); */
+	/* applied += patch_vpkeystore_mnk_stub(img, span, m); */
+	/* applied += patch_vpkeystore_canary_probe(img, span, m); */
 	/*
 	 * NOTE: forcing the AES kext's internal IODMACommands to kUnmapped was
 	 * tried and is not needed -- the engine's addresses are SoC-relative
