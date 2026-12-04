@@ -104,6 +104,13 @@ fi
 # Extra QEMU arguments, e.g. QEMU_EXTRA="-device ramfb" to give the firmware a
 # GOP framebuffer for config.txt's boot-logo.  Word-split on whitespace.
 read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
+# Guest-error logging is off by default: it writes one line per guest error and
+# is pure overhead for a CPU-bound TCG boot.  GUEST_ERRORS=1 re-enables it.
+if [ "${GUEST_ERRORS:-0}" = 1 ]; then
+	DEBUG_ARGS=(-d guest_errors -D "build/run/guest-$TAG.log")
+else
+	DEBUG_ARGS=()
+fi
 # PCI slot assignment is explicit so the INTx lines are deterministic.  QEMU
 # virt's gpex aliases slot 4+ back onto line (slot % 4) (interrupt-map-mask
 # keeps only the low two device-number bits), and Gatehouse teaches the
@@ -176,7 +183,7 @@ qemu-system-aarch64 \
 	"${NIC_ARGS[@]}" \
 	-display none \
 	"${SERIAL_ARGS[@]}" \
-	-d guest_errors -D "build/run/guest-$TAG.log" \
+	"${DEBUG_ARGS[@]}" \
 	-monitor "unix:$MON,server,nowait" \
 	-qmp "unix:$QMP,server=on,wait=off" \
 	"${EXTRA_ARGS[@]}" \
@@ -186,4 +193,32 @@ QPID=$!
 echo "QEMU pid $QPID, lantern-host pid $LANTERN_PID"
 echo "$QPID" > build/run/qemu.pid
 echo "$LANTERN_PID" > build/run/lantern.pid
+
+# Pin each TCG vCPU thread to a distinct core.  A busy host otherwise migrates
+# the vCPUs across cores and they fight over the translation cache.  On hosts
+# whose first $CPUS logical CPUs are distinct physical cores this gives each
+# vCPU its own core; PIN=0 disables it, PIN_OFFSET shifts the first core.
+if [ "${PIN:-1}" = 1 ]; then
+	off=${PIN_OFFSET:-0}
+	i=0
+	pinned=""
+	# QEMU creates the vCPU threads just after launch; retry until they appear.
+	for _try in $(seq 1 40); do
+		for t in /proc/$QPID/task/*; do
+			comm=$(cat "$t/comm" 2>/dev/null)
+			case "$comm" in
+				"CPU "*)
+					tid=$(basename "$t")
+					case " $pinned " in *" $tid "*) continue ;; esac
+					if taskset -pc "$((off + i))" "$tid" >/dev/null 2>&1; then
+						pinned="$pinned $tid"; i=$((i + 1))
+					fi ;;
+			esac
+		done
+		[ "$i" -ge "$CPUS" ] && break
+		sleep 0.25
+	done
+	[ "$i" -gt 0 ] && echo "pinned $i vCPU thread(s) to cores $off..$((off + i - 1))"
+fi
+
 wait $QPID
