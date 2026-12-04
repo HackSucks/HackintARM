@@ -12,6 +12,7 @@ lantern/host/lantern-host
 # Trestle test binaries
 trestle/tests/nvram_test
 trestle/tests/adt_test
+trestle/tests/pauth_test
 
 # Python
 __pycache__/
