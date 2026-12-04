@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.intelligenceplatformd</key>
+	<true/>
+	<key>com.apple.metadata.mds.scan</key>
+	<true/>
+	<key>com.apple.spotlight.IndexAgent</key>
+	<true/>
+	<key>com.apple.ftpd</key>
+	<true/>
+	<key>com.apple.mdmclient.daemon.runatboot</key>
+	<true/>
+	<key>com.apple.Stackshot</key>
+	<true/>
+	<key>com.apple.mds.ctrlcnt</key>
+	<true/>
+	<key>com.apple.metadata.mds.index</key>
+	<true/>
+	<key>com.apple.intelligenced</key>
+	<true/>
+	<key>com.apple.ReportCrash.Root</key>
+	<true/>
+	<key>com.apple.stackshot</key>
+	<true/>
+	<key>com.apple.ReportCrash</key>
+	<true/>
+	<key>com.apple.metadata.mds.stores</key>
+	<true/>
+	<key>com.apple.spindump</key>
+	<true/>
+	<key>com.apple.osanalytics.osanalyticshelper</key>
+	<true/>
+	<key>com.apple.metadata.mds</key>
+	<true/>
+	<key>com.apple.spindump_agent</key>
+	<true/>
+	<key>com.apple.metadata.mds.spindump</key>
+	<true/>
+	<key>com.apple.DumpPanic</key>
+	<true/>
+	<key>com.apple.mobileactivationd</key>
+	<true/>
+</dict>
+</plist>

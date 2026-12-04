@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Allow bootout/disable of SIP-protected system services during the
+	     TCG bring-up.  This is the switch launchctl itself names when a
+	     system-service bootout fails with error 150 ("Operation not
+	     permitted while System Integrity Protection is engaged").
+	     Installed on the Data volume as
+	     /Library/Preferences/com.apple.security.xpc.plist before launchd
+	     reads it. -->
+	<key>AllowUnloadingSystemServices</key>
+	<true/>
+</dict>
+</plist>
