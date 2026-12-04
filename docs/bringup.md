@@ -20,8 +20,8 @@ EDK2 (QEMU virt)
         │                      PSCI, WFI polling
         └─ XNU at EL1          stock VMApple kernel
            └─ launchd          Early boot complete, multi-user
-              ├─ loginwindow   starts
-              └─ WindowServer  starts and the OOBE draws  <- wall: key store (AKS)
+              ├─ Setup Assistant  completes the OOBE, creates the account
+              └─ WindowServer     draws the login screen  <- wall: SEP-backed D-key
 ```
 
 The machine is QEMU `virt` with `virtualization=on`. Gatehouse runs at EL2 (the
@@ -167,12 +167,13 @@ exception at EL2.
 
 ---
 
-## The current wall: the key store (AKS)
+## The current wall: the SEP-backed D-key
 
 The black-frame stage below is history: with the AES/XART accelerator emulated
 in Trestle and the host display attached, the guest presents frames, the host
-window encodes them 1:1, and the OOBE's "hello" screen draws (see the README
-screenshot). The wall now is the key store.
+window encodes them 1:1, and Setup Assistant now completes all the way through
+account creation to the login screen (see the README screenshots). The wall now
+is the SEP-backed device key behind the login keybag.
 
 `AppleKeyStore` (`AppleVPKeyStore`) initializes — `safe xART is supported`,
 `oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
@@ -180,16 +181,64 @@ command FIFO. The remaining failures are per-client:
 
 ### AES transfer addresses are 36-bit (fixed)
 
-The engine's 32-bit command words carry only the low half of each DMA address;
-the high bits ride in the word after the `0x50xxxxxx` start word — bits 0..9 =
-src[32..41], bits 16..25 = dst[32..41] (the packing in `_prepareTransfer`). With
-RAM above 4 GiB every buffer has bit 32 set, so reading only the low word sent
-the model to the wrong page and every buffer looked zero. A probe at
+`_prepareTransfer` builds a four-word transfer descriptor per command:
+
+- word 0 = `0x50000000 | flags | (length & 0xffffff)` — the `0x50` opcode word
+  **also carries the transfer byte length in its low 24 bits**;
+- word 1 = `dst[32..41]` in bits 0..9, `src[32..41]` in bits 16..25;
+- word 2 = src low 32 bits;
+- word 3 = dst low 32 bits.
+
+So each DMA address is 36-bit, with the high bits riding in word 1. With RAM
+above 4 GiB every buffer has bit 32 set, so reading only the low word sent the
+model to the wrong page and every buffer looked zero. A probe at
 `IOAESAccelerator::performAES`'s `getPhysicalAddress()` showed the real PA
 (e.g. `0x10b38d400`) beside the truncated command value (`0x0b38d400`).
-Gatehouse now rebuilds `PA = (high << 32) | low` and does an identity
-`src -> dst` copy (clean+invalidate around the EL2 Device accesses). That took
+
+Gatehouse rebuilds `PA = (high << 32) | low` and does an identity `src -> dst`
+copy (clean+invalidate around the EL2 Device accesses). That took
 `AppleVPKeyStore` `sel 17` failures from ~131 to ~0.
+
+**Length field (fixed).** The earlier parser took the length from the trailer
+word 4 words after the start word (it always reads `0x80000100`). That made the
+model copy ~`0x100` bytes for every transfer, so a command whose real length was
+e.g. `0x10` overwrote `0xF0` bytes past its destination — which corrupts
+whatever follows, including a stacked canary. That was the stack-canary panic
+seen during OOBE account creation: `__unmanaged_vek_unwrap_from_kek` has a
+0x28-byte buffer immediately before its canary, and the ACM `hw_crypt` output
+runs through the AES engine. The parser now reads the length from the start
+word's low 24 bits and extracts `src[32..41]`/`dst[32..41]` the right way round.
+
+### OOBE completes; login waits on the D-key
+
+With the length fix in place the OOBE runs end to end: language, country,
+accessibility, account creation (`nvme`), then the closing ToS/welcome/Get
+Started sequence. The account is committed to the Data volume and survives
+reboots; every boot now goes straight to the login screen with the account
+tile. The stack-canary panic that used to fire during account creation is gone.
+
+What blocks the desktop is the login keybag. `AppleVPKeyStore` has no SEP-backed
+device key:
+
+```
+AppleVPKeyStore: no D-key present
+AppleVPKeyStore: D-key is not set yet, cant derive key
+AppleVPKeyStore: both m key and d key need to be loaded
+AppleVPKeyStore: user b4e38bef… unlock failed (-5)
+```
+
+`loginwindow` accepts the password (the screen shows a spinner instead of
+rejecting it immediately), then waits on that unlock while WindowServer keeps
+drawing the spinner, so the screen looks alive while the UI thread is blocked.
+This is the same missing UIK that makes `mobileactivationd` abort with
+`Invalid UIK/UCRT`. `patch_sep_xart_load_skip` gets XART bring-up past the
+absent NVM EAN, but it leaves the store empty, so no D-key is ever derived.
+
+Next: give the emulated platform a persistent D-key — either an in-memory
+`AppleVPKeyStore` fixup that supplies one, or a small virtual-SEP keystore that
+generates and stores it through the AES/XART path. The account and its keybag
+are already on disk, so this needs no timeout and no reinstall; the image should
+be preserved rather than rebuilt.
 
 - `AppleKeyStoreUserClient` opens from `contextstored` (and briefly
   `audiomxd`) are denied by MACF; the key-store daemon itself is not denied.

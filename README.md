@@ -20,9 +20,17 @@ screen, before language selection.
 language selection — drawn through Lantern (reims-vgpu on Vulkan) on QEMU
 `virt`.*
 
-The remaining frontier is getting all the way through the Setup Assistant to a
-usable desktop: the key store (AKS) and a few daemons are still degraded. See
-[`docs/bringup.md`](docs/bringup.md) for the evidence.
+![macOS login screen after the first-boot OOBE completes](docs/login.png)
+
+*The login screen after Setup Assistant completes. The `nvme` account was
+created during OOBE, survives reboots, and every boot now stops here. The
+spinner after entering the password is the login keybag waiting on the
+SEP-backed D-key this platform does not yet provide.*
+
+The remaining frontier is the SEP-backed keystore: the OOBE and account creation
+now complete, but unlocking the login keybag needs a D-key/UIK the emulated
+platform does not have. See [`docs/bringup.md`](docs/bringup.md) for the
+evidence and the next fix.
 
 ---
 
@@ -44,7 +52,9 @@ usable desktop: the key store (AKS) and a few daemons are still degraded. See
 | Display linked; guest presents frames | done |
 | Host window opens; host encodes frames 1:1 | done |
 | Setup Assistant (OOBE) draws | **done — see screenshot** |
-| Through the OOBE to a usable desktop | **in progress — key store / AKS** |
+| OOBE completes; account created and persists | **done — every boot reaches login** |
+| Login keybag / SEP-backed D-key | **in progress — next wall** |
+| Through the OOBE to a usable desktop | **in progress** |
 | A usable desktop | pending |
 | Bare-metal AArch64 | after the QEMU `virt` target is complete |
 
@@ -54,10 +64,16 @@ launchd's bootstrap mode, and runs the daemon set including `loginwindow`,
 the boot's `dlil_init` barrier completes. The kernel does not panic. The guest's
 AES/XART accelerator is brought up (its `SecureRoot` and DPA handshakes are
 answered), so `AppleVPKeyStore` opens and `WindowServer` draws real frames; the
-Lantern host window encodes them 1:1 with the guest's presents. The key store
-is not fully clean yet — `AppleKeyStoreUserClient` opens from `contextstored`
-are denied by MACF, and `pkd` crash-loops because the image's dyld shared cache
-lacks `PlugInKitDaemon` — so the OOBE does not yet complete. The working record
+Lantern host window encodes them 1:1 with the guest's presents.
+
+The OOBE now completes: the `nvme` account is created, written to the Data
+volume, and survives reboots, and every boot stops at the login screen. The AES
+length fix removed the stack-canary panic during account creation. What remains
+is the SEP-backed keystore — with no D-key, `AppleVPKeyStore` cannot unlock the
+login keybag (`unlock failed (-5)`, `both m key and d key need to be loaded`),
+so the password spinner turns while `loginwindow` waits. `AppleKeyStoreUserClient`
+opens from `contextstored` are still denied by MACF, and `pkd` crash-loops
+because the image's dyld shared cache lacks `PlugInKitDaemon`. The working record
 is in [`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
@@ -82,6 +98,9 @@ modified.
 - [x] Display links; the guest presents frames
 - [x] Host window opens; host encodes guest frames 1:1
 - [x] Setup Assistant (OOBE) draws
+- [x] OOBE completes; account persists; every boot reaches login
+- [ ] Login keybag / SEP-backed D-key
+- [x] Pointer-authentication (PAuth) emulation module, host-tested
 - [ ] Through the OOBE to a usable desktop
 - [ ] A usable desktop
 - [ ] Trestle on the boot path instead of QEMU's machine
