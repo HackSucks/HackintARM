@@ -62,15 +62,16 @@ evidence and the porting work ahead.
 | Through the OOBE to a usable desktop | **done — desktop reached** |
 | A usable desktop | **done** (slow first login under TCG) |
 | SEP-backed D-key / UIK (activation, iCloud) | **in progress — next wall** |
-| Bare-metal AArch64 | after the QEMU `virt` target is complete |
+| Bare-metal AArch64 | **next — machine description + native GPU backend** |
 
 The current image reaches "Early boot complete. Continuing system boot", exits
 launchd's bootstrap mode, and runs the daemon set including `loginwindow`,
-`WindowServer` and the Setup Assistant. With `-smp 2` both vCPUs run XNU, and
-the boot's `dlil_init` barrier completes. The kernel does not panic. The guest's
-AES/XART accelerator is brought up (its `SecureRoot` and DPA handshakes are
-answered), so `AppleVPKeyStore` opens and `WindowServer` draws real frames; the
-Lantern host window encodes them 1:1 with the guest's presents.
+`WindowServer` and the Setup Assistant. SMP runs XNU on every configured vCPU
+(2 through 6 tested), and the boot's `dlil_init` barrier completes. The kernel
+does not panic. The guest's AES/XART accelerator is brought up (its `SecureRoot`
+and DPA handshakes are answered), so `AppleVPKeyStore` opens, the login unlocks,
+and `WindowServer` draws real frames; the Lantern host window encodes them 1:1
+with the guest's presents.
 
 The OOBE now completes: the `nvme` account is created, written to the Data
 volume, and survives reboots, and every boot reaches the login screen. The AES
@@ -113,7 +114,9 @@ modified.
 - [x] A usable desktop
 - [ ] SEP-backed D-key / UIK (activation, iCloud)
 - [x] Pointer-authentication (PAuth) emulation module, host-tested
-- [ ] Trestle on the boot path instead of QEMU's machine
+- [x] Trestle EL2 vectors and stage 2 on the boot path (via Gatehouse)
+- [ ] Trestle extracted as the standalone, host-tested library
+- [ ] Trestle running standalone instead of QEMU's machine
 - [ ] Real hardware
 
 ---
@@ -172,10 +175,10 @@ launchd ── mount phases, daemons, loginwindow/WindowServer
 Lantern ── paravirtual GPU + IOSurface devices → Vulkan → real display
 ```
 
-The near-term target is under QEMU `virt`, with Gatehouse providing the ADT
-itself. QEMU's generated device tree is not used for the guest's platform
-description; the QEMU device placement and the ADT must agree, and both are
-derived from the same machine description.
+Development runs under QEMU `virt`, with Gatehouse providing the ADT itself.
+QEMU's generated device tree is not used for the guest's platform description;
+the QEMU device placement and the ADT must agree, and both are derived from the
+same machine description.
 
 ### Why the VMApple kernel collection
 
@@ -191,7 +194,8 @@ compatibility work happens in Gatehouse at load time, not in Apple's binaries.
 ## Build and boot
 
 Three artefacts: the bootloader ESP (`build/esp.img`), the root disk
-(`combined.img`) and the GPU host (`lantern/host/lantern-host`).
+(`combined_build.img`; the preserved, OOBE-complete image is
+`combined_oobe_done.img`) and the GPU host (`lantern/host/lantern-host`).
 
 The root disk is built from a decrypted macOS restore image. If you do not
 already have one, produce it first; the extraction pipeline is described in
@@ -229,7 +233,7 @@ mcopy -s -i build/esp.img build/esp/gatehouse ::/gatehouse
 #    shared cache.  -size must leave room for the source plus Data/Preboot;
 #    40 GiB is the bring-up size.  See tools/mkcombined/README.md.
 (cd tools/mkcombined && go build -o ../../build/bin/mkcombined .)
-build/bin/mkcombined -src /path/to/System-root.img -out combined.img \
+build/bin/mkcombined -src /path/to/System-root.img -out combined_build.img \
     -size 42949672960 -isc isc-container.img -dyld /path/to/dyld
 
 # 3. GPU host.  Build the vendored reims-vgpu dist where boot_lantern.sh
@@ -240,7 +244,7 @@ export PKG_CONFIG_PATH="$PWD/build/reims-dist-2/lib/pkgconfig"
 make -C lantern/host
 
 # 4. Boot.  ROOTFMT is raw for the combined image, qcow2 for an overlay.
-CPUS=2 ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
+CPUS=2 ROOTIMG=/path/to/combined_build.img ROOTFMT=raw ./boot_lantern.sh
 ```
 
 `boot_lantern.sh` boots the existing `build/esp.img`, regenerates the ADT with
@@ -269,7 +273,7 @@ mandatory**: without it Gatehouse runs at EL1, stage 2 is never installed, the
 Lantern windows are not trapped, and the guest's first GPU access aborts.
 
 ```sh
-CPUS=2 ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
+CPUS=2 ROOTIMG=/path/to/combined_build.img ROOTFMT=raw ./boot_lantern.sh
 ```
 
 `boot_lantern.sh` regenerates the ADT with the same `CPUS` it passes to `-smp`
@@ -322,9 +326,11 @@ Root images are assembled by `tools/mkcombined`; the current bring-up images are
 `libLaunchServicesSupport.dylib`. A writable, non-full APFS container matters:
 the smaller images hit APFS checkpoint `ENOSPC` under TCG.
 
-The QEMU `virt` machine is a development vehicle, not the destination. Once
-Lantern and the remaining devices work there, only the machine description and
-the GPU backend should change for bare metal.
+The QEMU `virt` bring-up is complete end to end: OOBE, login keybag, user
+session, desktop. The machine is now a development vehicle rather than a
+destination. The remaining keystore/SEP work is platform code that carries over
+unchanged; for bare metal, only the machine description and the GPU backend
+should need to change.
 
 ---
 
@@ -360,8 +366,11 @@ the way to `launchd`, and the evidence for each fix — is in
 
 For the eventual bare-metal target:
 
-- AArch64 with ARMv8.2/8.3 extensions and **pointer authentication** (PAuth).
-  SoCs without PAuth are not compatible for now.
+- AArch64 with ARMv8.2/8.3 extensions. The arm64e kernel uses pointer
+  authentication; native PAuth is the simplest path. A host-tested PAuth
+  emulation module exists but is not yet wired into the boot path — once it is,
+  SoCs without PAuth (for example the Cortex-A76 in a Raspberry Pi 5) become
+  candidates.
 - Support for **16 KiB pages** (or a CPU/MMU configuration that can run a
   16 KiB-page kernel).
 - UEFI firmware, for Gatehouse.
@@ -377,7 +386,7 @@ and EDK2 AAVMF works; no Apple hardware is needed.
 gatehouse/          UEFI bootloader (C + a little asm)
   dt/build_adt.py   builds the ADT blob handed to XNU
   src/patch.c       kernel-collection workarounds
-trestle/            platform layer / hypervisor (in progress)
+trestle/            platform layer at EL2 (runs via Gatehouse; standalone extraction in progress)
   src/              device models, ADT builder, machine descriptions
 docs/               design and bring-up documentation
 tools/              host-side helpers (IPSW, AEA, Mach-O, ADT, disk images)
@@ -397,8 +406,8 @@ the EL2 side that traps the two windows and forwards them to the host.
   contract, and bring-up phases
 - [`docs/config.md`](docs/config.md) — `\gatehouse\config.txt`: boot args, boot
   log, Apple logo/progress, serial and debug flags
-- [`docs/bringup.md`](docs/bringup.md) — current boot status, the
-  WindowServer wall, and how to diagnose it in the guest
+- [`docs/bringup.md`](docs/bringup.md) — current boot status, the desktop/keybag
+  evidence, and how to diagnose inside the guest
 - [`docs/ipsw.md`](docs/ipsw.md) — the restore image and its contents
 - [`trestle/docs/design.md`](trestle/docs/design.md) — Trestle's device-model
   architecture
@@ -421,18 +430,23 @@ tree.
 
 ## Roadmap
 
-1. **Lantern device probe** — publish the GPU and IOSurface nodes; bring the
-   MMIO register file, interrupts and guest-memory map up under QEMU `virt`.
-2. **PVG protocol** — FIFOs, resources, textures and command streams over
-   Vulkan via reims-vgpu's `Platform` backend.
-3. **Scanout** — done: the host window opens under SDL/Wayland and encodes every
-   guest frame; the OOBE now draws.
-4. **Trestle library** — extract the EL2 platform layer that already runs in
-   Gatehouse into the standalone, host-tested `trestle/` device models, so the
-   machine description, not the bootloader, carries the devices.
+The under-QEMU bring-up is done through a usable desktop. What remains splits
+into finishing the platform and porting it:
+
+1. **SEP-backed keystore** — supply a persistent D-key/UIK (in-memory
+   `AppleVPKeyStore` fixup or a small virtual-SEP keystore over AES/XART) so
+   activation and iCloud stop failing with `Invalid UIK/UCRT`.
+2. **Desktop polish** — capture the finished-desktop screenshot, quiet the
+   remaining crash churn (`DumpPanic`, `pkd`/dyld-cache), and cut the
+   tens-of-minutes first-login under TCG.
+3. **Trestle library** — finish extracting the EL2 platform layer that already
+   runs via Gatehouse into the standalone, host-tested `trestle/` device
+   models, so the machine description, not the bootloader, carries the devices.
+4. **PAuth on the boot path** — wire the host-tested PAuth emulation module
+   into Trestle for SoCs without pointer authentication (e.g. Pi 5's A76).
 5. **Bare metal** — EFI + Trestle + a native GPU backend, with only the
    `Platform` and machine description differing.
 
-There is no reliable ETA. The boot-to-userland stage is done and the first-boot
-OOBE now draws; completing the Setup Assistant (the key store/AKS path) and a
-usable desktop, then bare metal, are large, device-specific projects.
+There is no reliable ETA. Everything above is incremental on a working system;
+the fundamental "boot macOS to a usable desktop on non-Apple hardware" goal is
+met.
