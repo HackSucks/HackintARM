@@ -1407,6 +1407,49 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 }
 
 /*
+ * The user keybag unlocks through AppleKeyStore's software-seed path because
+ * this machine has no SEP/EAN, so safe_xart_is_supported() is false and the
+ * escrow stash was never created.  After a successful group unlock
+ * AppleVPKeyStore nevertheless asks to delete that stash.  The destroy path
+ * requires the stash to be xart-backed and panics with "invalid
+ * configuration" (operations_stash.c:809) when it is not:
+ *
+ *	bl	_stash_is_subject_to_xart
+ *	tbz	w0, #0, <panic>		; .cold.1
+ *	... xart invalidate + fv destroy ...
+ * <cleanup>:
+ *	...
+ *	ret
+ *
+ * A stash that was never created needs no teardown, so route the "not subject
+ * to xart" case to the normal cleanup/return instead of the panic.  The calls
+ * it skips (_xart_invalidate_stash, _fv_stash_destroy) both return 0
+ * unconditionally; skipping them is the honest no-op, not a stubbed success.
+ */
+static int patch_stash_destroy_guard(u8 *img, u64 span, const gh_macho *m)
+{
+	/* 0x...614 bl _stash_is_subject_to_xart; 0x...618 tbz w0,#0,<panic> */
+	static const u64 va = 0xfffffe000898e618ull;
+	u64 delta = kc_link_delta(m);
+	u64 fo;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	fo = va - delta;
+	if (fo < 4 || fo + 0x40 > span ||
+	    rd32(img + fo - 4) != 0x97ffff86u ||	/* bl */
+	    rd32(img + fo) != 0x36000460u ||		/* tbz w0,#0,#0x8c */
+	    rd32(img + fo + 0x3c) != 0x92800008u) {	/* mov x8, #-1 (cleanup) */
+		gh_uart_puts("stash destroy: shape unexpected, left alone\n");
+		return 0;
+	}
+	wr32(img + fo, 0x340001e0u);	/* cbz w0, <cleanup> (+0x3c) */
+	gh_loghex("stash destroy: no-xart delete is a no-op: ", 1);
+	return 1;
+}
+
+/*
  * Force the "no system mapper" path so IODMACommand descriptors carry physical
  * addresses.
  *
@@ -1735,6 +1778,9 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* No SEP -> no EAN; make XART::load() succeed without it (see above). */
 	applied += patch_sep_xart_load_skip(img, span, m);
+
+	/* No xart stash to delete on unlock; take the no-op path (see above). */
+	applied += patch_stash_destroy_guard(img, span, m);
 
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
