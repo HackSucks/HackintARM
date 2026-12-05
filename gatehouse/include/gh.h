@@ -222,6 +222,26 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size);
 int gh_macho_load_flat(const gh_macho *m, u64 phys_dest, u64 *out_top);
 
 /*
+ * kext.c - Gatehouse-time kext injection (OpenCore's model).  A kext built
+ * against the kernel's KPIs is appended to the in-memory kernel collection:
+ * its load commands are slid, its chained rebases are re-encoded into the
+ * collection's fixup format, a __MOSCOW101 segment covers it and a
+ * __PRELINK_INFO entry makes XNU load it as a kernel external component.
+ *
+ * gh_kext_total() returns the extra bytes the image needs (0 on any parse
+ * failure).  gh_kext_inject() edits a buffer that already holds the original
+ * collection at offset 0 with room for that many more bytes, updates the
+ * image geometry in `m`, and returns 0 on success.
+ */
+struct gh_kext_input {
+	const u8 *data;
+	u64 size;
+};
+u64 gh_kext_total(const struct gh_kext_input *kexts, u32 n);
+int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
+    u32 n);
+
+/*
  * fixups.c - load completion.  Resolves the LC_DYLD_CHAINED_FIXUPS the image
  * declares, i.e. the relocation step iBoot/dyld would perform, so the kernel
  * sees real pointers.  Returns the number of slots rewritten (0 if the image

@@ -8,6 +8,7 @@ lantern/host/lantern-host
 *.efi
 *.elf
 *.map
+*.kext
 
 # Trestle test binaries
 trestle/tests/nvram_test

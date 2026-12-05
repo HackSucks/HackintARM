@@ -152,6 +152,16 @@ if [[ -f "$TRUSTCACHE" ]]; then
 else
   echo "== no trust cache at $TRUSTCACHE: platform binaries will be rejected =="
 fi
+# Gatehouse-time kext injection (gatehouse/src/kext.c): every *.kext staged in
+# \gatehouse is appended to the collection and started as a kernel external
+# component.  kexts/*/build.sh writes kexts/*.kext.
+shopt -s nullglob
+KEXTS=("$ROOT"/kexts/*.kext "$ROOT"/build/kexts/*.kext)
+if (( ${#KEXTS[@]} )); then
+  cp "${KEXTS[@]}" "$ESP/gatehouse/"
+  echo "== injected kexts: $(basename -a "${KEXTS[@]}" | tr '\n' ' ')"
+fi
+shopt -u nullglob
 # Bring-up handover (see gatehouse/src/patch.c): the program to run as PID 1,
 # installed only when INIT is set.  Nothing to revert afterwards -- an ordinary
 # boot has no such file and runs launchd.

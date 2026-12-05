@@ -328,6 +328,99 @@ static void *read_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
 
 /* ------------------------------------------------------------------ */
 
+/*
+ * Gatehouse-time kext injection staging.  Every \gatehouse\*.kext is a
+ * kernel external component to append to the collection; see kext.c.
+ * Returns the number read (0 if the directory is absent or empty) and fills
+ * `out` with firmware-pool buffers the caller must free.
+ */
+#define GH_MAX_INJECT_KEXTS 8
+static int collect_kexts(EFI_FILE_PROTOCOL *root, struct gh_kext_input *out)
+{
+	static const CHAR16 pre[] = L"\\gatehouse\\";
+	static const CHAR16 ext[] = L".kext";
+	EFI_FILE_PROTOCOL *dir = 0;
+	EFI_FILE_INFO *info = 0;
+	EFI_STATUS s;
+	UINTN cap = 2048;
+	int n = 0;
+
+	s = root->Open(root, &dir, L"\\gatehouse", EFI_FILE_MODE_READ, 0);
+	if (EFI_ERROR(s)) {
+		return 0;
+	}
+	s = BS->AllocatePool(2, cap, (void **)&info);
+	if (EFI_ERROR(s)) {
+		dir->Close(dir);
+		return 0;
+	}
+	for (;;) {
+		CHAR16 path[256];
+		UINTN sz = cap;
+		UINTN i, len, base;
+		u64 fsize = 0;
+		void *buf;
+
+		s = dir->Read(dir, &sz, info);
+		if (s == EFI_BUFFER_TOO_SMALL) {
+			BS->FreePool(info);
+			cap = sz + 64;
+			if (EFI_ERROR(BS->AllocatePool(2, cap, (void **)&info))) {
+				break;
+			}
+			continue;
+		}
+		if (EFI_ERROR(s) || sz == 0 || info->FileName[0] == 0) {
+			break;
+		}
+		/* skip directories (a .kext bundle is a directory on disk) */
+		if (info->Attribute & 0x10) {
+			continue;
+		}
+		len = 0;
+		while (info->FileName[len]) {
+			len++;
+		}
+		if (len < 5) {
+			continue;
+		}
+		for (i = 0; i < 5; i++) {
+			CHAR16 a = info->FileName[len - 5 + i];
+
+			if (a >= 'A' && a <= 'Z') {
+				a += 32;
+			}
+			if (a != ext[i]) {
+				break;
+			}
+		}
+		if (i != 5) {
+			continue;
+		}
+		for (base = 0; pre[base]; base++) {
+			path[base] = pre[base];
+		}
+		for (i = 0; info->FileName[i] && base + i < 255; i++) {
+			path[base + i] = info->FileName[i];
+		}
+		path[base + i] = 0;
+
+		buf = read_file(root, path, &fsize);
+		if (buf && fsize && n < GH_MAX_INJECT_KEXTS) {
+			out[n].data = (const u8 *)buf;
+			out[n].size = fsize;
+			n++;
+		} else if (buf) {
+			BS->FreePool(buf);
+		}
+	}
+	BS->FreePool(info);
+	dir->Close(dir);
+	return n;
+}
+
+/* ------------------------------------------------------------------ */
+
 static int make_range_executable(u64 base, u64 size)
 {
 	EFI_GUID g = EFI_MEMORY_ATTRIBUTE_PROTOCOL_GUID;
@@ -717,6 +810,50 @@ static int load_and_jump(void)
 		gh_uart_puts("image kind      : kernel collection (MH_FILESET)\n");
 		gh_loghex("fileset slices  : ", m.nfileset);
 		gh_loghex("kernel slice VA : ", m.kslice_vmaddr);
+
+		/*
+		 * Gatehouse-time kext injection, before the window is laid out:
+		 * any \gatehouse\*.kext is appended to the collection and
+		 * published in __PRELINK_INFO.  The extended buffer replaces
+		 * the firmware read buffer, and the span below then covers it.
+		 */
+		{
+			struct gh_kext_input kx[GH_MAX_INJECT_KEXTS];
+			int nk = collect_kexts(root, kx);
+			int ki;
+
+			if (nk > 0) {
+				u64 extra = gh_kext_total(kx, (u32)nk);
+				u64 align = (m.filesize + GH_PAGE - 1) &
+				    ~(GH_PAGE - 1);
+
+				if (extra) {
+					u64 need = align + extra;
+					u8 *nimg = 0;
+
+					s = BS->AllocatePool(2, (UINTN)need,
+					    (void **)&nimg);
+					if (!EFI_ERROR(s) && nimg) {
+						gh_memcpy(nimg, m.file, m.filesize);
+						if (gh_kext_inject(&m, nimg, kx,
+						    (u32)nk) == 0) {
+							BS->FreePool((void *)m.file);
+							m.file = nimg;
+						} else {
+							BS->FreePool(nimg);
+							gh_log("kext: injection failed\n");
+						}
+					} else {
+						gh_log("kext: no pool for the extended image\n");
+					}
+				} else {
+					gh_log("kext: none could be parsed\n");
+				}
+				for (ki = 0; ki < nk; ki++) {
+					BS->FreePool((void *)kx[ki].data);
+				}
+			}
+		}
 	}
 
 	/*
