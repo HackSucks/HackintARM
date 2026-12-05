@@ -1,8 +1,8 @@
 # Bring-up status
 
-This is the current state of the boot, the evidence behind it, and the one wall
-in front of a desktop. The top-level [`README.md`](../README.md) is the
-summary; this file is the working record.
+This is the current state of the boot, the evidence behind it, and the walls
+ahead. The top-level [`README.md`](../README.md) is the summary; this file is
+the working record.
 
 Target: the retail macOS 27 "Golden Gate" VMApple kernel collection, booted by
 Gatehouse on QEMU `virt` on an x86-64 Linux host under TCG, with Lantern
@@ -21,7 +21,7 @@ EDK2 (QEMU virt)
         └─ XNU at EL1          stock VMApple kernel
            └─ launchd          Early boot complete, multi-user
               ├─ Setup Assistant  completes the OOBE, creates the account
-              └─ WindowServer     draws the login screen  <- wall: SEP-backed D-key
+              └─ WindowServer     draws the login screen and then the desktop
 ```
 
 The machine is QEMU `virt` with `virtualization=on`. Gatehouse runs at EL2 (the
@@ -167,13 +167,33 @@ exception at EL2.
 
 ---
 
-## The current wall: the SEP-backed D-key
+## The remaining wall: SEP activation, not login
 
 The black-frame stage below is history: with the AES/XART accelerator emulated
 in Trestle and the host display attached, the guest presents frames, the host
-window encodes them 1:1, and Setup Assistant now completes all the way through
-account creation to the login screen (see the README screenshots). The wall now
-is the SEP-backed device key behind the login keybag.
+window encodes them 1:1, Setup Assistant completes all the way through account
+creation, and **the `nvme` login now reaches a usable desktop**.
+
+### Desktop reached (2026-12-04)
+
+The `relogin2` boot logged in and settled into a real user session:
+
+```
+launchd[…] (gui/501/com.apple.Siri.agent) <Notice>: bootout initiated by: assistantd[…]
+"Siri.agent" replaced by "assistantd" for per-user agents
+… ACM: createCredentialSet … SUID=501
+```
+
+`gui/501` is the `nvme` user. The desktop appeared after the first-login work
+(font registration, home directory, per-user agents) finished — tens of minutes
+under TCG on an x86-64 host. The user confirmed Dock, menu bar and desktop.
+This is the project's fundamental goal met: **a usable macOS desktop on
+non-Apple hardware through Gatehouse + Lantern.**
+
+No framebuffer capture of the finished desktop survived (the host rebooted
+overnight and the temporary capture directory was on tmpfs); the login capture
+in `docs/login.png` remains. The image with the completed session is preserved
+as `/mnt/windows2/combined_oobe_done.img`.
 
 `AppleKeyStore` (`AppleVPKeyStore`) initializes — `safe xART is supported`,
 `oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
@@ -209,16 +229,29 @@ seen during OOBE account creation: `__unmanaged_vek_unwrap_from_kek` has a
 runs through the AES engine. The parser now reads the length from the start
 word's low 24 bits and extracts `src[32..41]`/`dst[32..41]` the right way round.
 
-### OOBE completes; login waits on the D-key
+### OOBE completes; login reaches the desktop
 
 With the length fix in place the OOBE runs end to end: language, country,
 accessibility, account creation (`nvme`), then the closing ToS/welcome/Get
 Started sequence. The account is committed to the Data volume and survives
-reboots; every boot now goes straight to the login screen with the account
-tile. The stack-canary panic that used to fire during account creation is gone.
+reboots; every boot goes straight to the login screen with the account tile.
+The stack-canary panic that used to fire during account creation is gone.
 
-What blocks the desktop is the login keybag. `AppleVPKeyStore` has no SEP-backed
-device key:
+Logging in also works. The login keybag is unlocked — the serial log shows the
+first-unlock transition for the login handle:
+
+```
+"AppleVPKeyStore":pid:0:4154: Sending First Unlock notification for handle -501
+"AppleVPKeyStore":pid:0:4164: Sending lock state change unlocked (0) for handle -501 (0x1)
+"AppleVPKeyStore":pid:963:10711: group unlock: 0
+```
+
+The first login is *slow*, not stuck: the spinner keeps turning while the
+per-user session is built. Under TCG on this host it took tens of minutes
+(font caches, `homed`, per-user agents), then the desktop painted. Earlier
+readings of this log mistook that wait for a hard block.
+
+The SEP-backed device key is still absent:
 
 ```
 AppleVPKeyStore: no D-key present
@@ -227,18 +260,17 @@ AppleVPKeyStore: both m key and d key need to be loaded
 AppleVPKeyStore: user b4e38bef… unlock failed (-5)
 ```
 
-`loginwindow` accepts the password (the screen shows a spinner instead of
-rejecting it immediately), then waits on that unlock while WindowServer keeps
-drawing the spinner, so the screen looks alive while the UI thread is blocked.
-This is the same missing UIK that makes `mobileactivationd` abort with
-`Invalid UIK/UCRT`. `patch_sep_xart_load_skip` gets XART bring-up past the
-absent NVM EAN, but it leaves the store empty, so no D-key is ever derived.
+Those lines do not stop login or the desktop; they track the SEP-only path.
+What still fails for want of a D-key/UIK is activation and other SEP-gated
+services — `mobileactivationd` aborts with `Invalid UIK/UCRT`. The login keybag
+on this image's non-content-protected Data volume unlocks without the D-key.
 
-Next: give the emulated platform a persistent D-key — either an in-memory
-`AppleVPKeyStore` fixup that supplies one, or a small virtual-SEP keystore that
-generates and stores it through the AES/XART path. The account and its keybag
-are already on disk, so this needs no timeout and no reinstall; the image should
-be preserved rather than rebuilt.
+Next for the porting work: give the emulated platform a persistent D-key — an
+in-memory `AppleVPKeyStore` fixup that supplies one, or a small virtual-SEP
+keystore that generates and stores it through the AES/XART path — both to fix
+activation and because bare-metal AArch64 will not have this exception. The
+account and its keybag are already on disk, so this needs no timeout and no
+reinstall; the image should be preserved rather than rebuilt.
 
 - `AppleKeyStoreUserClient` opens from `contextstored` (and briefly
   `audiomxd`) are denied by MACF; the key-store daemon itself is not denied.

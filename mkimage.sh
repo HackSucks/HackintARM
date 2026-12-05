@@ -5,7 +5,9 @@
 # Environment:
 #   SRC        System source image (default /mnt/windows2/combined_lss2.img)
 #   ISC        iSC container (default /mnt/windows2/isc-container.img)
-#   OUT        output image (default /mnt/windows2/combined_clean.img)
+#   OUT        output image (default /mnt/windows2/combined_build.img)
+#              Never point this at combined_oobe_done.img: that is the preserved
+#              OOBE-complete/desktop image.
 #   DATA_SRC   existing image whose Data volume tree is carried over, so an
 #              already-initialised Data volume (erase-install done) survives the
 #              rebuild; empty uses the installer template
@@ -17,7 +19,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC=${SRC:-/mnt/windows2/combined_lss2.img}
 ISC=${ISC:-/mnt/windows2/isc-container.img}
-OUT=${OUT:-/mnt/windows2/combined_clean.img}
+OUT=${OUT:-/mnt/windows2/combined_build.img}
 DATA_SRC=${DATA_SRC:-}
 SIZE=${SIZE:-42949672960}
 QUIET_OOBE=${QUIET_OOBE:-1}

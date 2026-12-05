@@ -12,7 +12,9 @@ Gatehouse — Trestle at EL2, XNU at EL1 — with **working SMP**, to `launchd`,
 the paravirtual GPU registers, the display links, the guest presents frames and
 the host encodes them 1:1 into a window. The first-boot **Setup Assistant
 (OOBE) renders** — the screenshot below is its "hello" greeting, the first
-screen, before language selection.
+screen, before language selection. It completes, the `nvme` account logs in,
+and the desktop is usable. **That is the fundamental goal met: macOS on
+non-Apple hardware.**
 
 ![macOS Setup Assistant running under HackintARM](docs/oobe.png)
 
@@ -23,14 +25,17 @@ language selection — drawn through Lantern (reims-vgpu on Vulkan) on QEMU
 ![macOS login screen after the first-boot OOBE completes](docs/login.png)
 
 *The login screen after Setup Assistant completes. The `nvme` account was
-created during OOBE, survives reboots, and every boot now stops here. The
-spinner after entering the password is the login keybag waiting on the
-SEP-backed D-key this platform does not yet provide.*
+created during OOBE, survives reboots, and every boot reaches this screen. After
+the password the spinner turns while the first-login session is built; under
+TCG on x86-64 that takes tens of minutes, then the desktop appears.*
 
-The remaining frontier is the SEP-backed keystore: the OOBE and account creation
-now complete, but unlocking the login keybag needs a D-key/UIK the emulated
-platform does not have. See [`docs/bringup.md`](docs/bringup.md) for the
-evidence and the next fix.
+**The desktop works.** On 2026-12-04 the `nvme` login produced a real
+`gui/501` session and a usable macOS desktop — menu bar, wallpaper, setup
+panes, Dock. The keybag for the login handle reaches `First Unlock` /
+`unlocked (0)` in the serial log, so the login is not blocked. What remains
+missing is the SEP-backed D-key/UIK used by activation and other SEP-gated
+services, not login itself. See [`docs/bringup.md`](docs/bringup.md) for the
+evidence and the porting work ahead.
 
 ---
 
@@ -53,9 +58,10 @@ evidence and the next fix.
 | Host window opens; host encodes frames 1:1 | done |
 | Setup Assistant (OOBE) draws | **done — see screenshot** |
 | OOBE completes; account created and persists | **done — every boot reaches login** |
-| Login keybag / SEP-backed D-key | **in progress — next wall** |
-| Through the OOBE to a usable desktop | **in progress** |
-| A usable desktop | pending |
+| Login keybag unlock; `gui/501` session | **done — password accepted, keybag unlocked** |
+| Through the OOBE to a usable desktop | **done — desktop reached** |
+| A usable desktop | **done** (slow first login under TCG) |
+| SEP-backed D-key / UIK (activation, iCloud) | **in progress — next wall** |
 | Bare-metal AArch64 | after the QEMU `virt` target is complete |
 
 The current image reaches "Early boot complete. Continuing system boot", exits
@@ -67,14 +73,17 @@ answered), so `AppleVPKeyStore` opens and `WindowServer` draws real frames; the
 Lantern host window encodes them 1:1 with the guest's presents.
 
 The OOBE now completes: the `nvme` account is created, written to the Data
-volume, and survives reboots, and every boot stops at the login screen. The AES
-length fix removed the stack-canary panic during account creation. What remains
-is the SEP-backed keystore — with no D-key, `AppleVPKeyStore` cannot unlock the
-login keybag (`unlock failed (-5)`, `both m key and d key need to be loaded`),
-so the password spinner turns while `loginwindow` waits. `AppleKeyStoreUserClient`
-opens from `contextstored` are still denied by MACF, and `pkd` crash-loops
-because the image's dyld shared cache lacks `PlugInKitDaemon`. The working record
-is in [`docs/bringup.md`](docs/bringup.md).
+volume, and survives reboots, and every boot reaches the login screen. The AES
+length fix removed the stack-canary panic during account creation. Logging in
+works too: `AppleVPKeyStore` logs `Sending First Unlock notification` and
+`lock state change unlocked (0)` for the login handle, launchd creates
+`gui/501`, and after the first-login work settles (tens of minutes under TCG)
+the desktop is usable. The SEP-backed D-key is still absent — `no D-key
+present`, `both m key and d key need to be loaded` — so SEP-gated features
+(activation/iCloud) remain broken, but it does not block the login. `pkd`
+still crash-loops because the image's dyld shared cache lacks
+`PlugInKitDaemon`. The working record is in
+[`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
 [`gatehouse/src/patch.c`](gatehouse/src/patch.c) (in-memory fixups applied at
@@ -99,10 +108,11 @@ modified.
 - [x] Host window opens; host encodes guest frames 1:1
 - [x] Setup Assistant (OOBE) draws
 - [x] OOBE completes; account persists; every boot reaches login
-- [ ] Login keybag / SEP-backed D-key
+- [x] Login keybag unlocks; `gui/501` session created
+- [x] Through the OOBE to a usable desktop
+- [x] A usable desktop
+- [ ] SEP-backed D-key / UIK (activation, iCloud)
 - [x] Pointer-authentication (PAuth) emulation module, host-tested
-- [ ] Through the OOBE to a usable desktop
-- [ ] A usable desktop
 - [ ] Trestle on the boot path instead of QEMU's machine
 - [ ] Real hardware
 
