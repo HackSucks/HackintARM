@@ -13,6 +13,7 @@
  */
 
 typedef unsigned long long u64;
+typedef unsigned char u8;
 typedef int kern_return_t;
 
 struct kmod_info;
@@ -63,6 +64,28 @@ struct kmod_info {
 
 typedef void (*iolog_fn)(const char *, ...);
 
+#ifdef XART_CALLED
+/*
+ * AppleKeyStore caches the result of safe_xart_is_supported() in a byte pair
+ * (.called, .answer).  This machine emulates the AES/XART registers but has
+ * no SEP/XART key backend, so the XART path cannot create or load the d-key.
+ * Pre-seed the cache with "not supported" so AppleKeyStore takes its
+ * software-seed path (the AppleVPKeyStore seeds) instead.
+ *
+ * The two addresses are sampled from the target kernel collection by
+ * build.sh; they are in the kernel's writable __DATA.
+ */
+static void
+trestlesep_disable_xart(void)
+{
+	volatile u8 *called = (volatile u8 *)(unsigned long long)XART_CALLED;
+	volatile u8 *answer = (volatile u8 *)(unsigned long long)XART_ANSWER;
+
+	*called = 1;
+	*answer = 0;
+}
+#endif
+
 /* Gatehouse reads these to describe the kext in __PRELINK_INFO and to name its
  * LC_FILESET_ENTRY.  Both must be plain, NUL-terminated strings. */
 const char gh_bundle_id[] = "com.apple.kec.trestlesep";
@@ -84,7 +107,12 @@ trestlesep_start(struct kmod_info *ki, void *data)
 	 */
 	fn = (iolog_fn)__builtin_ptrauth_sign_unauthenticated(
 	    (void *)(unsigned long long)IOLOG_ADDR, 0, 0);
+#ifdef XART_CALLED
+	trestlesep_disable_xart();
+	fn("TrestleSEP: AppleKeyStore forced to software (XART cache off)\n");
+#else
 	fn("TrestleSEP: injected kext started\n");
+#endif
 	return 0;
 }
 

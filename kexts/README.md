@@ -66,7 +66,22 @@ as soon as the kext starts:
   `kprintf` pointer with `__builtin_ptrauth_sign_unauthenticated(addr, 0, 0)`
   so the emitted `blraaz` verifies it.
 
-## Current probe
+## Current TrestleSEP work
 
-`TrestleSEP.kext` only logs `TrestleSEP: injected kext started` on serial.  It
-is the scaffolding for the SEP D-key/UIK shim.
+The probe now forces AppleKeyStore's cached `safe_xart_is_supported()` result
+off by pre-seeding the byte pair `_safe_xart_is_supported.called` /
+`.answer` in the target collection.  This makes the virtual-platform keystore
+use its software-seed path instead of a SEP/XART backend this machine does not
+have.  `build.sh` samples the two addresses from the KC.
+
+Serial confirms the change:
+
+```
+TrestleSEP: AppleKeyStore forced to software (XART cache off)
+AppleCredentialManager: init: ... (ready=NO AVP=YES ... USESEP=NO) -> true.
+```
+
+The post-login keystore still returns `kIOReturnNotFound` for selector 17:
+the user keybag itself is absent.  The XART-backed keybag is volatile in this
+emulation, so it has to be created and persisted on the Data volume through the
+software path (the next step); the kext cannot invent the user's passcode.
