@@ -279,9 +279,11 @@ reinstall; the image should be preserved rather than rebuilt.
   `AppleKeyStore::getSessionUID` reads the caller's audit-session uid and
   rejects uids below 10 or -1, which those daemons have before a console/user
   session exists. The OOBE (`loginwindow`) is not among the denied clients.
-- `pkd` crash-loops because the image's dyld shared cache lacks
-  `PlugInKitDaemon` (and a DriverKit dext lacks `DriverKit`) — an image
-  inconsistency, not the kernel.
+- `pkd` is healthy in the current image. Nov 30–Dec 3 logs showed a crash loop
+  from the image's dyld shared cache missing `PlugInKitDaemon` (and a DriverKit
+  dext missing `DriverKit`), but the rebuilt image no longer reproduces it:
+  `build/run/serial-relogin2.log` has a single benign dyld shared-region unnest
+  line and zero `pkd` crashes.
 
 The black-frame diagnosis that follows is kept for the record.
 

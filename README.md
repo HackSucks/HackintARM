@@ -81,9 +81,10 @@ works too: `AppleVPKeyStore` logs `Sending First Unlock notification` and
 `gui/501`, and after the first-login work settles (tens of minutes under TCG)
 the desktop is usable. The SEP-backed D-key is still absent — `no D-key
 present`, `both m key and d key need to be loaded` — so SEP-gated features
-(activation/iCloud) remain broken, but it does not block the login. `pkd`
-still crash-loops because the image's dyld shared cache lacks
-`PlugInKitDaemon`. The working record is in
+(activation/iCloud) remain broken, but it does not block the login. `pkd` is
+healthy in the current image — the earlier `PlugInKitDaemon` crash loop is
+gone, leaving only one benign dyld shared-region unnest log line. The working
+record is in
 [`docs/bringup.md`](docs/bringup.md).
 
 The kernel-collection workarounds needed to get this far are in
@@ -437,8 +438,8 @@ into finishing the platform and porting it:
    `AppleVPKeyStore` fixup or a small virtual-SEP keystore over AES/XART) so
    activation and iCloud stop failing with `Invalid UIK/UCRT`.
 2. **Desktop polish** — capture the finished-desktop screenshot, quiet the
-   remaining crash churn (`DumpPanic`, `pkd`/dyld-cache), and cut the
-   tens-of-minutes first-login under TCG.
+   remaining `DumpPanic` churn, and cut the tens-of-minutes first-login under
+   TCG.
 3. **Trestle library** — finish extracting the EL2 platform layer that already
    runs via Gatehouse into the standalone, host-tested `trestle/` device
    models, so the machine description, not the bootloader, carries the devices.
