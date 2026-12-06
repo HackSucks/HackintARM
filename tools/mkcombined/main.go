@@ -461,7 +461,7 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		fmt.Fprintf(os.Stderr, "firmlink: cannot read /usr/share/firmlinks: %v\n", err)
 		return
 	}
-	marked, missing := 0, 0
+	marked, created, missing := 0, 0, 0
 	for _, line := range strings.Split(string(buf), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -478,7 +478,22 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		}
 		target := strings.TrimPrefix(strings.TrimSpace(fields[1]), "/")
 		e := findEntry(data, target)
-		if e == nil || !e.Mode.IsDir() {
+		if e == nil {
+			// The installer does not create every target in
+			// System/Library/Templates/Data: retail images leave
+			// /AppleInternal absent even though /usr/share/firmlinks lists
+			// it.  The kernel tolerates a missing target ("Found 18
+			// firmlinks"), but APFSContainerVolumeGroupGetFirmlinks, the
+			// user client Finder and DesktopServices call, fails the whole
+			// query with ENOENT on the first unresolvable name.  That is what
+			// makes Finder report the home folder as missing.  Create the
+			// absent target so the userspace list resolves completely.
+			e = ensureDir(data, strings.Split(target, "/")...)
+			e.Mode = os.ModeDir | 0755
+			e.ModeExplicit = true
+			e.UID, e.GID = 0, 0
+			created++
+		} else if !e.Mode.IsDir() {
 			missing++
 			continue
 		}
@@ -490,7 +505,7 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		e.BSDFlags = &flags
 		marked++
 	}
-	fmt.Fprintf(os.Stderr, "firmlink: set SF_FIRMLINK on %d Data target(s) (%d absent)\n", marked, missing)
+	fmt.Fprintf(os.Stderr, "firmlink: set SF_FIRMLINK on %d Data target(s) (%d created, %d non-directory)\n", marked, created, missing)
 }
 
 // overlayTree merges src into dst, the way a grafted cryptex overlays the

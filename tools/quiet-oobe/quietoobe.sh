@@ -49,4 +49,32 @@ mdutil -a -i off 2>/dev/null
 # 3. Persist "do not index" on the volume roots.
 touch /.metadata_never_index 2>/dev/null
 touch /System/Volumes/Data/.metadata_never_index 2>/dev/null
+
+# 4. Finish Setup Assistant for every real user.  macOS 27 drives the
+# post-login OOBE ("MiniBuddy") from com.apple.SetupAssistant; a pane whose
+# DidSee* flag is false, or an account with InitialAccountOnMac=false, makes
+# the flow resume at every login.  The build injects a completed plist for
+# nvme; re-assert it here (quietoobe is a root LaunchDaemon, before login) so a
+# stale per-user cfprefsd copy cannot resurrect the flow.  Keep this first-login
+# shaping in the TCG-only quiet-oobe image, not in a stock build.
+for home in /Users/*; do
+	[ -d "$home/Library/Preferences" ] || continue
+	sa="$home/Library/Preferences/com.apple.SetupAssistant"
+	owner=$(stat -f %u "$home" 2>/dev/null) || continue
+	group=$(stat -f %g "$home" 2>/dev/null) || group=20
+	for key in \
+		DidSeeAccessibility DidSeeActivationLock DidSeeAppStore \
+		DidSeeAppearanceSetup DidSeeApplePaySetup DidSeeCloudSetup \
+		DidSeeLockdownMode DidSeePrivacy DidSeeScreenTime DidSeeSiriSetup \
+		DidSeeSyncSetup DidSeeSyncSetup2 DidSeeTermsOfAddress DidSeeTouchIDSetup \
+		DidSeeiCloudLoginForStorageServices DidSeeAutoUpdatePrompt; do
+		defaults write "$sa" "$key" -bool true 2>/dev/null
+	done
+	defaults write "$sa" InitialAccountOnMac -bool true 2>/dev/null
+	defaults write "$sa" MiniBuddyLaunchReason -int 0 2>/dev/null
+	defaults write "$sa" MiniBuddyShouldLaunchToResumeSetup -bool false 2>/dev/null
+	defaults write "$sa" SkipExpressSettingsUpdating -bool true 2>/dev/null
+	defaults write "$sa" SkipFirstLoginOptimization -bool true 2>/dev/null
+	chown "$owner:$group" "$sa.plist" 2>/dev/null
+done
 exit 0
