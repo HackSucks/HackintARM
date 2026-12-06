@@ -1,0 +1,25 @@
+{
+  "target": "rk3588",
+  "gpu": "Mali-G610",
+  "vulkan_driver": "panvk",
+  "meson_options": {
+    "gallium-drivers": "panfrost",
+    "vulkan-drivers": "panfrost",
+    "platforms": "drm",
+    "glx": "disabled",
+    "egl": "enabled",
+    "gles2": "enabled",
+    "llvm": "disabled",
+    "lto": "enabled"
+  },
+  "disabled_drivers": [
+    "llvmpipe",
+    "lavapipe",
+    "swrast",
+    "zink",
+    "v3dv",
+    "turnip",
+    "radv",
+    "anv"
+  ]
+}

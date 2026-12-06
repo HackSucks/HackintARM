@@ -1,0 +1,120 @@
+# lantern-service: the mini Linux GPU guest
+
+This is a separate subproject from the XNU bring-up. Linux is not ours; the
+part we design is **this use of it**: a firmware-class service that owns the
+GPU and scanout for Lantern while XNU keeps the whole SoC.
+
+The SoC-side reasons (16K granule, PAC, AIC shim, ADT) are in
+[`baremetal.md`](baremetal.md). This page records the service's own decisions.
+
+## Shape
+
+- **Linux 6.18 LTS, musl, Mesa, reims-vgpu.** A second EL1 guest under Trestle,
+  not a host OS and not an LDCL in XNU.
+- **One vCPU, time-shared, never pinned.** The Linux vCPU is an extra vCPU
+  multiplexed onto a physical core, the same overcommit model KVM and Xen use.
+  XNU gets the core whenever the Linux vCPU is not runnable. It sleeps in
+  `WFI`; XNU's doorbell write (shared page → Trestle `eventfd`) makes it
+  runnable, and Trestle runs it at high priority only while runnable. On a
+  4-core target XNU keeps all four cores; idle cost must be indistinguishable
+  from an unused core. No core is pinned on any target, including
+  heterogeneous SoCs.
+- **One static binary as `/init`.** No init system, shell, or dynamic loader.
+- **One DRM driver and one display path.** Only the target's GPU driver, with
+  framebuffer emulation off.
+- **One Vulkan ICD.** Only the target driver (PanVK, Turnip, or V3DV); no
+  llvmpipe, lavapipe, zink, or other drivers.
+- **Transport is the existing Lantern shared-memory mailbox and IRQ/doorbell.**
+  Scanout goes to the physical panel through KMS, replacing the Wayland/SDL
+  window used on QEMU.
+- **Not an init system, not a desktop, not a general-purpose Linux.** No
+  networking, block layer, sound, USB, or PCI unless a target's display path
+  needs one of them.
+
+## Trestle contract (new EL2 work)
+
+The service is an extra vCPU time-multiplexed onto a physical core, so XNU owns
+the core whenever the Linux vCPU is not runnable. That needs work below the
+guest, not just a kernel config:
+
+1. **Blocking WFI.** `HCR_EL2.TWI` must be set and the exit must **schedule the
+   vCPU out**, not return to the guest's idle loop. KVM measures ~6 µs wake
+   latency with the trap versus ~2 µs without; timer delays add ~2 µs. A few
+   microseconds is fine for a doorbell-driven GPU service. (KVM clears the trap
+   when only one task is runnable; we can adopt that later if idle wakeups
+   matter.)
+2. **A tiny vCPU scheduler.** It maps N vCPUs onto P cores, preempts an XNU
+   vCPU when a doorbell fires, and runs the Linux vCPU at high priority only
+   while it is runnable. If Trestle/Gatehouse is still a one-vCPU, 1:1 mapping,
+   this scheduler does not exist yet.
+3. **Stolen-time discipline.** XNU cannot see stolen time; a core just freezes
+   briefly. If the Linux vCPU preempts XNU while it holds a spinlock, the other
+   cores spin waiting. Cap each Linux slice tightly, prefer an idle core, and
+   measure the worst case against XNU's spinlock and preemption watchdogs.
+4. **No pinning, on any target.** Heterogeneous SoCs use the same model. The
+   scheduler may prefer a big core for latency, but it never reserves one.
+
+Current state in this tree: Gatehouse sets `HCR_EL2.TWI`, but its WFI handler
+polls Lantern IRQs and returns `ELR_EL2 + 4` — the guest skips the WFI and
+immediately re-enters its idle loop. That keeps the trap but does not
+deschedule the vCPU, and Trestle/Gatehouse today has one EL1 guest and no vCPU
+scheduler. Items 1–3 are therefore new EL2 code.
+
+## Two memory pools
+
+| Pool | Budget | Contains |
+|---|---|---|
+| Service RSS | ≤32 MiB (hard 48) | kernel, musl, Mesa, reims, shader compiler |
+| GPU carve-out | per target, typically 256–512 MiB | buffers, framebuffers, shader caches |
+
+The RSS gate is about the CPU-side service, not the GPU memory the target
+actually needs.
+
+## Build
+
+`tinyconfig` plus one target fragment, never a growing defconfig:
+
+```sh
+make tinyconfig
+scripts/kconfig/merge_config.sh -m .config targets/$TARGET/kernel.fragment
+make olddefconfig
+```
+
+`targets/$TARGET/` holds:
+
+- `kernel.fragment` — one DRM driver, one display path, no modules, no
+  networking/block/sound/USB/PCI;
+- `mesa.json` — the single Vulkan driver and the disabled list;
+- `budget.json` — the gates below.
+
+## Gates
+
+Measured over 60 s at 1280×720, idle and under a 60 fps synthetic submit stream.
+p99 is from at least 10,000 submits. No periodic timer is allowed in the fast
+path.
+
+| Metric | Target | Hard gate |
+|---|---:|---:|
+| Idle wakeups | ≤ 1/s | > 3/s |
+| Idle host CPU | ≤ 0.1% of one core | > 0.3% |
+| Doorbell→vCPU running p99 | ≤ 20 µs | > 50 µs |
+| Max Linux slice | ≤ 100 µs | > 250 µs |
+| Service RSS | ≤ 32 MiB | > 48 MiB |
+| Frame-submit p99 | ≤ 4 ms | > 8 ms |
+| Frame-submit p99.9 | ≤ 8 ms | > 16.7 ms |
+| Doorbell wakeups/frame | ≤ 2 | > 4 |
+| Kernel image | ≤ 3 MiB | > 4 MiB |
+| Root filesystem | ≤ 8 MiB | > 12 MiB |
+| Vulkan ICD | ≤ 2 MiB | > 3 MiB |
+| Total on disk | ≤ 12 MiB | > 16 MiB |
+
+`ci/check-sizes.py` enforces the on-disk gates today; the runtime gates are
+checked by the boot harness using the service's counter page.
+
+## Deferred
+
+- **big.LITTLE (2×6 or 2×4):** the doorbell model already lets Trestle place
+  the vCPU on a big core; measure p99 under migration before adding a
+  capacity-aware policy.
+- **PAuth:** exercised later, after the service is stable; it does not change
+  the service's shape.

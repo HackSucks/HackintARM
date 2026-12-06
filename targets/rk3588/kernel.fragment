@@ -1,0 +1,44 @@
+# RK3588: Mali-G610 (Panthor/PanVK). One vCPU, one GPU driver, no init system.
+# Starting point for Linux 6.18 LTS; adjust symbol names if a release renames one.
+
+CONFIG_64BIT=y
+CONFIG_ARM64_4K_PAGES=y
+CONFIG_SMP=n
+CONFIG_NR_CPUS=1
+
+# Doorbell/WFI idle: no periodic tick, low-latency wakeup for frames.
+CONFIG_NO_HZ_IDLE=y
+CONFIG_HZ_250=y
+CONFIG_PREEMPT=y
+
+# One static musl binary as /init; no modules, no dynamic loader.
+CONFIG_MODULES=n
+CONFIG_INITRAMFS_SOURCE=""
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=n
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+
+# Just enough of DRM for the one display path and the one GPU.
+CONFIG_DRM=y
+CONFIG_DRM_KMS_HELPER=y
+CONFIG_DRM_PANTHOR=y
+CONFIG_DRM_FBDEV_EMULATION=n
+CONFIG_DRM_MSM=n
+CONFIG_DRM_V3D=n
+CONFIG_DRM_PANFROST=n
+
+# Runtime measurements: smaps_rollup for RSS; no debug/symbol bloat.
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_KALLSYMS=n
+CONFIG_DEBUG_INFO=n
+CONFIG_DEBUG_FS=n
+
+# Nothing else on the service.
+CONFIG_NET=n
+CONFIG_BLOCK=n
+CONFIG_SOUND=n
+CONFIG_USB_SUPPORT=n
+CONFIG_PCI=n

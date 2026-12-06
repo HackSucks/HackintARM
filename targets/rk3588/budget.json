@@ -1,0 +1,35 @@
+{
+  "target": "rk3588",
+  "units": {
+    "wakeups_per_second": "count",
+    "idle_cpu_percent": "percent of one core",
+    "rss_mib": "MiB",
+    "submit_p99_ms": "ms",
+    "submit_p999_ms": "ms",
+    "size_mib": "MiB"
+  },
+  "idle": {
+    "wakeups_per_second": { "target": 1, "hard": 3 },
+    "idle_cpu_percent": { "target": 0.1, "hard": 0.3 }
+  },
+  "memory": {
+    "rss_mib": { "target": 32, "hard": 48 }
+  },
+  "scheduling": {
+    "doorbell_to_running_p99_us": { "target": 20, "hard": 50 },
+    "max_linux_slice_us": { "target": 100, "hard": 250 }
+  },
+  "frames": {
+    "resolution": "1280x720",
+    "rate_hz": 60,
+    "submit_p99_ms": { "target": 4.0, "hard": 8.0 },
+    "submit_p999_ms": { "target": 8.0, "hard": 16.7 },
+    "doorbell_wakeups_per_frame": { "target": 2, "hard": 4 }
+  },
+  "sizes_mib": {
+    "kernel": { "target": 3, "hard": 4 },
+    "rootfs": { "target": 8, "hard": 12 },
+    "vulkan_icd": { "target": 2, "hard": 3 },
+    "total_disk": { "target": 12, "hard": 16 }
+  }
+}

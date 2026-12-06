@@ -90,11 +90,21 @@ scheduler, clk/regulator/IOMMU) is the mountain, not the Vulkan ICD.
 Instead, run the GPU stack in a firmware-class Linux service co-located on the
 SoC:
 
-- **CPU:** dedicate one **little core** (e.g. an A55 on RK3588) so XNU keeps all
-  big cores. On homogeneous 4-core boards, either accept 3/4 (fine for a macOS
-  desktop), or time-share the service on XNU's idle `WFI` traps (which Trestle
-  already handles) with precompiled/cached shaders.
-- **RAM:** ~512 MB–1 GB carve-out.
+- **CPU:** no permanently pinned core. The service domain sleeps in `WFI`;
+  Trestle schedules its vCPU only when the guest rings the doorbell (an MMIO
+  write to the shared page, turned into an `eventfd`/`ioeventfd` wakeup), and
+  runs that vCPU at high priority while frames are in flight. On a homogeneous
+  4-core target XNU keeps all four cores; at idle the service is invisible, and
+  while rendering it borrows capacity rather than reserving it. No core is
+  pinned on any target, including heterogeneous SoCs. The service is a second
+  EL1 guest with a single vCPU; Trestle owns placement, so the guest never sees
+  or reserves a physical CPU. XNU gets the core whenever the Linux vCPU is not
+  runnable. See [`lantern-service.md`](lantern-service.md) for the WFI trap,
+  scheduler and stolen-time contract.
+- **RAM:** two pools. The service's CPU-side resident set is budgeted at
+  ≤32 MiB (hard 48). GPU buffers, framebuffers and shader caches live in a
+  per-target carve-out (typically 256–512 MiB at 1280×720), sized by the target
+  rather than by the service binary.
 - **Contents:** minimal kernel + per-SoC DT + *only* the GPU driver
   (panthor/PanVK, msm/Turnip, or v3d/V3DV) + Mesa + the reims-vgpu backend +
   KMS scanout to the physical panel (replacing the Wayland/SDL window).
@@ -103,9 +113,63 @@ SoC:
   source.
 
 This gives "no host OS" in spirit and reuses mature drivers. LDCL remains a
-long-term option only.
+long-term option only. The service's own decisions, per-target fragments and
+budgets are in [`lantern-service.md`](lantern-service.md).
 
 ---
+
+## Service footprint: budgets and CI gates
+
+"Near invisible" is defined as numbers and checked on every target build. The
+measurement window is 60 s of steady state at 1280x720, once with no frames and
+once with a 60 fps synthetic submit stream. p99 comes from at least 10,000
+submits; nothing in the fast path may arm a periodic timer.
+
+| Metric | Target | Hard gate | Measured by |
+|---|---:|---:|---|
+| Idle wakeups | ≤ 1/s | > 3/s | service counter page |
+| Idle host CPU | ≤ 0.1% of one core | > 0.3% | host, 60 s average |
+| Resident memory | ≤ 32 MiB | > 48 MiB | `smaps_rollup` |
+| Frame-submit p99 | ≤ 4 ms | > 8 ms | submit timestamps |
+| Frame-submit p99.9 | ≤ 8 ms | > 16.7 ms | submit timestamps |
+| Doorbell wakeups/frame | ≤ 2 | > 4 | counter page |
+| Kernel image | ≤ 3 MiB | > 4 MiB | `size`/file size |
+| Root filesystem | ≤ 8 MiB | > 12 MiB | initramfs size |
+| Vulkan ICD | ≤ 2 MiB | > 3 MiB | stripped `.so` |
+| Total on-disk | ≤ 12 MiB | > 16 MiB | sum of the above |
+
+The four-core rule is part of the gate: the service runs as **one** vCPU that is
+not permanently pinned. It sleeps in `WFI`; a doorbell write from the XNU side
+(shared page → Trestle `eventfd`) makes the vCPU runnable, and Trestle runs it
+at high priority only while it is runnable. Idle cost must be indistinguishable
+from an unused core in the host CPU accounting.
+
+### Per-target fragments
+
+The kernel is built from `tinyconfig` plus a target fragment, never from a
+growing defconfig:
+
+```sh
+make tinyconfig
+scripts/kconfig/merge_config.sh -m .config targets/$TARGET/kernel.fragment
+make olddefconfig
+```
+
+`targets/$TARGET/kernel.fragment` contains only what that board needs: one DRM
+driver, one display path, one GPU driver, one transport, and no modules,
+networking, block layer, sound, or debugfs. `targets/$TARGET/budget.json` holds
+the table above and `targets/$TARGET/mesa.json` names the single Vulkan driver
+(e.g. `panvk`, `turnip`, `v3dv`) and disables `llvmpipe` and every other ICD.
+The service is one statically linked musl binary used as `/init`; there is no
+init system, no shell, and no dynamic loader.
+
+CI builds the fragment, checks the size budgets, boots the result, and runs the
+idle and 60 fps measurements. Any hard-gate miss fails the target, even if the
+image boots.
+
+big.LITTLE (2×6 or 2×4) and PAuth are deliberately later: the doorbell model
+already lets Trestle place the service vCPU on a big core, and we will measure
+p99 under migration before adding any capacity-aware policy.
 
 ## Milestones
 
@@ -114,7 +178,8 @@ long-term option only.
 2. Boot XNU to a serial console on real metal: Gatehouse/Trestle + ADT +
    AIC-over-GIC + 16K. (Validate PAC story: native on Armv9, patch on A76.)
 3. Storage / USB / input.
-4. GPU: tiny Linux service + KMS presentation.
+4. GPU: tiny Linux guest + doorbell scheduling + KMS presentation; land the
+   per-target size and runtime budget gates.
 5. (Last) Shadow page tables for 4K-only cores.
 
 ## References
