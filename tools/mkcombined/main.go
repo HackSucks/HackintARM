@@ -434,6 +434,65 @@ func findEntry(root *apfswrite.Entry, path string) *apfswrite.Entry {
 	return cur
 }
 
+// sfFirmlink is SF_FIRMLINK, the BSD file flag that marks a directory as a
+// firmlink endpoint.  A firmlink is bidirectional: the System volume's source
+// directory carries the flag and the Data volume's target directory must carry
+// it too.  The kernel's firmlink resolver checks the target vnode and logs
+// "firmlink target for vnode %p does not have flag set" when it is missing,
+// after which file-ID lookups under the firmlink fail with ENOENT (which is
+// what makes Finder report the home folder as missing and the Dock draw
+// question marks).
+const sfFirmlink uint32 = 0x00800000
+
+// markDataFirmlinkTargets copies the firmlink flag onto the Data volume's
+// target directories, using the System volume's /usr/share/firmlinks as the
+// source of truth.  The installer sets the flag on both ends, but a Data
+// volume built from the installer template, or carried over from an image an
+// older writer made, only has it on the System side.
+func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
+	f, err := w.vol.Open("usr/share/firmlinks")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "firmlink: cannot read /usr/share/firmlinks: %v\n", err)
+		return
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "firmlink: cannot read /usr/share/firmlinks: %v\n", err)
+		return
+	}
+	marked, missing := 0, 0
+	for _, line := range strings.Split(string(buf), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Each line is "<system path>\t<data-relative target>".  Tolerate
+		// whitespace separation in case the file was edited by hand.
+		fields := strings.SplitN(line, "\t", 2)
+		if len(fields) != 2 {
+			fields = strings.Fields(line)
+		}
+		if len(fields) != 2 {
+			continue
+		}
+		target := strings.TrimPrefix(strings.TrimSpace(fields[1]), "/")
+		e := findEntry(data, target)
+		if e == nil || !e.Mode.IsDir() {
+			missing++
+			continue
+		}
+		var flags uint32
+		if e.BSDFlags != nil {
+			flags = *e.BSDFlags
+		}
+		flags |= sfFirmlink
+		e.BSDFlags = &flags
+		marked++
+	}
+	fmt.Fprintf(os.Stderr, "firmlink: set SF_FIRMLINK on %d Data target(s) (%d absent)\n", marked, missing)
+}
+
 // overlayTree merges src into dst, the way a grafted cryptex overlays the
 // sealed system volume: a cryptex entry replaces the base entry of the same
 // name, except that two directories merge recursively so files that only exist
@@ -860,6 +919,7 @@ func main() {
 		must(installHostFile(dataVolume, dst, src))
 		fmt.Fprintf(os.Stderr, "injected %s at Data:%s\n", src, dst)
 	}
+	markDataFirmlinkTargets(w, dataVolume)
 
 	specs := []apfswrite.VolumeSpec{}
 	if *noExtra {
