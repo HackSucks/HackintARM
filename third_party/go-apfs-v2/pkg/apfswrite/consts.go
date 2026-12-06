@@ -94,7 +94,15 @@ const (
 // unifiedIDSpaceMark (UNIFIED_ID_SPACE_MARK) divides the single inode-number
 // space a volume group shares between its two members: the data volume numbers
 // below it, the system volume at or above it.
-const unifiedIDSpaceMark = 0x0800000000000000
+//
+// The published APFS reference (2020) gives 0x0800000000000000, but macOS 26/27
+// (the 26A428 VMApple root) numbers its System user inodes from
+// 0x0FFFFFFFF0000000: /Applications is ...0000015 and /System ...0000017.
+// Using the old value puts every System inode in a space the kernel's file-ID
+// lookup and .file/id resolver reject (APFSContainerVolumeGroupGetFirmlinks
+// fails, homeDirectoryForCurrentUser becomes invalid). Keep this in step with
+// the target root's actual inode numbers.
+const unifiedIDSpaceMark = 0x0FFFFFFFF0000000
 
 // File-system tree record types (APFS_TYPE_*).
 const (

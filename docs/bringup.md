@@ -214,24 +214,29 @@ Firmlink mapping failed, attempting to read firmlinks from file
 … invalid path returned by NSFileManager…homeDirectoryForCurrentUser: file:///Users/nvme
 ```
 
-`/usr/share/firmlinks` lists 19 targets, but `System/Library/Templates/Data`
-creates only 18; `/AppleInternal` is absent on retail Data volumes. The kernel
-skips it (hence "Found 18"), while the user-client
-`APFSContainerVolumeGroupGetFirmlinks` that Finder and DesktopServices call
-fails the *entire* query with ENOENT on that one name. DesktopServices then
-falls back to the file and produces a broken `.file/id=…` URL (`mark+23` =
-`/System`), which resolves to `fnfErr`; Finder shows the home alert and cannot
-build its known-folder nodes.
+`/usr/share/firmlinks` lists 19 targets. Two independent defects kept the
+user client from resolving them:
 
-`mkcombined` now creates any absent Data target (mode 0755 root:wheel) and sets
-`SF_FIRMLINK` on it, so the userspace list resolves completely:
+1. The writer only marked existing Data targets and skipped the one absent
+   target (`/AppleInternal`); the Apple root has no System source for it
+   either. The kernel skips an unresolvable entry (hence "Found 18"), but
+   `APFSContainerVolumeGroupGetFirmlinks` fails the *entire* query on the first
+   one. `mkcombined` now creates both ends: an empty directory (mode 0755
+   root:wheel) with `SF_FIRMLINK`, and the `com.apple.fs.firmlink` EA on the
+   System source.
 
-```
-firmlink: set SF_FIRMLINK on 19 Data target(s) (1 created, 0 non-directory)
-```
+2. More fundamentally, the writer numbered the System user inodes from the
+   2020 APFS reference's `UNIFIED_ID_SPACE_MARK` (`0x0800000000000000`). macOS
+   26/27 numbers them from **`0x0FFFFFFFF0000000`**: the Apple root's
+   `/Applications` is `0x0FFFFFFFF0000015` and `/System` is
+   `0x0FFFFFFFF0000017`. With the old mark every System inode was in a space
+   the kernel's file-ID lookup rejected, so even a complete firmlink map left
+   `/.file/id=…` at `fnfErr` and `homeDirectoryForCurrentUser` invalid. The
+   writer's `unifiedIDSpaceMark` now matches the target root; the rebuilt
+   `/System` is `0x0FFFFFFFF0000018` and the lookups resolve.
 
-The kernel log still says "Found 18" because the System side has no
-`/AppleInternal` source; the *Data* target is what the user client resolves.
+`firmlinkcheck` verifies both ends and reports `problems: 0`; the boot log
+then says `Found 19 firmlinks`.
 
 ### Post-login OOBE ran every boot
 
