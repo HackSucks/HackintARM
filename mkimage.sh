@@ -80,13 +80,10 @@ if [ "$QUIET_OOBE" = 1 ]; then
 	# disabled.system.plist); it makes the disable state visible from the very
 	# first boot instead of only after quietoobe runs.
 	args+=(-data-inject "$qo/disabled.plist:private/var/db/com.apple.xpc.launchd/disabled.plist")
-	# Finish Setup Assistant.  .AppleSetupDone alone is not enough on macOS 27:
-	# loginwindow launches MiniBuddy from the per-user com.apple.SetupAssistant
-	# preferences, so an incomplete DidSee*/InitialAccountOnMac state makes the
-	# post-login OOBE resume on every login.  Ship a completed state and let
-	# quietoobe re-assert it at boot.
-	args+=(-data-inject "$qo/com.apple.SetupAssistant.plist:Users/nvme/Library/Preferences/com.apple.SetupAssistant.plist")
-	args+=(-data-inject "$qo/.AppleSetupDone:private/var/db/.AppleSetupDone")
+	# Setup Assistant completion is a one-time userspace action, not a
+	# build-time pre-seed.  quietoobe marks the panes seen only after
+	# .AppleSetupDone exists (tools/quiet-oobe/quietoobe.sh), so a fresh
+	# install still runs the OOBE and later boots skip it.
 fi
 
 echo "mkimage: OUT=$OUT DATA_SRC=${DATA_SRC:-<template>} QUIET_OOBE=$QUIET_OOBE"
