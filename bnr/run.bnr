@@ -1,0 +1,55 @@
+[plugin]
+title = 4. Run
+about = Boot under QEMU/Lantern, or hand off a bare-metal device
+group = Deploy
+order = 40
+needs = build
+
+[doc]
+QEMU boots build/esp.img through EDK2 into Gatehouse and starts the Lantern host
+on this session's display. The first login under TCG is slow (tens of minutes);
+a spinner or black frame is not a hang.
+
+Bare metal does not have an automated launcher yet: write the image to the
+device in step 3, then power the board.
+
+[option target]
+type = choice
+label = Where to run
+choices = qemu | QEMU virt (Lantern), bare | Bare metal
+default = qemu
+
+[option image]
+type = path
+label = Image
+default = build/bnr/combined.img
+
+[option cpus]
+type = int
+label = vCPUs
+default = 6
+min = 1
+max = 8
+when = target == qemu
+
+[option mem]
+type = choice
+label = Guest RAM
+choices = 4G, 6G, 8G
+default = 6G
+when = target == qemu
+
+[step qemu]
+title = Boot under QEMU
+when = target == qemu
+interactive = yes
+run:
+    [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
+    ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
+      TB_SIZE=2048 INPUT=usb LNT_MODE=1280x720 ./boot_lantern.sh
+
+[step bare]
+title = Bare metal hand-off
+when = target == bare
+run:
+    printf '\n  Restart and Good luck!\n\n'

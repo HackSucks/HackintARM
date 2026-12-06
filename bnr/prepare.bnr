@@ -1,0 +1,78 @@
+[plugin]
+title = 1. Fetch IPSW
+about = Resolve a VirtualMac2,1 IPSW, grab only the needed members, decrypt and extract them
+group = Build
+order = 10
+
+[doc]
+Picks a VirtualMac2,1 (vma2macosap) restore image, reads its BuildManifest to
+find the OS root, the SystemOS/AppOS/Rosetta cryptexes, the kernel, the static
+trust cache and the cryptex hashes, then range-fetches exactly those members.
+The AEA root and SystemOS are decrypted in place; the dyld shared cache and
+libLaunchServicesSupport are extracted from SystemOS; the iSC container is
+generated with mkisc.
+
+Everything lands in $BNR_IPSW (build/bnr/ipsw by default), and every step is
+idempotent, so a dropped 25 GiB download resumes by re-running.
+
+26A428 (macOS 27.0) is the known-good build: the in-memory Gatehouse patches
+are matched to that kernel collection. Other builds need a matching patch set.
+
+[option source]
+type = choice
+label = IPSW source
+choices = auto | Newest matching ipsw.me, url | Custom URL, local | Existing IPSW file
+default = auto
+
+[option build]
+type = text
+label = Build to target
+default = 26A428
+help = The 26A428 (macOS 27.0) VMApple build is the known-good one; 27.0.1 is a different kernel collection.
+when = source == auto
+
+[option url]
+type = text
+label = IPSW URL
+required = yes
+when = source == url
+
+[option ipsw]
+type = path
+label = IPSW file
+required = yes
+when = source == local
+
+[require python]
+any = python3
+hint = install Python 3 (plistlib, urllib and cryptography are used)
+
+[step resolve]
+title = Resolve IPSW
+run:
+    mkdir -p "$BNR_IPSW"
+    case "$OPT_SOURCE" in
+      url)   printf '%s\n' "$OPT_URL" > "$BNR_IPSW/ipsw.url"; bnr_log "using $OPT_URL" ;;
+      local) printf '%s\n' "$OPT_IPSW" > "$BNR_IPSW/ipsw.path"; bnr_log "using $OPT_IPSW" ;;
+      auto)  python3 tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --build "$OPT_BUILD" --out "$BNR_IPSW/ipsw.url" ;;
+    esac
+
+[step manifest]
+title = Read BuildManifest
+run:
+    if [ -f "$BNR_IPSW/ipsw.path" ]; then
+      unzip -p "$(cat "$BNR_IPSW/ipsw.path")" BuildManifest.plist > "$BNR_IPSW/BuildManifest.plist"
+    else
+      python3 tools/ipsw_extract.py --url "$(cat "$BNR_IPSW/ipsw.url")" \
+        --extract BuildManifest.plist --out "$BNR_IPSW/BuildManifest.plist"
+    fi
+    python3 tools/bnr/members.py "$BNR_IPSW/BuildManifest.plist" > "$BNR_IPSW/members.env"
+    cat "$BNR_IPSW/members.env"
+
+[step fetch]
+title = Fetch and decrypt members
+run:
+    IPSW_URL=$(cat "$BNR_IPSW/ipsw.url" 2>/dev/null || true)
+    IPSW_FILE=$(cat "$BNR_IPSW/ipsw.path" 2>/dev/null || true)
+    export IPSW_URL IPSW_FILE
+    tools/bnr/prepare.sh "$BNR_IPSW"

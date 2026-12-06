@@ -1,0 +1,55 @@
+[plugin]
+title = 2. Build image
+about = Assemble the System + Data + Preboot APFS disk and the Gatehouse ESP
+group = Build
+order = 20
+needs = prepare
+
+[doc]
+Rebuilds the System volume from the decrypted OS root, overlays the SystemOS and
+AppOS cryptexes, installs the decompressed dyld shared cache and the
+libLaunchServicesSupport transplant, marks both ends of every firmlink, writes
+the Data volume (installer template, or a preserved one with DATA_SRC) and the
+Preboot volume, and folds the iSC container into the GPT.
+
+The QEMU target then builds Gatehouse and a 128 MiB ESP with the patched kernel
+and the trust cache. The pi5/rk3588 targets produce the same root image for now;
+their boot path (Trestle standalone, AIC, panvk/v3dv) is still ahead.
+
+[option target]
+type = choice
+label = Target
+choices = qemu | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (bare metal), rk3588 | RK3588 (bare metal)
+default = qemu
+
+[option out]
+type = path
+label = Output image
+default = build/bnr/combined.img
+
+[option size]
+type = choice
+label = APFS container size
+choices = 40 | 40 GiB (bring-up), 48 | 48 GiB
+default = 40
+
+[option data_src]
+type = path
+label = Preserve a Data volume from
+help = Optional existing combined image; its account, home and first-login state survive.
+default =
+
+[option quiet_oobe]
+type = bool
+label = TCG-only OOBE and workload toggles
+default = yes
+
+[step assemble]
+title = Assemble image
+run:
+    size=42949672960
+    [ "$OPT_SIZE" = 48 ] && size=51539607552
+    if [ "$OPT_QUIET_OOBE" = yes ]; then quiet=1; else quiet=0; fi
+    OUT="$OPT_OUT" SIZE="$size" DATA_SRC="$OPT_DATA_SRC" QUIET_OOBE="$quiet" \
+      tools/bnr/assemble.sh "$BNR_IPSW"
+    bnr_log "image: $OPT_OUT"

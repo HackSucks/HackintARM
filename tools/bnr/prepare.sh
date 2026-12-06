@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# prepare.sh WORK -- fetch the members a bootable VMApple image needs out of an
+# IPSW, decrypt the AEA root/SystemOS, and extract the dyld cache and
+# libLaunchServicesSupport.  Idempotent: existing outputs are kept.
+#
+# Inputs (exported by the bnr prepare step, or read from WORK):
+#   IPSW_URL   https URL of the IPSW
+#   IPSW_FILE  local IPSW (alternate to IPSW_URL)
+# WORK/members.env is written by tools/bnr/members.py from BuildManifest.plist.
+
+set -euo pipefail
+
+WORK=${1:?usage: prepare.sh WORK}
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+mkdir -p "$WORK/tools"
+# Keep Go's build cache and temp files off a small tmpfs.
+export GOTMPDIR=${GOTMPDIR:-$WORK/.gotmp}
+export GOCACHE=${GOCACHE:-$WORK/.gocache}
+mkdir -p "$GOTMPDIR" "$GOCACHE"
+
+if [ ! -f "$WORK/members.env" ]; then
+	echo "prepare: $WORK/members.env missing (run the manifest step first)" >&2
+	exit 1
+fi
+# shellcheck disable=SC1090
+. "$WORK/members.env"
+
+IPSW_URL=${IPSW_URL:-}
+IPSW_FILE=${IPSW_FILE:-}
+if [ -z "$IPSW_URL" ] && [ -z "$IPSW_FILE" ]; then
+	[ -f "$WORK/ipsw.url" ] && IPSW_URL=$(cat "$WORK/ipsw.url")
+	[ -f "$WORK/ipsw.path" ] && IPSW_FILE=$(cat "$WORK/ipsw.path")
+fi
+if [ -z "$IPSW_URL" ] && [ -z "$IPSW_FILE" ]; then
+	echo "prepare: no IPSW URL or file" >&2
+	exit 1
+fi
+
+fetch() { # fetch MEMBER OUT
+	local name=$1 out=$2
+	if [ -s "$out" ]; then
+		echo "have $(basename "$out")"
+		return
+	fi
+	mkdir -p "$(dirname "$out")"
+	echo "fetch $name"
+	if [ -n "$IPSW_FILE" ]; then
+		unzip -p "$IPSW_FILE" "$name" >"$out.part"
+	else
+		python3 tools/ipsw_extract.py --url "$IPSW_URL" --extract "$name" --out "$out.part"
+	fi
+	mv "$out.part" "$out"
+}
+
+decrypt() { # decrypt MEMBER OUT
+	local name=$1 out=$2
+	if [ -s "$out" ]; then
+		echo "have $(basename "$out")"
+		return
+	fi
+	mkdir -p "$(dirname "$out")"
+	echo "decrypt $name"
+	local aea="$WORK/$(basename "$name").aea"
+	if [ -n "$IPSW_FILE" ]; then
+		unzip -p "$IPSW_FILE" "$name" >"$aea"
+		python3 tools/aea_decrypt.py --in "$aea" --fcs --out "$out.part"
+	else
+		python3 tools/aea_decrypt.py --url "$IPSW_URL" --member "$name" --fcs --out "$out.part"
+	fi
+	rm -f "$aea"
+	mv "$out.part" "$out"
+}
+
+echo "== build helpers =="
+(cd tools/mkcombined && go build -o "$WORK/tools/apfscat" ./cmd/apfscat)
+(cd tools/mkcombined && go build -o "$WORK/tools/apfsextract" ./cmd/apfsextract)
+(cd tools/mkisc && go build -o "$WORK/tools/mkisc" .)
+
+echo "== kernel and trust cache =="
+fetch "${KERNELCACHE:-kernelcache.release.vma2}" "$WORK/kernelcache.release.vma2"
+fetch "${STATIC_TRUSTCACHE:-Firmware/043-70867-635.dmg.aea.trustcache}" "$WORK/trustcache.release.vma2"
+if [ ! -s "$WORK/kernel.kc" ] && [ -s "$WORK/kernelcache.release.vma2" ]; then
+	python3 tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
+		--decompress "$WORK/kernel.kc" 2>/dev/null ||
+		echo "prepare: kernel decompression skipped (lzfse missing); assemble.sh uses kernel/"
+fi
+
+echo "== root volume (AEA) =="
+decrypt "${OS:-043-70867-635.dmg.aea}" "$WORK/root.dmg"
+
+echo "== SystemOS cryptex (AEA) =="
+decrypt "${SYSTEMOS:-043-70701-646.dmg.aea}" "$WORK/systemos.dmg"
+
+echo "== plain cryptexes and preboot metadata =="
+fetch "${APPOS:-043-70637-685.dmg}" "$WORK/appos.dmg"
+fetch "${ROSETTAOS:-094-86031-269.dmg}" "$WORK/rosettaos.dmg"
+[ -n "${SYSTEMOS_VOLUME:-}" ] && fetch "$SYSTEMOS_VOLUME" "$WORK/systemos.root_hash"
+[ -n "${SYSTEMOS_TRUSTCACHE:-}" ] && fetch "$SYSTEMOS_TRUSTCACHE" "$WORK/systemos.trustcache"
+[ -n "${APP_VOLUME:-}" ] && fetch "$APP_VOLUME" "$WORK/appos.root_hash"
+[ -n "${APP_TRUSTCACHE:-}" ] && fetch "$APP_TRUSTCACHE" "$WORK/appos.trustcache"
+
+echo "== dyld shared cache and libLaunchServicesSupport =="
+if [ -s "$WORK/systemos.dmg" ]; then
+	if [ ! -d "$WORK/dyld" ] || [ -z "$(ls -A "$WORK/dyld" 2>/dev/null)" ]; then
+		"$WORK/tools/apfsextract" "$WORK/systemos.dmg" 0 \
+			System/Library/dyld "$WORK/dyld"
+	fi
+	if [ ! -s "$WORK/lss.dylib" ]; then
+		"$WORK/tools/apfscat" "$WORK/systemos.dmg" 0 cat \
+			usr/lib/libLaunchServicesSupport.dylib >"$WORK/lss.dylib"
+	fi
+fi
+
+echo "== trust cache with the transplanted dylib =="
+if [ -s "$WORK/trustcache.release.vma2" ] && [ -s "$WORK/lss.dylib" ]; then
+	python3 tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
+		--out "$WORK/trustcache.done" "$WORK/lss.dylib"
+elif [ -s "$WORK/trustcache.release.vma2" ]; then
+	cp "$WORK/trustcache.release.vma2" "$WORK/trustcache.done"
+fi
+
+echo "== iSC container =="
+[ -s "$WORK/isc.img" ] || "$WORK/tools/mkisc" -out "$WORK/isc.img" -size 1536 -container
+
+echo "prepare: done ($WORK)"
+ls -lh "$WORK"/*.dmg "$WORK"/*.dylib "$WORK"/*.img "$WORK"/trustcache.done 2>/dev/null || true

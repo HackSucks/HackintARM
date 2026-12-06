@@ -1,0 +1,50 @@
+[plugin]
+title = 3. Write to disk
+about = Copy the built image to a file or a physical block device
+group = Deploy
+order = 30
+needs = build
+
+[doc]
+For a file, the image is copied sparse. For a physical block device, the device
+path must be under /dev and the copy is fsync'd. This is the irreversible step:
+check the path twice.
+
+[option image]
+type = path
+label = Image
+default = build/bnr/combined.img
+
+[option dest]
+type = choice
+label = Destination
+choices = file | Image file, blockdev | Physical block device
+default = file
+
+[option path]
+type = path
+label = Destination path
+default = build/bnr/combined.copy.img
+
+[option confirm]
+type = bool
+label = I understand this overwrites the destination
+default = no
+
+[step write]
+title = Write image
+when = confirm
+run:
+    [ -f "$OPT_IMAGE" ] || bnr_die "no image: $OPT_IMAGE"
+    if [ "$OPT_DEST" = blockdev ]; then
+      case "$OPT_PATH" in
+        /dev/*) ;;
+        *) bnr_die "a physical block device must be under /dev" ;;
+      esac
+      bnr_log "writing $OPT_IMAGE to $OPT_PATH"
+      dd if="$OPT_IMAGE" of="$OPT_PATH" bs=4M conv=fsync status=progress
+    else
+      bnr_log "copying $OPT_IMAGE to $OPT_PATH"
+      cp --sparse=always "$OPT_IMAGE" "$OPT_PATH"
+    fi
+    bnr_log "wrote $OPT_PATH"

@@ -1,0 +1,11 @@
+[project]
+name = HackintARM
+about = Build a bootable macOS for non-Apple AArch64, then run or flash it
+plugins = bnr
+default = build
+build_dir = build/bnr
+fun = no
+
+[env]
+# Shared between the prepare and build plugins: the extracted IPSW members.
+BNR_IPSW = $BNR_BUILD/ipsw

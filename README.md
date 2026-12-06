@@ -83,6 +83,26 @@ description and the GPU backend.
 
 ## Running on QEMU virt
 
+### The wizard (recommended)
+
+The repository vendors [Build'n Run](third_party/buildnrun) and ships four
+plugins under `bnr/`. `./buildnrun` is the whole flow:
+
+1. **Fetch IPSW** — resolve a VirtualMac2,1 IPSW from ipsw.me (or paste a URL,
+   or point at a local IPSW), read `BuildManifest.plist`, range-fetch only the
+   members needed, decrypt the AEA root and SystemOS, extract the dyld shared
+   cache and `libLaunchServicesSupport`, and build the iSC container.
+2. **Build image** — write the combined System + Data + Preboot APFS disk and
+   the Gatehouse ESP. The QEMU target produces a bootable ESP; `pi5`/`rk3588`
+   currently produce the same root image for the bare-metal path.
+3. **Write to disk** — copy to a file or a physical block device (confirmed).
+4. **Run** — `boot_lantern.sh` under QEMU/Lantern, or print
+   `Restart and Good luck!` for bare metal.
+
+State, logs and the extracted members live under `build/bnr/` (gitignored).
+`26A428` (macOS 27.0) is the known-good build; the in-memory Gatehouse patches
+are matched to it. The rest of this section is the same pipeline manually.
+
 ### Prerequisites
 
 - A Linux host with QEMU (TCG is fine), EDK2 AAVMF, Go, Rust, and a working
@@ -146,8 +166,16 @@ QUIET_OOBE=1 \
   the installer template.
 - `SIZE` is the APFS container size; 40 GiB is the bring-up size and avoids APFS
   checkpoint `ENOSPC` under TCG.
-- `QUIET_OOBE=1` installs the TCG-only workload toggles (hang detector and
-  Spotlight indexing).
+- `QUIET_OOBE=1` installs the TCG-only workload toggles (hang detector,
+  Spotlight indexing, and the completed Setup Assistant state).
+- `SYSTEMOS` / `APPOS` are decrypted cryptex images union-overlaid on the
+  System volume; `DYLD` is the decompressed `System/Library/dyld` directory and
+  `LSS` the transplanted `libLaunchServicesSupport.dylib`. The wizard's prepare
+  step fills all four for a fresh IPSW build.
+- `PREBOOT_OS` / `PREBOOT_APP` (with `_HASH` and `_TC`) graft the cryptexes
+  under `Preboot/…/cryptex1/current`. Omit them and libignition skips the graft,
+  which is the bring-up path.
+- `DRY=1` walks and overlays without writing, to check the recipe.
 
 **Never point `OUT` at `combined_oobe_done.img`.** That image is the preserved
 OOBE-complete desktop reference and is only ever read.

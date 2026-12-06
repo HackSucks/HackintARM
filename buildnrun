@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run the vendored Build'n Run wizard from this source tree.
+# The framework lives in third_party/buildnrun; install it globally with
+#   third_party/buildnrun/install.sh
+# if you prefer a `bnr` on PATH.
+here=$(cd "$(dirname "$0")" && pwd)
+PYTHONPATH="$here/third_party/buildnrun${PYTHONPATH:+:$PYTHONPATH}" \
+	exec python3 -m buildnrun "$@"
