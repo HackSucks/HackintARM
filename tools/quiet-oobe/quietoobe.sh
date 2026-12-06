@@ -77,4 +77,18 @@ for home in /Users/*; do
 	defaults write "$sa" SkipFirstLoginOptimization -bool true 2>/dev/null
 	chown "$owner:$group" "$sa.plist" 2>/dev/null
 done
+
+# 5. One-time icon-store and Dock reset.  A carried-over Data volume can hold
+# an ISStore index whose units reference the old System inode space, or a
+# zero-length unit that makes ISStoreUnit mmap fault ("Failed to mmap file.
+# The file has zero length."), which leaves the Dock drawing generic icons or
+# '?'.  Clear the caches and the Dock layout once; IconServices and the Dock
+# rebuild them from the app bundles on the next login.
+if [ ! -f /var/db/.hackintarm-icon-store-reset ]; then
+	rm -rf /Library/Caches/com.apple.iconservices.store
+	rm -rf /private/var/folders/*/*/C/com.apple.iconservices
+	rm -f /private/var/folders/*/*/C/com.apple.dock.iconcache
+	rm -f /Users/*/Library/Preferences/com.apple.dock.plist
+	touch /var/db/.hackintarm-icon-store-reset
+fi
 exit 0
