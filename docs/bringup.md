@@ -199,6 +199,48 @@ as `/mnt/windows2/combined_oobe_done.img`.
 `oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
 command FIFO. The remaining failures are per-client:
 
+### The Finder home-folder alert: one missing firmlink target
+
+The post-login "The home folder for user nvme isn't located in the usual
+place" alert was not a bad user record or a missing directory: the Data
+volume's `/Users/nvme` existed with the right uid and home plist. The failure
+was the APFS firmlink list:
+
+```
+nx_volume_group_get_firmlinks: disk3 Found 18 firmlinks in group …
+APFSContainerVolumeGroupGetFirmlinks:4825: Unable to resolve filename: 2
+GetFirmlinks from APFS failed with error 49154
+Firmlink mapping failed, attempting to read firmlinks from file
+… invalid path returned by NSFileManager…homeDirectoryForCurrentUser: file:///Users/nvme
+```
+
+`/usr/share/firmlinks` lists 19 targets, but `System/Library/Templates/Data`
+creates only 18; `/AppleInternal` is absent on retail Data volumes. The kernel
+skips it (hence "Found 18"), while the user-client
+`APFSContainerVolumeGroupGetFirmlinks` that Finder and DesktopServices call
+fails the *entire* query with ENOENT on that one name. DesktopServices then
+falls back to the file and produces a broken `.file/id=…` URL (`mark+23` =
+`/System`), which resolves to `fnfErr`; Finder shows the home alert and cannot
+build its known-folder nodes.
+
+`mkcombined` now creates any absent Data target (mode 0755 root:wheel) and sets
+`SF_FIRMLINK` on it, so the userspace list resolves completely:
+
+```
+firmlink: set SF_FIRMLINK on 19 Data target(s) (1 created, 0 non-directory)
+```
+
+The kernel log still says "Found 18" because the System side has no
+`/AppleInternal` source; the *Data* target is what the user client resolves.
+
+### Post-login OOBE ran every boot
+
+`.AppleSetupDone` alone does not stop macOS 27's post-login OOBE. It is driven
+by the per-user `com.apple.SetupAssistant` domain: an incomplete `DidSee*`
+pane or `InitialAccountOnMac=false` makes MiniBuddy resume the flow at every
+login. `mkimage.sh` (QUIET_OOBE=1) now injects a completed plist and
+`quietoobe.sh` re-asserts it before login.
+
 ### AES transfer addresses are 36-bit (fixed)
 
 `_prepareTransfer` builds a four-word transfer descriptor per command:

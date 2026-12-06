@@ -28,8 +28,8 @@ the display path all work.
 
 The remaining work is platform services rather than boot: the SEP-backed
 D-key/UIK that activation, iCloud and the App Store need; Apple Silicon SMBIOS
-details; persisting "setup complete" so the post-login OOBE does not rerun; and
-the bare-metal port.
+details; and the bare-metal port. The home-folder/firmlink and post-login OOBE
+issues are fixed in the image builder.
 
 | Area | State |
 |---|---|
@@ -40,9 +40,9 @@ the bare-metal port.
 | Guest GPU + IOSurface drivers, WindowServer, display link | done |
 | First-boot OOBE, account creation, login keybag, `gui/501` | done |
 | Desktop reached through Lantern | done |
-| Data-side firmlink flags (Finder home/Dock) | fixed in `mkcombined`; rebuilt image under test |
+| Data-side firmlinks (Finder home/Dock) | fixed in `mkcombined` |
+| Post-login OOBE reports FINISHED and stops rerunning | fixed in `mkimage.sh`/quiet-oobe |
 | SEP-backed D-key/UIK (activation, iCloud, App Store, iMessage) | **in progress — the main wall** |
-| Post-login OOBE reports FINISHED and stops rerunning | pending |
 | Apple Silicon SMBIOS details (GenSMBIOS fork) | pending |
 | Bare-metal AArch64 | next |
 
@@ -226,18 +226,26 @@ All writes go to the overlay. The base image stays byte-identical.
   sides of every firmlink; `tools/mkcombined/cmd/inspectvol` prints volume group
   membership and feature flags.
 - **Guest logs:** the Data volume's `private/var/db/diagnostics` holds the
-  unified log. A tracev3 reader recovers the userland side; the old
-  `GetFirmlinks from APFS failed` error and Finder's
-  `homeDirectoryForCurrentUser` warning are the signals for the home/Dock bug.
+  unified log. A tracev3 reader recovers the userland side. The signals for the
+  home/Dock bug are `APFSContainerVolumeGroupGetFirmlinks: Unable to resolve
+  filename`, `GetFirmlinks from APFS failed`, Finder's `.file/id=…` `fnfErr`
+  and `homeDirectoryForCurrentUser` warning. All four must be absent.
 - **Size gates:** `ci/check-sizes.py` enforces the `lantern-service` on-disk
   budgets from `targets/<target>/budget.json`.
 
 A correct firmlink setup shows `SF_FIRMLINK (0x00800000)` on **both** the System
-and Data sides. A rebuilt image prints:
+and Data sides, and every target in `/usr/share/firmlinks` must exist on Data.
+A rebuilt image prints:
 
 ```
-firmlink: set SF_FIRMLINK on 18 Data target(s) (1 absent)
+firmlink: set SF_FIRMLINK on 19 Data target(s) (1 created, 0 non-directory)
 ```
+
+The created target is `/AppleInternal`. The kernel tolerates an absent target
+(`Found 18 firmlinks`), but `APFSContainerVolumeGroupGetFirmlinks`, the user
+client Finder and DesktopServices call, fails the whole query on the first
+unresolvable name. That produced the invalid `.file/id` URL, the home-folder
+alert and the broken known-folder nodes.
 
 ## Bare metal
 
@@ -315,7 +323,5 @@ tree.
    iMessage stop failing with `Invalid UIK/UCRT`.
 2. **SMBIOS** — a SMBIOS-only GenSMBIOS fork that emits Apple Silicon values
    matching the VMApple machine type.
-3. **Setup complete** — persist the ACM/erase-install state so the post-login
-   OOBE reports FINISHED and does not rerun.
-4. **Bare metal** — Trestle standalone, AIC-over-GIC, the PAuth path on A76,
+3. **Bare metal** — Trestle standalone, AIC-over-GIC, the PAuth path on A76,
    the lantern-service GPU guest, and big.LITTLE scheduling experiments.
