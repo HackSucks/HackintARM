@@ -374,7 +374,7 @@ PANIC_SIZE = 0x00080000            # 512 KiB
 # devices live), at the cost of the RAM above 4G: 3G at
 # 0x40000000..0x100000000 with the default MEM=3G.
 RAM_BASE = 0x40000000
-RAM_SIZE = 0xC0000000
+RAM_SIZE = 0x180000000          # 6 GiB, matches the bring-up QEMU MEM=6G
 
 # /chosen random-seed.  XNU's PE_get_random_seed() (pexpert/gen/pe_gen.c)
 # looks up this property and panics ("no random seed") if it is absent, empty,
@@ -1181,7 +1181,7 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("assistant", u32(0)),
         ("partition-style", s("macOS")),
         ("product-id", bytes.fromhex("23f17bc00dc6eab8162e14033bea91e057f61510")),
-        ("product-name", s("Apple Virtual Machine 1")),
+        ("product-name", s("HackintARM")),
         ("udid-version", u32(2)),
         ("ephemeral-data-mode", u32(0)),
         ("lockdown-certtype", u32(0)),
