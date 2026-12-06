@@ -981,7 +981,19 @@ static int load_and_jump(void)
 			up_lim -= plane;
 		}
 
-		cand = ((base + (top - base) / 2) & ~(plane - 1)) + low;
+		cand = lo_lim;
+		/*
+		 * Prefer the lowest congruent address.  XNU is handed
+		 * [physBase, physBase + boot_args.memSize), and Gatehouse sets
+		 * memSize to the RAM above the window -- so a window near the
+		 * bottom of RAM reports (hw.memsize) and manages nearly all of
+		 * it.  iBoot lands in the middle of RAM on real hardware, but
+		 * nothing here depends on that, and a middle window halves the
+		 * memory the kernel sees (About This Mac, and the jetsam limits
+		 * that follow from it).  The candidate is still congruent to
+		 * the link base modulo the L2 block, which is the real
+		 * constraint.
+		 */
 		if (cand < lo_lim)
 			cand = lo_lim;
 		if (cand > up_lim)

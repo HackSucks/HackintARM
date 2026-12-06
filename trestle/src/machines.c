@@ -39,7 +39,7 @@ static const trestle_machine_identity g_identity = {
     // states the volume it was told to boot.  Without it IOKitBSDInit never
     // matches the media and the boot stops in the picker.
     .boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A",
-    .product_name = "Apple Virtual Machine 1",
+    .product_name = "HackintARM",
     .unique_model = "VMA2MACOSAP",
     .fdr_product_type = "VirtualMac2,1",
 };
