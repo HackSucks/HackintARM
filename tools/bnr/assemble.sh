@@ -73,6 +73,11 @@ cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt
 cp kernel/kernelcache.release.vma2.kc build/esp/gatehouse/kernel
 python3 tools/patch_kernel.py mrs
+# Gatehouse injects every \gatehouse\*.kext as a kernel external component.
+for k in kexts/*.kext; do
+	[ -e "$k" ] || continue
+	cp "$k" build/esp/gatehouse/
+done
 if [ -s "$WORK/trustcache.done" ]; then
 	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
 else

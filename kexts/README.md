@@ -85,3 +85,33 @@ The post-login keystore still returns `kIOReturnNotFound` for selector 17:
 the user keybag itself is absent.  The XART-backed keybag is volatile in this
 emulation, so it has to be created and persisted on the Data volume through the
 software path (the next step); the kext cannot invent the user's passcode.
+## HackintARMFixup (general fixup kext)
+
+`kexts/HackintARMFixup/` is the project's general fixup kext. It is
+**self-contained**, not a Lilu plugin:
+
+- Gatehouse already injects kexts and there is no Lilu load path on arm64
+  VMApple yet. Porting Lilu's kernel + userspace patchers to macOS 27 with PAC
+  and 16K pages is a project of its own.
+- A small named-fixup registry in `HackintARMFixup.c` can grow one macOS fix at
+  a time without that dependency:
+  - `about` — About This Mac identity (model/chip/memory). The ADT
+    (`/product`, `/chosen`) is the natural source; the kernel-side
+    `AppleSystemInfo` strings can be patched here.
+  - `oobe` — the one-time Setup Assistant completion. The state is userspace,
+    so the marker is written after the first full OOBE (quietoobe) and later
+    boots skip; this is the kernel-side enforcement point.
+- If a userspace page patch (RestrictEvents-style `AppleSystemInfo` /
+  `AboutExtension`) becomes necessary, a Lilu-like `UserPatcher` can be added
+  behind the same registry. Building Lilu itself for macOS 27 remains an option
+  but is not required for the self-contained fixes.
+
+Build it with the cctools linker (the same one TrestleSEP uses):
+
+```sh
+LD=/path/to/cctools/bin/aarch64-apple-darwin-ld ./kexts/HackintARMFixup/build.sh
+```
+
+`ld64.lld` does not implement `-kext` or the arm64e `__ptrauth` start/stop
+relocations, so it cannot link this kext. Once built, `kexts/*.kext` is staged
+into `\gatehouse` on the ESP and injected by Gatehouse.
