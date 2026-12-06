@@ -28,7 +28,7 @@ MODEL_SRCS := src/boot.c src/adt.c src/machines.c src/platform.c \
               src/platform_nodes.c src/nvram.c src/rtc.c src/pmgr.c \
               src/panic.c src/aprr.c src/pcie.c src/pauth.c
 
-.PHONY: all clean test
+.PHONY: all clean test coff
 all: $(LIB)
 
 $(LIB): $(OBJS)
@@ -38,6 +38,27 @@ $(LIB): $(OBJS)
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# The COFF build: the same sources compiled for aarch64-unknown-windows, which
+# is what the UEFI boot image (a PE/COFF application) links.  This is the
+# "standalone library" Gatehouse can consume; linking trestle_main into
+# Gatehouse in place of the Python ADT generator is the remaining step (the two
+# trees differ, see tools/adt_diff.py).
+COFF_LIB    := libtrestle-coff.a
+COFF_CFLAGS := --target=aarch64-unknown-windows -ffreestanding \
+               -fno-stack-protector -fno-builtin -mno-red-zone -O2 -g \
+               -Wall -Wextra -Wno-unused-parameter -Iinclude \
+               -ffunction-sections -fdata-sections -march=armv8-a+pauth
+
+coff: $(COFF_LIB)
+
+$(COFF_LIB): $(SRCS) $(HDRS)
+	@mkdir -p build/coff
+	@for f in $(SRCS); do \
+		$(CC) $(COFF_CFLAGS) -c $$f -o build/coff/$$(basename $$f .c).o || exit 1; \
+	done
+	$(AR) rcs $@ build/coff/*.o
+	@echo "built $@ (COFF, for the UEFI boot image)"
 
 # Host-side model tests.  The device models, the tree builder and the machine
 # descriptions are freestanding but link against the host libc without pulling
@@ -65,3 +86,4 @@ tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS)
 
 clean:
 	rm -f $(OBJS) $(LIB) tests/nvram_test tests/adt_test tests/pauth_test
+	rm -rf build/coff $(COFF_LIB)
