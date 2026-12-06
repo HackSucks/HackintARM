@@ -73,11 +73,17 @@ cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt
 cp kernel/kernelcache.release.vma2.kc build/esp/gatehouse/kernel
 python3 tools/patch_kernel.py mrs
-# Gatehouse injects every \gatehouse\*.kext as a kernel external component.
-for k in kexts/*.kext; do
-	[ -e "$k" ] || continue
-	cp "$k" build/esp/gatehouse/
-done
+# Gatehouse appends the single kext in \gatehouse to the kernel collection.
+# The collection's Mach-O header has room for exactly one LC_FILESET_ENTRY
+# (Gatehouse src/kext.c: ~136 bytes of load-command slack), so there is one
+# injected kext: HackintARMFixup, which carries the SEP/XART software-seed
+# fixup (formerly the standalone TrestleSEP probe) plus the general fixups.
+kex=kexts/HackintARMFixup.kext
+if [ ! -s "$kex" ]; then
+	other=$(ls kexts/*.kext 2>/dev/null | head -1)
+	[ -n "$other" ] && kex=$other
+fi
+[ -s "$kex" ] && cp "$kex" build/esp/gatehouse/
 if [ -s "$WORK/trustcache.done" ]; then
 	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
 else

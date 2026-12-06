@@ -99,7 +99,32 @@ fixup_oobe(iolog_fn log)
 	log("HackintARMFixup: oobe (one-time completion marker)\n");
 }
 
+#ifdef XART_CALLED
+/*
+ * SEP/XART: this machine emulates the AES/XART registers but has no SEP key
+ * backend, so the XART path cannot create or load the d-key.  AppleKeyStore
+ * caches the safe_xart_is_supported() decision in a byte pair (.called,
+ * .answer); pre-seed it with "not supported" so the keystore takes its
+ * software-seed path (the AppleVPKeyStore seeds) instead.  This is the
+ * TrestleSEP probe's fixup, carried here because Gatehouse's kernel-collection
+ * header budget fits exactly one injected kext (see Gatehouse src/kext.c).
+ */
+static void
+fixup_xart(iolog_fn log)
+{
+	volatile u8 *called = (volatile u8 *)(unsigned long long)XART_CALLED;
+	volatile u8 *answer = (volatile u8 *)(unsigned long long)XART_ANSWER;
+
+	*called = 1;
+	*answer = 0;
+	log("HackintARMFixup: xart (AppleKeyStore forced to software seed)\n");
+}
+#endif
+
 static struct fixup g_fixups[] = {
+#ifdef XART_CALLED
+	{ "xart",  fixup_xart  },
+#endif
 	{ "about", fixup_about },
 	{ "oobe",  fixup_oobe  },
 };

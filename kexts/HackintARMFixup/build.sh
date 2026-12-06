@@ -35,7 +35,10 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Sample _IOLog from the com.apple.kernel fileset slice.
+# Sample _IOLog (the console path) from the com.apple.kernel fileset slice, and
+# AppleKeyStore's cached safe_xart_is_supported() decision from the
+# AppleVPKeyStore slice.  These are addresses in the target collection, not a
+# link placement: the kext materialises them with movz/movk.
 SYMS="$(python3 - "$KC" <<'PY'
 import struct, sys
 buf = open(sys.argv[1], 'rb').read()
@@ -81,12 +84,22 @@ if kfo is None:
 iolog = find(kfo, {b'_IOLog'}).get(b'_IOLog')
 if iolog is None:
     sys.exit('_IOLog not found in the kernel slice')
+akfo = slices.get(b'com.apple.driver.AppleVPKeyStore')
+x = find(akfo, {b'_safe_xart_is_supported.called',
+                b'_safe_xart_is_supported.answer'}) if akfo else {}
 print('IOLOG_ADDR=0x%x' % iolog)
+print('XART_CALLED=0x%x' % x.get(b'_safe_xart_is_supported.called', 0))
+print('XART_ANSWER=0x%x' % x.get(b'_safe_xart_is_supported.answer', 0))
 PY
 )"
 eval "$SYMS"
 
 DEFS=(-DIOLOG_ADDR="$IOLOG_ADDR")
+XART_NOTE="off"
+if [[ "$XART_CALLED" != "0x0" && "$XART_ANSWER" != "0x0" ]]; then
+	DEFS+=(-DXART_CALLED="$XART_CALLED" -DXART_ANSWER="$XART_ANSWER")
+	XART_NOTE="$XART_CALLED/$XART_ANSWER"
+fi
 SEGADDR="${SEG1ADDR:-0xfffffe000bdac000}"
 
 "$CC" -target arm64e-apple-macos27 -ffreestanding -fno-stack-protector \
@@ -95,4 +108,4 @@ SEGADDR="${SEG1ADDR:-0xfffffe000bdac000}"
 "$LD" -kext -arch arm64e -platform_version macos 27.0 27.0 \
 	-seg1addr "$SEGADDR" -o "$OUT" "$TMP/HackintARMFixup.o"
 
-echo "built $OUT (IOLog=$IOLOG_ADDR, link base=$SEGADDR)"
+echo "built $OUT (IOLog=$IOLOG_ADDR, xart=$XART_NOTE, link base=$SEGADDR)"
