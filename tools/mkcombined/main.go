@@ -449,7 +449,7 @@ const sfFirmlink uint32 = 0x00800000
 // source of truth.  The installer sets the flag on both ends, but a Data
 // volume built from the installer template, or carried over from an image an
 // older writer made, only has it on the System side.
-func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
+func markDataFirmlinkTargets(w *walker, root, data *apfswrite.Entry) {
 	f, err := w.vol.Open("usr/share/firmlinks")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "firmlink: cannot read /usr/share/firmlinks: %v\n", err)
@@ -461,7 +461,7 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		fmt.Fprintf(os.Stderr, "firmlink: cannot read /usr/share/firmlinks: %v\n", err)
 		return
 	}
-	marked, created, missing := 0, 0, 0
+	marked, created, srcCreated, missing := 0, 0, 0, 0
 	for _, line := range strings.Split(string(buf), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -476,7 +476,33 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		if len(fields) != 2 {
 			continue
 		}
+		source := strings.TrimPrefix(strings.TrimSpace(fields[0]), "/")
 		target := strings.TrimPrefix(strings.TrimSpace(fields[1]), "/")
+
+		// The Apple root image does not carry every System-side source even
+		// though /usr/share/firmlinks lists it (retail leaves /AppleInternal
+		// absent).  The kernel skips an unresolvable source ("Found 18"), but
+		// the user client resolves both ends and fails the whole query on the
+		// first missing name.  Create the source with the firmlink EA, whose
+		// value is the Data-relative target.
+		if findEntry(root, source) == nil {
+			se := ensureDir(root, strings.Split(source, "/")...)
+			se.Mode = os.ModeDir | 0755
+			se.ModeExplicit = true
+			se.UID, se.GID = 0, 0
+			if se.Xattrs == nil {
+				se.Xattrs = map[string][]byte{}
+			}
+			se.Xattrs["com.apple.fs.firmlink"] = append([]byte(target), 0)
+			var sf uint32
+			if se.BSDFlags != nil {
+				sf = *se.BSDFlags
+			}
+			sf |= sfFirmlink
+			se.BSDFlags = &sf
+			srcCreated++
+		}
+
 		e := findEntry(data, target)
 		if e == nil {
 			// The installer does not create every target in
@@ -505,7 +531,7 @@ func markDataFirmlinkTargets(w *walker, data *apfswrite.Entry) {
 		e.BSDFlags = &flags
 		marked++
 	}
-	fmt.Fprintf(os.Stderr, "firmlink: set SF_FIRMLINK on %d Data target(s) (%d created, %d non-directory)\n", marked, created, missing)
+	fmt.Fprintf(os.Stderr, "firmlink: %d sources created, %d Data targets marked (%d created, %d non-directory)\n", srcCreated, marked, created, missing)
 }
 
 // overlayTree merges src into dst, the way a grafted cryptex overlays the
@@ -934,7 +960,7 @@ func main() {
 		must(installHostFile(dataVolume, dst, src))
 		fmt.Fprintf(os.Stderr, "injected %s at Data:%s\n", src, dst)
 	}
-	markDataFirmlinkTargets(w, dataVolume)
+	markDataFirmlinkTargets(w, root, dataVolume)
 
 	specs := []apfswrite.VolumeSpec{}
 	if *noExtra {
