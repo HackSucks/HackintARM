@@ -8,15 +8,24 @@ machine model or Apple's hypervisor: Gatehouse/Trestle run at EL2, XNU runs at
 EL1, and Lantern translates the VMApple paravirtual GPU to Vulkan on a real GPU.
 The same design is the path to bare metal.
 
+![macOS 27 desktop with About This Mac](docs/desktop.png)
+
+*macOS 27 "Golden Gate" running on a non-Apple x86-64 host: Finder, the real
+app icons and About This Mac, drawn through Lantern (reims-vgpu on Vulkan) on
+QEMU `virt`. About This Mac still reports the VMApple placeholders ("Apple
+Virtual Machine 1", Chip Unknown, 2.92 GB); `HackintARMFixup` is the kext that
+will replace them with the host's real CPU/GPU/RAM. The three `?` Dock icons
+are the AppOS cryptex apps (Safari/Games/iPhone Mirroring); with the AppOS
+cryptex overlaid (or on a real Mac) they show their icons.*
+
 ![macOS Setup Assistant running under HackintARM](docs/oobe.png)
 
-*The macOS 27 Setup Assistant, drawn through Lantern (reims-vgpu on Vulkan) on
-QEMU `virt`.*
+*The first-boot Setup Assistant, also through Lantern.*
 
 ![macOS login screen after the first-boot OOBE](docs/login.png)
 
-*The login screen after OOBE. The `nvme` account is created on the Data volume
-and survives reboots.*
+*The login screen after OOBE. The `nvme` account lives on the Data volume and
+survives reboots.*
 
 ## Where it stands
 
