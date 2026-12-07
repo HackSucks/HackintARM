@@ -22,6 +22,9 @@ macos-sdl = ["reims-vgpu/macos-sdl"]
 # `VulkanPlatform` in place of `MetalPlatform`. Off by default: the Metal platform is the product.
 # `cargo xtask dist --platform vulkan` builds the dist tree with it.
 vulkan = ["reims-vgpu/vulkan"]
+# Build the Linux library without compiling or linking SDL3 (the window crate's
+# library): a headless service that scans out through KMS never opens a window.
+sdl-no-link = ["reims-vgpu/sdl-no-link"]
 
 [dependencies]
 reims-vgpu.workspace = true

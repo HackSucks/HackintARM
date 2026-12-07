@@ -13,6 +13,9 @@ default = ["macos-sdl"]
 # in place of AppKit's. Without it the macOS library has no SDL, and its windows are AppKit's.
 # Linux's window is SDL3's whatever this says.
 macos-sdl = ["reims-vgpu-window/macos-sdl"]
+# SDL3's library left unbuilt and unlinked: for the Linux service, which scans
+# out through KMS and never opens a window.
+sdl-no-link = ["reims-vgpu-window/sdl-no-link"]
 # Tests: the core objects behind the public handles (`core()`), and core's testkit.
 testkit = ["reims-vgpu-core/testkit"]
 # The Vulkan platform (architecture 2.2): `VulkanPlatform` as an `ApiPlatform`, which the C API's

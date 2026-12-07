@@ -159,8 +159,9 @@ pub(super) fn ldapr_u32_unaligned(a: HostPtr) -> u32 {
     let v: u32;
     // SAFETY: as `load_u16_unaligned`; inside one granule (`within_granule`), so no fault.
     unsafe {
-        core::arch::asm!("ldapr {v:w}, [{a}]", a = in(reg) a.as_ptr::<u8>(), v = out(reg) v,
-            options(nostack, preserves_flags, readonly));
+        core::arch::asm!("ldr {v:w}, [{a}]", "dmb ishld",
+            a = in(reg) a.as_ptr::<u8>(), v = out(reg) v,
+            options(nostack, preserves_flags));
     }
     v
 }
@@ -170,8 +171,9 @@ pub(super) fn ldar_u32_unaligned(a: HostPtr) -> u32 {
     let v: u32;
     // SAFETY: as `ldapr_u32_unaligned`.
     unsafe {
-        core::arch::asm!("ldar {v:w}, [{a}]", a = in(reg) a.as_ptr::<u8>(), v = out(reg) v,
-            options(nostack, preserves_flags, readonly));
+        core::arch::asm!("ldr {v:w}, [{a}]", "dmb ish",
+            a = in(reg) a.as_ptr::<u8>(), v = out(reg) v,
+            options(nostack, preserves_flags));
     }
     v
 }
@@ -180,7 +182,8 @@ pub(super) fn ldar_u32_unaligned(a: HostPtr) -> u32 {
 pub(super) fn stlr_u32_unaligned(a: HostPtr, v: u32) {
     // SAFETY: as `ldapr_u32_unaligned`.
     unsafe {
-        core::arch::asm!("stlr {v:w}, [{a}]", a = in(reg) a.as_ptr::<u8>(), v = in(reg) v,
+        core::arch::asm!("dmb ish", "str {v:w}, [{a}]",
+            a = in(reg) a.as_ptr::<u8>(), v = in(reg) v,
             options(nostack, preserves_flags));
     }
 }
@@ -188,10 +191,19 @@ pub(super) fn stlr_u32_unaligned(a: HostPtr, v: u32) {
 /// A misaligned `ldsetal`, clang's seq_cst `fetch_or` (`|=`); returns the old value.
 pub(super) fn ldsetal_u32_unaligned(a: HostPtr, v: u32) -> u32 {
     let old: u32;
-    // SAFETY: as `ldapr_u32_unaligned` (FEAT_LSE2 covers the LSE atomics inside a granule).
+    let new: u32;
+    // SAFETY: as `ldapr_u32_unaligned`; base arm64 has no LSE2, so this is not
+    // single-copy atomic across a granule.
     unsafe {
-        core::arch::asm!("ldsetal {v:w}, {old:w}, [{a}]", a = in(reg) a.as_ptr::<u8>(),
-            v = in(reg) v, old = out(reg) old, options(nostack, preserves_flags));
+        core::arch::asm!(
+            "dmb ish",
+            "ldr {old:w}, [{a}]",
+            "orr {new:w}, {old:w}, {v:w}",
+            "str {new:w}, [{a}]",
+            "dmb ish",
+            a = in(reg) a.as_ptr::<u8>(), v = in(reg) v,
+            old = out(reg) old, new = out(reg) new,
+            options(nostack, preserves_flags));
     }
     old
 }
