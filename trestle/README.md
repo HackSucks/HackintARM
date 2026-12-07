@@ -30,13 +30,15 @@ Trestle is:
 | Early platform devices (RTC, power manager, panic log, CTRR) | done, host-tested |
 | Machine descriptions (QEMU virt, the AVP) | done |
 | EL2 trap layer (MMIO routing to device models) | done in Gatehouse (`src/el2.S`, `lib.c`, `stage2.c`, `lantern.c`); this library's version is in progress |
-| Trestle on the boot path | done — Gatehouse builds Trestle's device tree and installs and runs its EL2 layer today; linking `trestle_main` into Gatehouse is the remaining refactor |
+| Bring-up tree parity with `gatehouse/dt/build_adt.py` | done — `make adt-diff` reports 45 nodes in agreement |
+| Trestle on the boot path | Gatehouse installs and runs its EL2 layer today; the tree it hands XNU is still the ESP's `gatehouse.adt` built by `dt/build_adt.py`. Linking `trestle_main` in place of that file is the remaining step |
 
 ## Build
 
 ```sh
 make            # libtrestle.a (aarch64-none-elf)
 make test       # host-side model tests
+make adt-diff   # cross-check the bring-up tree against dt/build_adt.py's
 ```
 
 The same sources also build for the UEFI boot image. Gatehouse is a
@@ -46,17 +48,19 @@ that needed changing for it is that `u64`/`s64`/`usize` are fixed-width rather
 than `long`, which LLP64 and LP64 disagree about.
 
 ```sh
-clang --target=aarch64-unknown-windows ... -c src/*.c
-llvm-ar rcs libtrestle-coff.a *.o
+make coff       # libtrestle-coff.a, the static library Gatehouse links
 ```
 
 `make test` builds both machine descriptions' trees and checks the properties
-the boot path depends on. It can also write the bring-up tree out so
-`../tools/adt_diff.py` can compare it, node for node, with the one
-Gatehouse's `dt/build_adt.py` generates:
+the boot path depends on. `make adt-diff` writes the bring-up tree out and has
+`../tools/adt_diff.py` compare it, node for node and property for property,
+with the one `gatehouse/dt/build_adt.py` generates for the same machine
+(`--cpus 6 --lantern --gsrp syscfg`). The two have to agree, or the port would
+boot differently depending on which one produced the tree:
 
 ```sh
-tests/adt_test /tmp/trestle.adt
+make adt-diff
+./tests/adt_test /tmp/trestle.adt
 ../tools/adt_diff.py ../build/gatehouse.adt /tmp/trestle.adt
 ```
 
