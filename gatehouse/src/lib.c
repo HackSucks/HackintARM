@@ -1036,7 +1036,6 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 /* xART host state: the guest's persisted keystore seeds (see gh.h).    */
 
 static u8 *g_xart_pa;
-static u64 g_xart_kva_base;	/* kva(pa) = pa + g_xart_kva_base */
 
 
 #define XART_MAGIC(p)  (*(volatile u64 *)((p) + 0x00))
@@ -1045,23 +1044,15 @@ static u64 g_xart_kva_base;	/* kva(pa) = pa + g_xart_kva_base */
 #define XART_DATA(p, i) ((p) + GH_XART_HDR + (u64)(i) * GH_XART_PART_MAX)
 
 void
-gh_xart_state_init(u64 pa, u64 kva_base, u64 ret_gadget)
+gh_xart_state_init(u64 pa)
 {
-	volatile u64 *fake, *vt;
-
 	g_xart_pa = (u8 *)pa;
-	g_xart_kva_base = kva_base;
-	/*
-	 * load()/save() call ean() and then retain/release the object it
-	 * returns.  Point that at a static fake whose vtable entries are a bare
-	 * `ret` (ret_gadget); the object is only read, never used.  The seed
-	 * data and magic are left alone: the co-located service seeds them from
-	 * durable storage before the guest reaches the keystore.
-	 */
 	/*
 	 * Stamp an empty window so the co-located service can find it by its
 	 * magic and seed it from durable storage; do not clobber a window the
-	 * service has already filled this boot.
+	 * service has already filled this boot.  load()/save() use the object
+	 * ean() returns only for a retain/release that is guarded by a null
+	 * check, so ean() returns NULL and needs no PAC-signed vtable.
 	 */
 	if (XART_MAGIC(g_xart_pa) != GH_XART_MAGIC) {
 		XART_DIRTY(g_xart_pa) = 0;
@@ -1069,11 +1060,6 @@ gh_xart_state_init(u64 pa, u64 kva_base, u64 ret_gadget)
 		XART_LEN(g_xart_pa, 1) = 0;
 		XART_MAGIC(g_xart_pa) = GH_XART_MAGIC;
 	}
-	fake = (volatile u64 *)(g_xart_pa + GH_XART_FAKE);
-	vt = (volatile u64 *)(g_xart_pa + GH_XART_FAKE_VT);
-	fake[0] = (u64)(g_xart_pa + GH_XART_FAKE_VT) + g_xart_kva_base;
-	vt[4] = ret_gadget;	/* vtable + 0x20: retain */
-	vt[5] = ret_gadget;	/* vtable + 0x28: release */
 }
 
 /* "xrtC" = workspace partition 0, "xrtP" = persistent partition 1. */
@@ -1104,7 +1090,7 @@ gh_xart_hvc(u32 op, u64 *regs)
 		return;
 	}
 	if (op == 0) {			/* ean() -> fake object */
-		regs[0] = (u64)(st + GH_XART_FAKE) + g_xart_kva_base;
+		regs[0] = 0;			/* ean(): NULL, retain/release are guarded */
 		return;
 	}
 	for (i = 1; i <= 3; i++) {
@@ -1136,6 +1122,27 @@ gh_xart_hvc(u32 op, u64 *regs)
 	if (op == 1) {			/* eanGetSize(tag) */
 		regs[0] = (XART_MAGIC(st) == GH_XART_MAGIC)
 		    ? XART_LEN(st, part) : 0;
+		return;
+	}
+	if (op == 4) {			/* eanSwap(a, b): commit.  Swap the two
+					 * partitions so the freshly written one
+					 * becomes the persistent "xrtP". */
+		u32 a = part;
+		u32 b = 1u - a;
+		u64 la = XART_LEN(st, a), lb = XART_LEN(st, b);
+		u8 *da = XART_DATA(st, a), *db = XART_DATA(st, b);
+		u32 k;
+
+		for (k = 0; k < GH_XART_PART_MAX; k++) {
+			u8 t = da[k];
+
+			da[k] = db[k];
+			db[k] = t;
+		}
+		XART_LEN(st, a) = lb;
+		XART_LEN(st, b) = la;
+		XART_DIRTY(st) = 1;
+		regs[0] = 0;
 		return;
 	}
 	if (bi < 0 || gh_guest_pa(bufva, &pa) != 0) {
@@ -1174,8 +1181,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 
-		if ((imm & 0xfffcu) == GH_XART_HVC) {
-			gh_xart_hvc(imm & 3u, regs);
+		if ((imm & 0xfff8u) == GH_XART_HVC) {
+			gh_xart_hvc(imm & 7u, regs);
 			/* HVC's preferred return address is the next insn. */
 			return elr;
 		}

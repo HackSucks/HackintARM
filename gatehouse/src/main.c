@@ -1057,8 +1057,7 @@ static int load_and_jump(void)
 	if (gh_lantern_mailbox_init(img + mb_off) != 0)
 		return -1;
 #endif
-	gh_xart_state_init(img + xa_off, m.link_base - img,
-	    GH_EANGETSIZE_VA + 4);
+	gh_xart_state_init(img + xa_off);
 	if (rd_len) {
 		gh_memcpy((u8 *)img + rd_off, rd_payload, rd_len);
 		gh_loghex("ramdisk         : ", img + rd_off);

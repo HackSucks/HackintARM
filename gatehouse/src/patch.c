@@ -1389,6 +1389,7 @@ static int patch_xart_host(u8 *img, u64 span, const gh_macho *m)
 		{ GH_EANGETSIZE_VA, GH_XART_HVC | 1u },	/* eanGetSize() */
 		{ GH_EANREAD_VA,    GH_XART_HVC | 2u },	/* eanRead()    */
 		{ GH_EANWRITE_VA,   GH_XART_HVC | 3u },	/* eanWrite()   */
+		{ GH_EANSWAP_VA,    GH_XART_HVC | 4u },	/* eanSwap()    */
 	};
 	u64 delta = kc_link_delta(m);
 	int i, n = 0;

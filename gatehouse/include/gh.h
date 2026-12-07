@@ -190,8 +190,6 @@ void gh_lantern_deliver_irqs(void);
 #define GH_XART_MAGIC       0x3130545354524158ull  /* "XARTST01" */
 #define GH_XART_HDR         0x20u
 #define GH_XART_PART_MAX    0x23000u
-#define GH_XART_FAKE        0x46020u
-#define GH_XART_FAKE_VT     (GH_XART_FAKE + 8u)
 #define GH_XART_STATE_SIZE  0x48000ull
 #define GH_XART_HVC         0x4f00u
 /* EAN entry points in the kernel collection (KC 12377.121.6). */
@@ -199,7 +197,8 @@ void gh_lantern_deliver_irqs(void);
 #define GH_EANGETSIZE_VA    0xfffffe0008a7b33cull  /* AppleNVMeEAN::eanGetSize */
 #define GH_EANREAD_VA       0xfffffe0008a7b758ull  /* AppleNVMeEAN::eanRead */
 #define GH_EANWRITE_VA      0xfffffe0008a7b234ull  /* AppleNVMeEAN::eanWrite */
-void gh_xart_state_init(u64 pa, u64 kva_base, u64 ret_gadget);
+#define GH_EANSWAP_VA       0xfffffe0008a7bd2cull  /* AppleNVMeEAN::eanSwap */
+void gh_xart_state_init(u64 pa);
 
 /* macho.c */
 #define GH_MAX_SEGS 32
