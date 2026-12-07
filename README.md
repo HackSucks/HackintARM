@@ -10,13 +10,16 @@ The same design is the path to bare metal.
 
 ![macOS 27 desktop with About This Mac](docs/desktop.png)
 
-*macOS 27 "Golden Gate" running on a non-Apple x86-64 host: Finder, the real
-app icons and About This Mac, drawn through Lantern (reims-vgpu on Vulkan) on
-QEMU `virt`. About This Mac still reports the VMApple placeholders ("Apple
-Virtual Machine 1", Chip Unknown, 2.92 GB); `HackintARMFixup` is the kext that
-will replace them with the host's real CPU/GPU/RAM. The three `?` Dock icons
-are the AppOS cryptex apps (Safari/Games/iPhone Mirroring); with the AppOS
-cryptex overlaid (or on a real Mac) they show their icons.*
+*macOS 27 "Golden Gate" on a non-Apple x86-64 host: Finder, the real app icons,
+the restored wallpaper and About This Mac, all drawn through Lantern
+(reims-vgpu on Vulkan) on QEMU `virt` with no Apple machine model and no
+Apple hypervisor. `HackintARMFixup` renamed the machine to **HackintARM**, and
+Gatehouse now places the kernel window at the bottom of RAM so `hw.memsize`
+reports 5.80 GB of the 6 GiB (it previously reported the upper half, 2.92 GB,
+which also starved `WallpaperAgent` into a black desktop). The Chip and Serial
+lines are still VMApple placeholders that the SMBIOS fork will fill. The `?`
+Dock icons are AppOS cryptex apps whose icon cache has not been rebuilt; Safari
+and the others are present and launch.*
 
 ![macOS Setup Assistant running under HackintARM](docs/oobe.png)
 
@@ -49,6 +52,7 @@ issues are fixed in the image builder.
 | Guest GPU + IOSurface drivers, WindowServer, display link | done |
 | First-boot OOBE, account creation, login keybag, `gui/501` | done |
 | Desktop reached through Lantern | done |
+| Machine identity (`product-name`) and full `hw.memsize` | done in Gatehouse + `HackintARMFixup` |
 | Data-side firmlinks (Finder home/Dock) | fixed in `mkcombined` |
 | Post-login OOBE reports FINISHED and stops rerunning | fixed in `mkimage.sh`/quiet-oobe |
 | SEP-backed D-key/UIK (activation, iCloud, App Store, iMessage) | **in progress — the main wall** |
