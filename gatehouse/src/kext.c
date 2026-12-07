@@ -69,6 +69,15 @@
 #define GH_KMOD_INFO_SIZE        200
 /* arm64e type discriminator for kern_return_t (kmod_info_t *, void *). */
 #define GH_KMOD_FN_DISC          0xe4fe
+/*
+ * Chained-rebase cacheLevel selects the base pointer a target is measured
+ * from (dyld_kernel_fixups.h: slidValue = basePointers[cacheLevel] + target).
+ * pexpert/gen/kcformat.c maps primary_kc_index 0 / pageable 1 / auxiliary 3,
+ * and arm_auxkc_init hands kernel_collection_slide the per-kind bases.  An
+ * AuxKC pointer must therefore name level 3 (the AuxKC base), not 0 (the boot
+ * KC base); otherwise every target is off by the two bases' difference.
+ */
+#define GH_KC_LEVEL_AUX          3
 
 /* One kext under injection. */
 struct kext_seg {
@@ -784,7 +793,8 @@ static int convert_kext_fixups(u8 *region, u64 region_start, u64 total,
 					gh_loghex("kext: target too large ", target8);
 					return -1;
 				}
-				base = target8 | ((u64)div << 32) | ((u64)ad << 48) |
+				base = target8 | ((u64)GH_KC_LEVEL_AUX << 30) |
+				    ((u64)div << 32) | ((u64)ad << 48) |
 				    ((u64)key << 49) | ((u64)auth << 63);
 
 				region_off = (k->file_off - region_start) + loc;
@@ -926,6 +936,7 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 {
 	struct kext_info *ki = g_kext;
 	u64 start_off, total, new_size, blob_off, blob_size;
+	u64 kmod_off = 0;
 	u64 region_va;
 	u32 page_count, i;
 	u64 linkedit_off, linkedit_size, linkedit_end;
@@ -1072,25 +1083,37 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 	}
 
 	/*
-	 * The kext image is now in an RX region, but XNU writes kmod_info when
-	 * it registers the kext (load tag, name, version, references).  Keep a
-	 * writable copy in the __LINKEDIT slack (mapped RWNX) and point
-	 * _PrelinkKmodInfo at it.  Its start/stop pointers need their own
-	 * chained-fixup entry so kernel_collection_slide signs them.
+	 * XNU writes kmod_info while registering the kexts
+	 * (OSKext::readPrelinkedExtensions sets kmod_info->address/size).
+	 * arm_vm_auxkc_init() maps the collection's low segment RWNX and
+	 * everything from the lowest read-only segment up read-only, so the
+	 * copy lives in the shell's writable __TEXT (vmaddr 0, whose head is
+	 * the mach header).  The per-kmod chained-fixup records must stay in
+	 * __LINKEDIT, after the region blob, because their offsets are
+	 * relative to the starts_in_image header there.  The kmod_info
+	 * start/stop pointers need fixup records of their own so
+	 * kernel_collection_slide signs them.
 	 */
 	{
-		u64 copy_off = align_up(blob_off + blob_size, 16);
-		u64 page_off = blob_off & ~(GH_PAGE - 1);
+		const u8 *ktext = seg_find(img, m->filesize, "__TEXT");
+		u64 text_end = ktext ? ld64(ktext + 40) + ld64(ktext + 48) : 0;
+		u64 kstride = align_up(GH_KMOD_INFO_SIZE, 16);
+		/* At the top of __TEXT, above where the LC_FILESET_ENTRY commands
+		 * (added after this) are packed; taking the header's slack for the
+		 * kmod_info copies avoids rewriting the load commands. */
+		u64 copy_off = (text_end - (u64)n * kstride) & ~(u64)15;
+		u64 seg_off = align_up(blob_off + blob_size, 8);
+
+		kmod_off = copy_off;
 
 		for (i = 0; i < n; i++) {
 			const u8 *src = ki[i].data + ki[i].kmod_off;
-			u64 sv, tv;
+			u64 sv, tv, page_off;
 			u32 a, d, ad, key;
 			u32 sslot, sd;
-			u64 so;
 
-			if (copy_off + GH_KMOD_INFO_SIZE > linkedit_end) {
-				gh_log("kext: kmod copy past __LINKEDIT\n");
+			if (copy_off + GH_KMOD_INFO_SIZE > text_end) {
+				gh_log("kext: kmod copy past __TEXT\n");
 				return -1;
 			}
 			gh_memcpy(img + copy_off, src, GH_KMOD_INFO_SIZE);
@@ -1108,6 +1131,7 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 			    (ki[i].file_off +
 			    (a ? (sv & 0xffffffffULL) :
 			    (sv & ((1ULL << 43) - 1)))) |
+			    ((u64)GH_KC_LEVEL_AUX << 30) |
 			    ((u64)d << 32) | ((u64)ad << 48) |
 			    ((u64)key << 49) | ((u64)a << 63) |
 			    (2ULL << 51));
@@ -1124,6 +1148,7 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 			    (ki[i].file_off +
 			    (a ? (tv & 0xffffffffULL) :
 			    (tv & ((1ULL << 43) - 1)))) |
+			    ((u64)GH_KC_LEVEL_AUX << 30) |
 			    ((u64)d << 32) | ((u64)ad << 48) |
 			    ((u64)key << 49) | ((u64)a << 63));
 
@@ -1138,12 +1163,13 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 				gh_log("kext: no free fixup slot for kmod\n");
 				return -1;
 			}
-			so = align_up(copy_off + GH_KMOD_INFO_SIZE, 8);
-			if (so + 24 > linkedit_end) {
+			if (seg_off + 24 > linkedit_end) {
+				gh_log("kext: kmod fixup past __LINKEDIT\n");
 				return -1;
 			}
+			page_off = copy_off & ~(GH_PAGE - 1);
 			{
-				u8 *sb = img + so;
+				u8 *sb = img + seg_off;
 
 				st32(sb + 0, 24);
 				st16(sb + 4, (u16)GH_PAGE);
@@ -1154,9 +1180,10 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 				st16(sb + 22,
 				    (u16)((copy_off - page_off) + 180));
 				st32(starts + 4 + 4 * sslot,
-				    (u32)(so - (u64)(starts - img)));
+				    (u32)(seg_off - (u64)(starts - img)));
 			}
-			copy_off = align_up(copy_off + GH_KMOD_INFO_SIZE, 16);
+			copy_off += kstride;
+			seg_off = align_up(seg_off + 24, 8);
 		}
 	}
 
@@ -1173,7 +1200,7 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 			gh_log("kext: no __TEXT\n");
 			return -1;
 		}
-		budget = ld64(text + 32);   /* __TEXT vmsize holds the header */
+		budget = kmod_off ? kmod_off : ld64(text + 32);   /* __TEXT vmsize holds the header */
 		if (budget < 32) {
 			return -1;
 		}
@@ -1275,6 +1302,28 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 		sb_str(&sb, "\t\t\t\t<key>com.apple.kpi.unsupported</key><string>11.2</string>\n");
 		sb_str(&sb, "\t\t\t</dict>\n");
 		sb_str(&sb, "\t\t\t<key>OSBundleRequired</key>\n\t\t\t<string>Root</string>\n");
+		/*
+		 * A personality, so the IOKit daemon matches the kext and the
+		 * kernel loads it.  A personality-less AuxKC kext is registered
+		 * but never loaded: only the Boot KC loads its kexts eagerly, and
+		 * the AuxKC loads a kext when one of its personalities matches.
+		 * The class below is the kext's own start(); it registers no
+		 * IOService, so the probe ends without a service, but the load
+		 * (and with it the kext's start() fixups) has happened by then.
+		 */
+		sb_str(&sb, "\t\t\t<key>IOKitPersonalities</key>\n\t\t\t<dict>\n");
+		sb_str(&sb, "\t\t\t\t<key>");
+		sb_str(&sb, ki[i].exec);
+		sb_str(&sb, "</key>\n\t\t\t\t<dict>\n");
+		sb_str(&sb, "\t\t\t\t\t<key>CFBundleIdentifier</key><string>");
+		sb_str(&sb, ki[i].ident);
+		sb_str(&sb, "</string>\n");
+		sb_str(&sb, "\t\t\t\t\t<key>IOClass</key><string>");
+		sb_str(&sb, ki[i].exec);
+		sb_str(&sb, "</string>\n");
+		sb_str(&sb, "\t\t\t\t\t<key>IOProviderClass</key><string>IOResources</string>\n");
+		sb_str(&sb, "\t\t\t\t\t<key>IOResourceMatch</key><string>IOKit</string>\n");
+		sb_str(&sb, "\t\t\t\t</dict>\n\t\t\t</dict>\n");
 		sb_str(&sb, "\t\t\t<key>_PrelinkBundlePath</key>\n\t\t\t<string>/System/KernelKit/System/Library/Extensions/");
 		sb_str(&sb, ki[i].exec);
 		sb_str(&sb, ".kext</string>\n");
@@ -1317,4 +1366,280 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
 	gh_uart_puthex(total);
 	gh_uart_puts("\n");
 	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* the auxiliary kernel collection                                      */
+
+/*
+ * An AuxKC is a second kernel collection, loaded alongside the Boot KC, and
+ * it is where injected kexts belong: the Boot KC's header is only one page
+ * and already full, but the AuxKC is built here, so its header is ours to
+ * size.  XNU finds it through /chosen/memory-map ("AuxKC" and
+ * "AuxKC-mach_header"), maps it RWNX and calls arm_auxkc_init(), which slides
+ * it exactly like the Boot KC (chained fixups, per-kext LC_FILESET_ENTRY).
+ *
+ * We build a small MH_FILESET shell -- a header page, a __TEXT_EXEC the
+ * injector extends over the kext region, a __LINKEDIT for the fixup blob and
+ * kmod_info copies, and a __PRELINK_INFO carrying the kext dictionaries plus
+ * the two UUID keys XNU validates the collection against -- and then run the
+ * same gh_kext_inject() that fills the Boot KC.  Because __TEXT_EXEC ends up
+ * covering the whole appended region, the layout also satisfies
+ * arm_vm_auxkc_init()'s range asserts: the lowest vmaddr is the shell's 0, and
+ * the read-only top reaches the collection's end.
+ */
+#define AUX_SEG64    72
+#define AUX_TEXT     0x0000
+#define AUX_TEXT_SZ  0x4000
+#define AUX_TEXEC    0x4000
+#define AUX_TEXEC_SZ 0x4000
+#define AUX_PINFO    0x8000
+#define AUX_PINFO_SZ 0x4000
+#define AUX_LEDIT    0xC000
+#define AUX_LEDIT_SZ 0x4000
+#define AUX_SHELL    0x10000
+
+/* base64 of a 16-byte UUID, as a plist <data> value (24 chars + "=="). */
+static void
+aux_b64_16(char *dst, const u8 *src)
+{
+	static const char tab[] =
+	    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	unsigned i, o = 0;
+
+	for (i = 0; i < 15; i += 3) {
+		u32 v = ((u32)src[i] << 16) | ((u32)src[i + 1] << 8) | src[i + 2];
+
+		dst[o++] = tab[(v >> 18) & 63];
+		dst[o++] = tab[(v >> 12) & 63];
+		dst[o++] = tab[(v >> 6) & 63];
+		dst[o++] = tab[v & 63];
+	}
+	/* last byte: 16 = 3*5 + 1 */
+	{
+		u32 v = (u32)src[15] << 16;
+
+		dst[o++] = tab[(v >> 18) & 63];
+		dst[o++] = tab[(v >> 12) & 63];
+		dst[o++] = '=';
+		dst[o++] = '=';
+	}
+	dst[o] = 0;
+}
+
+static void
+aux_seg64(u8 *p, const char *name, u64 vmaddr, u64 vmsize, u64 fileoff,
+    u64 filesize, u32 maxprot, u32 initprot)
+{
+	gh_memset(p, 0, AUX_SEG64);
+	st32(p + 0, LC_SEGMENT_64);
+	st32(p + 4, AUX_SEG64);
+	gh_memcpy(p + 8, name, gh_strlen(name));
+	st64(p + 24, vmaddr);
+	st64(p + 32, vmsize);
+	st64(p + 40, fileoff);
+	st64(p + 48, filesize);
+	st32(p + 56, maxprot);
+	st32(p + 60, initprot);
+}
+
+/* Bytes an AuxKC for these kexts needs: the shell plus the kext region. */
+u64
+gh_auxkc_size(const struct gh_kext_input *kexts, u32 n)
+{
+	u64 extra;
+
+	if (n == 0 || n > KEXT_MAX) {
+		return 0;
+	}
+	extra = gh_kext_total(kexts, n);
+	if (extra == 0) {
+		return 0;
+	}
+	return AUX_SHELL + extra;
+}
+
+/*
+ * Fill `buf` (gh_auxkc_size bytes) with the AuxKC.  va_base is the address the
+ * collection will be mapped at, so the shell's segments, the kext slices and
+ * the __PRELINK_INFO absolute addresses are all consistent before XNU slides
+ * it.  bootkc_uuid is the Boot KC's LC_UUID, which the collection must name
+ * (kPrelinkInfoBootKCIDKey) or XNU rejects it as unlinked.
+ */
+int
+gh_auxkc_build(u8 *buf, u64 buf_size, const struct gh_kext_input *kexts, u32 n,
+    u32 cputype, u32 cpusubtype, u64 va_base, const u8 bootkc_uuid[16])
+{
+	/* A fixed identity for this collection's LC_UUID / _PrelinkKCID. */
+	static const u8 aux_uuid[16] = {
+		0x48, 0x41, 0x43, 0x4b, 0x49, 0x4e, 0x54, 0x41,
+		0x52, 0x4d, 0x41, 0x55, 0x58, 0x4b, 0x43, 0x01
+	};
+	char b64[32];
+	u8 *mh = buf;
+	u8 *p;
+	u64 need = gh_auxkc_size(kexts, n);
+	gh_macho m;
+	u64 xlen;
+
+	if (need == 0 || buf_size < need) {
+		return -1;
+	}
+	gh_memset(buf, 0, need);
+
+	/* --- the shell image --- */
+	st32(mh + 0, MH_MAGIC_64);
+	st32(mh + 4, cputype);
+	st32(mh + 8, cpusubtype);
+	st32(mh + 12, 12 /* MH_FILESET */);
+	st32(mh + 20, 0);   /* sizeofcmds, filled below */
+	st32(mh + 24, 0);   /* flags */
+
+	p = mh + 32;
+	/*
+	 * __TEXT holds the mach header at vmaddr 0, so kernel_collection_slide()
+	 * derives the collection's slide from it.  It is also the only segment
+	 * arm_vm_auxkc_init() can map RWNX: that routine maps everything below
+	 * the lowest read-only segment writable and everything from there up
+	 * read-only, and XNU writes kmod_info while registering the kexts
+	 * (OSKext::readPrelinkedExtensions).  Marking __TEXT writable gives the
+	 * collection the leading RW region a real AuxKC has, and the kmod_info
+	 * copies live in its slack (see gh_kext_inject).
+	 */
+	aux_seg64(p, "__TEXT", va_base + AUX_TEXT, AUX_TEXT_SZ, AUX_TEXT,
+	    AUX_TEXT_SZ, 3, 3);
+	p += AUX_SEG64;
+	aux_seg64(p, "__TEXT_EXEC", va_base + AUX_TEXEC, AUX_TEXEC_SZ, AUX_TEXEC,
+	    AUX_TEXEC_SZ, 5, 5);
+	p += AUX_SEG64;
+	/*
+	 * __PRELINK_INFO needs an actual __info section: XNU finds the kext
+	 * dictionaries with getsectbynamefromheader(mh, "__PRELINK_INFO",
+	 * "__info") and dereferences the result, so a segment without one
+	 * faults.  80 bytes of section_64 follow the segment command.
+	 */
+	aux_seg64(p, "__PRELINK_INFO", va_base + AUX_PINFO, AUX_PINFO_SZ,
+	    AUX_PINFO, AUX_PINFO_SZ, 1, 1);
+	{
+		u8 *sec = p + AUX_SEG64;
+
+		st32(p + 4, AUX_SEG64 + 80);   /* cmdsize: segment + section */
+		st32(p + 64, 1);               /* nsects */
+		gh_memset(sec, 0, 80);
+		gh_memcpy(sec + 0, "__info", 7);
+		gh_memcpy(sec + 16, "__PRELINK_INFO", 15);
+		st64(sec + 32, va_base + AUX_PINFO);  /* addr */
+		st64(sec + 40, AUX_PINFO_SZ);         /* size */
+		st32(sec + 48, AUX_PINFO);            /* offset */
+	}
+	p += AUX_SEG64 + 80;
+	aux_seg64(p, "__LINKEDIT", va_base + AUX_LEDIT, AUX_LEDIT_SZ, AUX_LEDIT,
+	    AUX_LEDIT_SZ, 1, 1);
+	p += AUX_SEG64;
+
+	/* LC_UUID */
+	st32(p + 0, 0x1b);
+	st32(p + 4, 24);
+	gh_memcpy(p + 8, aux_uuid, 16);
+	p += 24;
+
+	/* LC_DYLD_CHAINED_FIXUPS, pointing at an empty starts_in_image in
+	 * __LINKEDIT; the injector claims a slot and writes the real blob. */
+	st32(p + 0, LC_DYLD_CHAINED_FIXUPS);
+	st32(p + 4, 16);
+	st32(p + 8, AUX_LEDIT);      /* dataoff */
+	st32(p + 12, 28 + 4 + 4 * 7); /* datasize */
+	p += 16;
+
+	{
+		u8 *hdr = buf + AUX_LEDIT;
+		u32 i;
+
+		st32(hdr + 0, 0);                 /* fixups_version */
+		st32(hdr + 4, 28);                /* starts_offset */
+		st32(hdr + 8, 28 + 4 + 4 * 7);    /* imports_offset */
+		st32(hdr + 12, 28 + 4 + 4 * 7);   /* symbols_offset */
+		st32(hdr + 16, 0);                /* imports_count */
+		st32(hdr + 20, 0);                /* imports_format */
+		st32(hdr + 24, 0);                /* symbols_format */
+		st32(hdr + 28, 7);                /* seg_count */
+		for (i = 0; i < 7; i++) {
+			st32(hdr + 32 + 4 * i, 0);   /* all slots free */
+		}
+	}
+
+	st32(mh + 16, 6 /* ncmds */);
+	st32(mh + 20, (u32)((u64)(p - mh) - 32));
+
+	/* --- __PRELINK_INFO: the dictionary array plus the UUID keys --- */
+	{
+		const char *head =
+		    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+		    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		    "<plist version=\"1.0\">\n<dict>\n"
+		    "\t<key>_PrelinkInfoDictionary</key>\n\t<array>\n"
+		    "\t</array>\n\t<key>_PrelinkKCID</key>\n\t<data>";
+		const char *mid =
+		    "</data>\n\t<key>_BootKCID</key>\n\t<data>";
+		const char *tail = "</data>\n</dict>\n</plist>\n";
+		u64 o = 0, l;
+
+#define AUX_CAT(s) do {                                            \
+		l = gh_strlen(s);                                   \
+		if (o + l < AUX_PINFO_SZ) {                          \
+			gh_memcpy(buf + AUX_PINFO + o, s, l);        \
+			o += l;                                      \
+		}                                                    \
+	} while (0)
+		AUX_CAT(head);
+		aux_b64_16(b64, aux_uuid);
+		AUX_CAT(b64);
+		AUX_CAT(mid);
+		aux_b64_16(b64, bootkc_uuid);
+		AUX_CAT(b64);
+		AUX_CAT(tail);
+#undef AUX_CAT
+		xlen = o;
+	}
+	(void)xlen;
+
+	/* --- fill it with the kexts, exactly like the Boot KC --- */
+	if (gh_macho_parse(&m, buf, AUX_SHELL) != 0) {
+		gh_log("auxkc: shell did not parse\n");
+		return -1;
+	}
+	if (gh_kext_inject(&m, buf, kexts, n) != 0) {
+		gh_log("auxkc: injection failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* The collection's LC_UUID (the identity the AuxKC must name as _BootKCID). */
+int
+gh_kc_uuid(const gh_macho *m, u8 out[16])
+{
+	const u8 *b = m->file;
+	u32 ncmds, off = 32, i;
+
+	if (!b || m->filesize < 32) {
+		return -1;
+	}
+	ncmds = ld32(b + 16);
+	for (i = 0; i < ncmds; i++) {
+		u32 cmd, sz;
+
+		if ((u64)off + 8 > m->filesize) {
+			return -1;
+		}
+		cmd = ld32(b + off);
+		sz = ld32(b + off + 4);
+		if (cmd == 0x1b /* LC_UUID */ && sz >= 24) {
+			gh_memcpy(out, b + off + 8, 16);
+			return 0;
+		}
+		off += sz;
+	}
+	return -1;
 }

@@ -242,6 +242,20 @@ int gh_kext_inject(gh_macho *m, u8 *img, const struct gh_kext_input *kexts,
     u32 n);
 
 /*
+ * The auxiliary kernel collection.  The Boot KC's header page is full, so
+ * injected kexts go into a second, in-memory collection the booter publishes
+ * in /chosen/memory-map ("AuxKC" / "AuxKC-mach_header").  gh_auxkc_size()
+ * reports the bytes one needs for these kexts; gh_auxkc_build() fills a
+ * buffer of that size with the collection, mapped at va_base.  bootkc_uuid is
+ * the Boot KC's LC_UUID, which the collection must name to be accepted.
+ */
+u64 gh_auxkc_size(const struct gh_kext_input *kexts, u32 n);
+int gh_auxkc_build(u8 *buf, u64 buf_size, const struct gh_kext_input *kexts,
+    u32 n, u32 cputype, u32 cpusubtype, u64 va_base,
+    const u8 bootkc_uuid[16]);
+int gh_kc_uuid(const gh_macho *m, u8 out[16]);
+
+/*
  * fixups.c - load completion.  Resolves the LC_DYLD_CHAINED_FIXUPS the image
  * declares, i.e. the relocation step iBoot/dyld would perform, so the kernel
  * sees real pointers.  Returns the number of slots rewritten (0 if the image

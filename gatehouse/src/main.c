@@ -791,6 +791,10 @@ static int load_and_jump(void)
 	int init_arg = 0;
 	u32 intx_lines = 0;
 	struct gh_config cfg;
+	struct gh_kext_input kx[GH_MAX_INJECT_KEXTS];
+	int nk = 0;
+	u64 auxkc_size = 0;
+	u64 auxkc_pa = 0;
 
 	root = open_root();
 	if (!root) {
@@ -839,46 +843,19 @@ static int load_and_jump(void)
 		gh_loghex("kernel slice VA : ", m.kslice_vmaddr);
 
 		/*
-		 * Gatehouse-time kext injection, before the window is laid out:
-		 * any \gatehouse\*.kext is appended to the collection and
-		 * published in __PRELINK_INFO.  The extended buffer replaces
-		 * the firmware read buffer, and the span below then covers it.
+		 * Gatehouse-time kext injection.  The Boot KC's header page is
+		 * full, so the kexts go into an in-memory auxiliary kernel
+		 * collection instead (see kext.c's gh_auxkc_build); it is built
+		 * once the window below the trust cache is reserved, further
+		 * down.  Collect and measure here.
 		 */
-		{
-			struct gh_kext_input kx[GH_MAX_INJECT_KEXTS];
-			int nk = collect_kexts(root, kx);
-			int ki;
-
-			if (nk > 0) {
-				u64 extra = gh_kext_total(kx, (u32)nk);
-				u64 align = (m.filesize + GH_PAGE - 1) &
-				    ~(GH_PAGE - 1);
-
-				if (extra) {
-					u64 need = align + extra;
-					u8 *nimg = 0;
-
-					s = BS->AllocatePool(2, (UINTN)need,
-					    (void **)&nimg);
-					if (!EFI_ERROR(s) && nimg) {
-						gh_memcpy(nimg, m.file, m.filesize);
-						if (gh_kext_inject(&m, nimg, kx,
-						    (u32)nk) == 0) {
-							BS->FreePool((void *)m.file);
-							m.file = nimg;
-						} else {
-							BS->FreePool(nimg);
-							gh_log("kext: injection failed\n");
-						}
-					} else {
-						gh_log("kext: no pool for the extended image\n");
-					}
-				} else {
-					gh_log("kext: none could be parsed\n");
-				}
-				for (ki = 0; ki < nk; ki++) {
-					BS->FreePool((void *)kx[ki].data);
-				}
+		nk = collect_kexts(root, kx);
+		if (nk > 0) {
+			auxkc_size = gh_auxkc_size(kx, (u32)nk);
+			if (auxkc_size == 0) {
+				gh_log("kext: none could be parsed\n");
+			} else {
+				gh_loghex("auxkc size      : ", auxkc_size);
 			}
 		}
 	}
@@ -1281,6 +1258,65 @@ static int load_and_jump(void)
 		}
 
 		/*
+		 * The injected kexts live in an in-memory auxiliary kernel
+		 * collection, published the same way (arm_vm_prot_init() reads
+		 * "AuxKC" and "AuxKC-mach_header").  arm_vm_auxkc_init()
+		 * requires the AuxKC's read-only top to meet the address just
+		 * below the Boot KC and the static trust cache, so it is placed
+		 * immediately below the trust cache, filling the gap exactly.
+		 */
+		if (auxkc_size && tc_phys) {
+			u8 kcuuid[16];
+			u64 apages = auxkc_size;
+			EFI_PHYSICAL_ADDRESS pa = (tc_phys - apages) &
+			    ~(GH_PAGE - 1);
+			u64 arange[2], hrange[2];
+
+			s = BS->AllocatePages(2 /* AllocateAddress */,
+			    1 /* EfiLoaderCode */, apages / GH_EFI_PAGE, &pa);
+			if (EFI_ERROR(s)) {
+				gh_log("auxkc: no pages below the trust cache\n");
+			} else if (gh_kc_uuid(&m, kcuuid) != 0) {
+				gh_log("auxkc: no boot KC UUID\n");
+				BS->FreePages(pa, apages / GH_EFI_PAGE);
+			} else if (gh_auxkc_build((u8 *)pa, auxkc_size, kx,
+			    (u32)nk, m.cputype, m.cpusubtype,
+			    0 /* vmaddrs are offsets; XNU slides by auxkc_base */,
+			    kcuuid) != 0) {
+				gh_log("auxkc: build failed\n");
+				BS->FreePages(pa, apages / GH_EFI_PAGE);
+			} else {
+				auxkc_pa = pa;
+				arange[0] = pa;
+				arange[1] = apages;
+				hrange[0] = pa;
+				hrange[1] = 0x4000;
+				if (gh_adt_add_property((u8 *)dt_phys,
+				    GH_DT_MAX, "chosen/memory-map", "AuxKC",
+				    arange, sizeof(arange), &dtsize) == 0 &&
+				    gh_adt_add_property((u8 *)dt_phys,
+				    GH_DT_MAX, "chosen/memory-map",
+				    "AuxKC-mach_header", hrange,
+				    sizeof(hrange), &dtsize) == 0) {
+					gh_loghex("memory-map      : AuxKC ", pa);
+					gh_loghex("memory-map      : length ", apages);
+				} else {
+					gh_log("memory-map      : could not publish AuxKC\n");
+				}
+			}
+		}
+
+		/* The collection has a copy of the kexts; release the originals. */
+		{
+			int ki;
+
+			for (ki = 0; ki < nk; ki++) {
+				BS->FreePool((void *)kx[ki].data);
+			}
+			nk = 0;
+		}
+
+		/*
 		 * A restore ramdisk is handed over the same way: a { paddr,
 		 * length } pair that IOKitBSDInit turns into /dev/md0 before
 		 * the root device is picked.
@@ -1393,7 +1429,8 @@ static int load_and_jump(void)
 		 * arm_vm_prot_init() only accepts below segLOWEST -- is inside
 		 * the physical aperture it maps.
 		 */
-		u64 win_base = tc_len ? tc_phys : img;
+		u64 win_base = auxkc_pa ? auxkc_pa :
+		    (tc_len ? tc_phys : img);
 		u64 win_virt = m.link_base - (img - win_base);
 		/*
 		 * deviceTreeP is a *virtual* address, as it is on Apple
