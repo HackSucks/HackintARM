@@ -31,7 +31,7 @@ Trestle is:
 | Machine descriptions (QEMU virt, the AVP) | done |
 | EL2 trap layer (MMIO routing to device models) | done in Gatehouse (`src/el2.S`, `lib.c`, `stage2.c`, `lantern.c`); this library's version is in progress |
 | Bring-up tree parity with `gatehouse/dt/build_adt.py` | done — `make adt-diff` reports 45 nodes in agreement |
-| Trestle on the boot path | Gatehouse installs and runs its EL2 layer today; the tree it hands XNU is still the ESP's `gatehouse.adt` built by `dt/build_adt.py`. Linking `trestle_main` in place of that file is the remaining step |
+| Trestle on the boot path | done, opt-in — Gatehouse builds the tree with `trestle_main` under `make TRESTLE_TREE=1` (linking `libtrestle-coff.a`); the default build still reads the ESP's `gatehouse.adt` |
 
 ## Build
 
