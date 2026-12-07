@@ -116,9 +116,10 @@ fi
 
 echo "== trust cache with the transplanted dylib and the cryptexes =="
 #
-# The System and App cryptexes are overlaid on the System volume, and macOS 27
-# keeps the dyld shared cache in SystemOS, so their binaries must be named by
-# the boot trust cache this firmware hands XNU.  mkimage grafts the cryptex
+# The System cryptex is overlaid on the System volume and the App cryptex is
+# grafted at /System/Cryptexes/App (Preboot); macOS 27 keeps the dyld shared
+# cache in SystemOS, so their binaries must be named by the boot trust cache
+# this firmware hands XNU.  mkimage grafts the cryptex
 # trust caches into Preboot only when PREBOOT_OS/APP are set (the full path);
 # on the bring-up path nothing grafts them, so fold their entries into the
 # static cache here.  --merge dedupes by cdhash, so this is idempotent.

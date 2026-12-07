@@ -1014,7 +1014,10 @@ func main() {
 			must(err)
 			parts := strings.Split(dest, "/")
 			installPath(prebootVol, dest, dirEntry(parts[len(parts)-1], ckids...))
-			ccloser.Close()
+			// Keep the source open: the writer streams file data from it
+			// during CreateContainer, long after this walk.  Closing here
+			// makes every streamed file fail with "file already closed".
+			cryptexClosers = append(cryptexClosers, ccloser)
 			fmt.Fprintf(os.Stderr, "grafted preboot cryptex %s at Preboot:%s (%d entries)\n", img, dest, cw.count)
 		}
 

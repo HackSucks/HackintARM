@@ -15,7 +15,12 @@
 #   QUIET_OOBE 1 (default) injects tools/quiet-oobe to disable the crash/hang
 #              reporter and Spotlight indexing; 0 builds a stock image
 #   SYSTEMOS   decrypted Cryptex1,SystemOS image, overlaid on the System volume
-#   APPOS      decrypted Cryptex1,AppOS image, overlaid on the System volume
+#   APPOS      decrypted Cryptex1,AppOS image, grafted at
+#              /System/Cryptexes/App (Preboot:Cryptexes/App), NOT overlaid on
+#              the System volume.  macOS 27 exposes AppOS only through the
+#              /System/Cryptexes/App -> /System/Volumes/Preboot/Cryptexes/App
+#              symlink, and the default Dock and the Safari/AuthenticationServices
+#              LaunchAgents address it there.
 #   DYLD       host directory installed at System/Library/dyld
 #   LSS        libLaunchServicesSupport.dylib transplanted from SystemOS
 #   PREBOOT_OS / PREBOOT_OS_HASH / PREBOOT_OS_TC
@@ -46,14 +51,23 @@ args=(-src "$SRC" -out "$OUT" -size "$SIZE" -isc "$ISC")
 [ "${DRY:-0}" = 1 ] && args+=(-dry)
 [ -n "$DATA_SRC" ] && args+=(-data-src "$DATA_SRC")
 
-# SystemOS/AppOS are union overlays on the System root.  Their dyld cache is
+# SystemOS is a union overlay on the System root; its dyld cache is
 # decmpfs-compressed, so skip it and install the decompressed -dyld directory
 # that prepare.sh extracted instead.
 [ -n "$SYSTEMOS" ] && args+=(-cryptex "$SYSTEMOS")
-[ -n "$APPOS" ] && args+=(-cryptex "$APPOS")
-if [ -n "$SYSTEMOS" ] || [ -n "$APPOS" ]; then
-	args+=(-cryptex-skip System/Library/dyld)
-fi
+[ -n "$SYSTEMOS" ] && args+=(-cryptex-skip System/Library/dyld)
+#
+# AppOS is NOT a root graft.  On macOS 27 it is reachable only at
+# /System/Cryptexes/App, a symlink to /System/Volumes/Preboot/Cryptexes/App;
+# the shipped default Dock (Dock.app/Contents/Resources/default.plist), the
+# /Applications/Safari.app template symlink and every Safari/Authentication
+# Services LaunchAgent name /System/Cryptexes/App/... .  Overlaying its volume
+# root onto the System volume instead (the previous -cryptex path) put Safari
+# at /System/Applications/Safari.app, which nothing references, while leaving
+# /System/Cryptexes/App empty: the Dock drew the '?' placeholder for Safari and
+# the agents failed with "Missing executable".  Graft its volume root under the
+# Preboot Cryptexes/App directory that the symlink resolves to.
+[ -n "$APPOS" ] && args+=(-preboot-cryptex "$APPOS:Cryptexes/App")
 [ -n "$DYLD" ] && args+=(-dyld "$DYLD")
 [ -n "$LSS" ] && args+=(-inject "$LSS:/usr/lib/libLaunchServicesSupport.dylib")
 

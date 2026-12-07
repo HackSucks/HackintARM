@@ -6,8 +6,10 @@ order = 20
 needs = prepare
 
 [doc]
-Rebuilds the System volume from the decrypted OS root, overlays the SystemOS and
-AppOS cryptexes, installs the decompressed dyld shared cache and the
+Rebuilds the System volume from the decrypted OS root, overlays the SystemOS
+cryptex, grafts the AppOS cryptex at Preboot:Cryptexes/App (the
+/System/Cryptexes/App mount the Dock and Safari agents use), installs the
+decompressed dyld shared cache and the
 libLaunchServicesSupport transplant, marks both ends of every firmlink, writes
 the Data volume (installer template, or a preserved one with DATA_SRC) and the
 Preboot volume, and folds the iSC container into the GPT.
