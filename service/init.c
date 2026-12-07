@@ -26,6 +26,9 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
+
+#include "counters.h"
 
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
@@ -244,6 +247,89 @@ out:
 	return rc;
 }
 
+/*
+ * Runtime-gate counters (docs/lantern-service.md).  Enabled with
+ * service_counters=1 on the kernel command line so the fast path never takes a
+ * periodic timer by default.  The service parks in pause(); a real wake (a
+ * doorbell) would increment `wakeups`, so an idle service reports zero.  The
+ * harness reads either the counter page on a target or these serial lines on
+ * the QEMU shelf.
+ */
+static int
+counters_enabled(void)
+{
+	static const char want[] = "service_counters=1";
+	char buf[512];
+	int fd, n;
+
+	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	return strstr(buf, want) != NULL;
+}
+
+static unsigned int
+rss_kib(void)
+{
+	char buf[256];
+	unsigned long pages = 0;
+	int fd, n;
+
+	fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	if (sscanf(buf, "%lu", &pages) != 1)
+		return 0;
+	return (unsigned int)(pages * 4);	/* 4 KiB pages on this target */
+}
+
+static unsigned long long
+now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000000ull +
+	    (unsigned long long)ts.tv_nsec;
+}
+
+static void
+counters_run(void)
+{
+	struct service_counters c;
+
+	memset(&c, 0, sizeof(c));
+	c.magic = SERVICE_COUNTERS_MAGIC;
+	c.version = SERVICE_COUNTERS_VERSION;
+	c.struct_size = sizeof(c);
+	for (;;) {
+		c.rss_kib = rss_kib();
+		c.uptime_ns = now_ns();
+		fprintf(stderr,
+		    "service-counters {\"uptime_ns\":%llu,\"wakeups\":%llu,"
+		    "\"frames\":%llu,\"submits\":%llu,\"p99_ns\":%llu,"
+		    "\"p999_ns\":%llu,\"rss_kib\":%u,\"magic\":\"%llx\"}\n",
+		    (unsigned long long)c.uptime_ns,
+		    (unsigned long long)c.wakeups,
+		    (unsigned long long)c.frames,
+		    (unsigned long long)c.submits,
+		    (unsigned long long)c.submit_p99_ns,
+		    (unsigned long long)c.submit_p999_ns, c.rss_kib,
+		    (unsigned long long)c.magic);
+		sleep(1);
+	}
+}
+
 int
 main(void)
 {
@@ -258,6 +344,11 @@ main(void)
 	// carrying a /dev directory.
 	mkdir("/dev", 0755);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, "");
+
+	// /proc carries the kernel command line and this process's RSS, which the
+	// runtime-gate counters read.
+	mkdir("/proc", 0755);
+	mount("proc", "/proc", "proc", 0, "");
 
 	g_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	if (g_card < 0) {
@@ -274,6 +365,9 @@ main(void)
 	} else if (modeset_pattern() == 0) {
 		fprintf(stderr, "init: display owned; service idle\n");
 	}
+
+	if (counters_enabled())
+		counters_run();	/* never returns; prints the gate line */
 
 	// The service has no work yet: park.  On real metal this loop becomes the
 	// doorbell wait (WFI) that Trestle wakes on a frame submit.

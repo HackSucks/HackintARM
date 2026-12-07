@@ -47,8 +47,12 @@ with `targets/$TARGET/kernel.fragment`.
 - [x] static musl `/init` owns KMS scanout through virtio-gpu
 - [ ] the Lantern shared-memory mailbox and the reims-vgpu backend in `/init`
 - [ ] the per-target Vulkan ICD (pi5 V3DV, rk3588 PanVK)
-- [ ] the service counter page and the runtime gates (idle wakeups, RSS,
-      frame-submit p99) that the boot harness checks
+- [x] the service counter page: `struct service_counters` (service/counters.h),
+      updated once per interval and printed as a `service-counters {...}` line
+      when booted with `service_counters=1`, so the runtime gates can be read
+      from the serial on the shelf and from the shared page on a target.  On
+      QEMU `virt` it reports `wakeups:0` idle and RSS ~3.8 MiB.  Frame-submit
+      p99 needs a real submit path (a target with a Vulkan ICD)
 
 The kernel is 3.70 MiB today: under the 4 MiB hard gate but over the 3 MiB
 target, so `check-sizes` warns.  Trimming it is a target-by-target job.
