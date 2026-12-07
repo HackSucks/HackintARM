@@ -1370,18 +1370,25 @@ applied += patch_probe(img, span, "threadsignal",
 }
 
 /*
- * The virtual SEP is absent, so AppleVirtualPlatformXART::load() cannot read
- * the NVMe EAN: ean() blocks and then panics, and a NULL EAN faults in
- * AppleNVMeEAN::eanGetSize.  This is the minimal stand-in for a vSEP -- just
- * enough for macOS to proceed: report IOReturn success from load() so the
- * XART bring-up continues without an EAN.  The xART volume state is simply
- * not loaded (a fresh-install key store has nothing to load yet).
+ * XART host state (see gh.h).  The SEP/EAN is absent, so
+ * AppleVirtualPlatformXART::load()/save() cannot reach the native EAN.
+ * Rather than stub them to a no-op success, replace the EAN entry points
+ * they use with hypercalls to Gatehouse, which serves them from the
+ * reserved xART window (gh_xart_state_init).  load()/save() keep their real
+ * parse and serialize logic; only the storage I/O is redirected, and the
+ * seed blob persists across boots in the window the co-located service
+ * mirrors to durable storage.
  */
-static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
+static int patch_xart_host(u8 *img, u64 span, const gh_macho *m)
 {
-	static const u64 va[2] = {
-		0xfffffe0008aa0868ull,		/* AppleVirtualPlatformXART::load */
-		0xfffffe0008aa0bbcull,		/* AppleVirtualPlatformXART::save */
+	static const struct {
+		u64 va;
+		u32 imm;
+	} sites[] = {
+		{ GH_EAN_VA,        GH_XART_HVC | 0u },	/* ean()        */
+		{ GH_EANGETSIZE_VA, GH_XART_HVC | 1u },	/* eanGetSize() */
+		{ GH_EANREAD_VA,    GH_XART_HVC | 2u },	/* eanRead()    */
+		{ GH_EANWRITE_VA,   GH_XART_HVC | 3u },	/* eanWrite()   */
 	};
 	u64 delta = kc_link_delta(m);
 	int i, n = 0;
@@ -1389,8 +1396,8 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 	if (delta == (u64)-1) {
 		return 0;
 	}
-	for (i = 0; i < 2; i++) {
-		u64 fo = va[i] - delta;
+	for (i = 0; i < (int)(sizeof(sites) / sizeof(sites[0])); i++) {
+		u64 fo = sites[i].va - delta;
 
 		if (fo + 8 > span ||
 		    rd32(img + fo) != ARM64_BTI_C ||
@@ -1398,11 +1405,12 @@ static int patch_sep_xart_load_skip(u8 *img, u64 span, const gh_macho *m)
 			gh_uart_puts("xart: entry shape unexpected, left alone\n");
 			continue;
 		}
-		wr32(img + fo, 0x52800000u);		/* mov w0, #0 */
+		wr32(img + fo, 0xd4000002u |
+		    ((sites[i].imm & 0xffffu) << 5));	/* hvc #imm */
 		wr32(img + fo + 4, 0xd65f03c0u);	/* ret */
 		n++;
 	}
-	gh_loghex("XART load/save -> success: ", (u64)n);
+	gh_loghex("xart: EAN entry points -> hypercall: ", (u64)n);
 	return n ? 1 : 0;
 }
 
@@ -1777,7 +1785,7 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 	applied += patch_apple_secure_root(img, span, m);
 
 	/* No SEP -> no EAN; make XART::load() succeed without it (see above). */
-	applied += patch_sep_xart_load_skip(img, span, m);
+	applied += patch_xart_host(img, span, m);
 
 	/* No xart stash to delete on unlock; take the no-op path (see above). */
 	applied += patch_stash_destroy_guard(img, span, m);

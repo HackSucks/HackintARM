@@ -9,7 +9,7 @@ ifeq ($(shell $(PKG_CONFIG) --exists $(PACKAGE) 2>/dev/null && echo yes),)
 $(error reims-vgpu pkg-config package not found; set PKG_CONFIG_PATH to its lib/pkgconfig directory)
 endif
 
-CFLAGS += -std=c11 -O2 -g -Wall -Wextra -Werror
+CFLAGS += -std=c11 -O2 -g -Wall -Wextra -Werror -pthread
 CFLAGS += $(shell $(PKG_CONFIG) --cflags $(PACKAGE))
 LDLIBS += $(shell $(PKG_CONFIG) --libs $(PACKAGE))
 

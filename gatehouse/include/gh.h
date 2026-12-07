@@ -179,6 +179,28 @@ void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc);
 int gh_lantern_mailbox_init(u64 phys);
 void gh_lantern_deliver_irqs(void);
 
+/*
+ * xART host state.  The SEP/EAN is absent, so AppleVirtualPlatformXART cannot
+ * reach a real EAN.  Gatehouse services its EAN entry points (ean/eanGetSize/
+ * eanRead/eanWrite) by hypercall and copies to/from this reserved window; the
+ * co-located lantern-service (lantern-host on QEMU) mirrors the window to
+ * durable storage.  Layout, shared with the lantern-host scanner:
+ *   0x00 magic, 0x08 dirty, 0x10 len[0], 0x18 len[1], 0x20 data[0], data[1].
+ */
+#define GH_XART_MAGIC       0x3130545354524158ull  /* "XARTST01" */
+#define GH_XART_HDR         0x20u
+#define GH_XART_PART_MAX    0x23000u
+#define GH_XART_FAKE        0x46020u
+#define GH_XART_FAKE_VT     (GH_XART_FAKE + 8u)
+#define GH_XART_STATE_SIZE  0x48000ull
+#define GH_XART_HVC         0x4f00u
+/* EAN entry points in the kernel collection (KC 12377.121.6). */
+#define GH_EAN_VA           0xfffffe0008aa0478ull  /* AppleVirtualPlatformXART::ean */
+#define GH_EANGETSIZE_VA    0xfffffe0008a7b33cull  /* AppleNVMeEAN::eanGetSize */
+#define GH_EANREAD_VA       0xfffffe0008a7b758ull  /* AppleNVMeEAN::eanRead */
+#define GH_EANWRITE_VA      0xfffffe0008a7b234ull  /* AppleNVMeEAN::eanWrite */
+void gh_xart_state_init(u64 pa, u64 kva_base, u64 ret_gadget);
+
 /* macho.c */
 #define GH_MAX_SEGS 32
 typedef struct {

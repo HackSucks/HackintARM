@@ -28,10 +28,128 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "consumer.h"
 
 static volatile sig_atomic_t stopping;
 static void stop(int sig) { (void)sig; stopping = 1; }
+
+/*
+ * The xART host-state window (mirrors gatehouse/include/gh.h).  Gatehouse
+ * stamps the magic at boot; the window rides in the guest RAM file, so we find
+ * it by scanning for the magic.  This adapter keeps one durable seed blob
+ * (partition 1, "xrtP") in a sidecar file so the guest's keystore state
+ * survives a guest reboot; on real metal the co-located service does the same
+ * against the target's block device.
+ */
+#define XART_MAGIC        0x3130545354524158ull	/* "XARTST01" */
+#define XART_DIRTY_OFF    0x08u
+#define XART_LEN_OFF      0x10u
+#define XART_PART_MAX     0x23000u
+#define XART_PART1_OFF    (0x20u + XART_PART_MAX)
+
+static unsigned char *g_xart_base;
+static char g_xart_path[4096];
+
+static unsigned char *
+find_xart_window(void *ram, uint64_t ram_bytes)
+{
+	const uint64_t magic = XART_MAGIC;
+	uint64_t off;
+
+	for (off = 0; off + 0x1000u <= ram_bytes; off += 0x1000u) {
+		unsigned char *p = (unsigned char *)ram + off;
+
+		if (memcmp(p, &magic, sizeof(magic)) == 0)
+			return p;
+	}
+	return NULL;
+}
+
+static void
+xart_seed_from_file(void)
+{
+	uint64_t len;
+	ssize_t n;
+	int fd;
+
+	fd = open(g_xart_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;			/* first boot: nothing saved yet */
+	n = read(fd, g_xart_base + XART_PART1_OFF, XART_PART_MAX);
+	close(fd);
+	if (n <= 0)
+		return;
+	len = (uint64_t)n;
+	memcpy(g_xart_base + XART_LEN_OFF + 8, &len, sizeof(len));
+	*(volatile uint64_t *)(g_xart_base + XART_DIRTY_OFF) = 0;
+	fprintf(stderr, "lantern-host: xART seed loaded %" PRIu64
+		" bytes from %s\n", len, g_xart_path);
+}
+
+static void *
+xart_persist_thread(void *arg)
+{
+	(void)arg;
+	while (!stopping) {
+		struct timespec ts = {1, 0};
+
+		if (g_xart_base &&
+		    *(volatile uint64_t *)(g_xart_base + XART_DIRTY_OFF)) {
+			uint64_t len = *(volatile uint64_t *)
+			    (g_xart_base + XART_LEN_OFF + 8);
+			int fd;
+
+			if (len > XART_PART_MAX)
+				len = XART_PART_MAX;
+			fd = open(g_xart_path, O_WRONLY | O_CREAT | O_TRUNC |
+			    O_CLOEXEC, 0600);
+			if (fd >= 0) {
+				ssize_t w = write(fd, g_xart_base + XART_PART1_OFF,
+				    (size_t)len);
+
+				close(fd);
+				fprintf(stderr, "lantern-host: xART seed saved "
+					"%" PRIu64 " bytes (%zd) to %s\n", len, w,
+					g_xart_path);
+			}
+			*(volatile uint64_t *)(g_xart_base + XART_DIRTY_OFF) = 0;
+		}
+		nanosleep(&ts, NULL);
+	}
+	return NULL;
+}
+
+static void
+xart_start(void *ram, uint64_t ram_bytes, const char *shm_path)
+{
+	const char *env = getenv("LANTERN_XART_STATE");
+	unsigned char *w = NULL;
+	pthread_t t;
+	int i;
+
+	for (i = 0; i < 100 && !w && !stopping; i++) {
+		struct timespec ts = {0, 100000000};
+
+		w = find_xart_window(ram, ram_bytes);
+		if (!w)
+			nanosleep(&ts, NULL);
+	}
+	if (!w) {
+		fprintf(stderr, "lantern-host: no xART window found\n");
+		return;
+	}
+	g_xart_base = w;
+	if (env && *env)
+		snprintf(g_xart_path, sizeof(g_xart_path), "%s", env);
+	else
+		snprintf(g_xart_path, sizeof(g_xart_path), "%s.xart", shm_path);
+	xart_seed_from_file();
+	fprintf(stderr, "lantern-host: xART window at +%#" PRIx64
+		", state %s\n", (uint64_t)(w - (unsigned char *)ram), g_xart_path);
+	if (pthread_create(&t, NULL, xart_persist_thread, NULL) == 0)
+		pthread_detach(t);
+}
 
 static int parse_address(const char *text, uint64_t *value)
 {
@@ -224,6 +342,8 @@ int main(int argc, char **argv)
 	fprintf(stderr, "lantern-host: shared RAM [%#" PRIx64 ", %#" PRIx64
 		"), mailbox %#" PRIx64 "\n", ram_base, ram_base + ram_size,
 		(uint64_t)mailbox->self_phys);
+
+	xart_start(ram, (uint64_t)st.st_size, argv[1]);
 
 	range = (RvgMemoryRange){ram_base, ram_size, ram};
 	map = (RvgMemoryMap){&range, 1};

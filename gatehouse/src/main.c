@@ -787,6 +787,7 @@ static int load_and_jump(void)
 	u64 rd_len = 0, rd_off = 0;
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	u64 mb_off = 0;
+	u64 xa_off = 0;
 #endif
 	int init_arg = 0;
 	u32 intx_lines = 0;
@@ -903,6 +904,13 @@ static int load_and_jump(void)
 	mb_off = top_off;
 	top_off += GH_PAGE;
 #endif
+	/*
+	 * The xART host-state window (see gh.h): the persisted keystore seeds.
+	 * It rides in the same reserved kernel window as the mailbox, so it
+	 * survives after XNU takes over and the co-located service can map it.
+	 */
+	xa_off = top_off;
+	top_off += GH_XART_STATE_SIZE;
 	/*
 	 * AllocatePages() counts 4 KiB pages whatever the CPU's translation
 	 * granule is, so the count must use GH_EFI_PAGE.  GH_PAGE stays in the
@@ -1049,6 +1057,8 @@ static int load_and_jump(void)
 	if (gh_lantern_mailbox_init(img + mb_off) != 0)
 		return -1;
 #endif
+	gh_xart_state_init(img + xa_off, m.link_base - img,
+	    GH_EANGETSIZE_VA + 4);
 	if (rd_len) {
 		gh_memcpy((u8 *)img + rd_off, rd_payload, rd_len);
 		gh_loghex("ramdisk         : ", img + rd_off);

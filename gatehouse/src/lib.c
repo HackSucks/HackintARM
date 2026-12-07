@@ -1032,6 +1032,140 @@ static void gh_aes_write(u64 ipa, u32 size, u64 value)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* xART host state: the guest's persisted keystore seeds (see gh.h).    */
+
+static u8 *g_xart_pa;
+static u64 g_xart_kva_base;	/* kva(pa) = pa + g_xart_kva_base */
+
+
+#define XART_MAGIC(p)  (*(volatile u64 *)((p) + 0x00))
+#define XART_DIRTY(p)  (*(volatile u64 *)((p) + 0x08))
+#define XART_LEN(p, i) (*(volatile u64 *)((p) + 0x10 + 8u * (i)))
+#define XART_DATA(p, i) ((p) + GH_XART_HDR + (u64)(i) * GH_XART_PART_MAX)
+
+void
+gh_xart_state_init(u64 pa, u64 kva_base, u64 ret_gadget)
+{
+	volatile u64 *fake, *vt;
+
+	g_xart_pa = (u8 *)pa;
+	g_xart_kva_base = kva_base;
+	/*
+	 * load()/save() call ean() and then retain/release the object it
+	 * returns.  Point that at a static fake whose vtable entries are a bare
+	 * `ret` (ret_gadget); the object is only read, never used.  The seed
+	 * data and magic are left alone: the co-located service seeds them from
+	 * durable storage before the guest reaches the keystore.
+	 */
+	/*
+	 * Stamp an empty window so the co-located service can find it by its
+	 * magic and seed it from durable storage; do not clobber a window the
+	 * service has already filled this boot.
+	 */
+	if (XART_MAGIC(g_xart_pa) != GH_XART_MAGIC) {
+		XART_DIRTY(g_xart_pa) = 0;
+		XART_LEN(g_xart_pa, 0) = 0;
+		XART_LEN(g_xart_pa, 1) = 0;
+		XART_MAGIC(g_xart_pa) = GH_XART_MAGIC;
+	}
+	fake = (volatile u64 *)(g_xart_pa + GH_XART_FAKE);
+	vt = (volatile u64 *)(g_xart_pa + GH_XART_FAKE_VT);
+	fake[0] = (u64)(g_xart_pa + GH_XART_FAKE_VT) + g_xart_kva_base;
+	vt[4] = ret_gadget;	/* vtable + 0x20: retain */
+	vt[5] = ret_gadget;	/* vtable + 0x28: release */
+}
+
+/* "xrtC" = workspace partition 0, "xrtP" = persistent partition 1. */
+static u32
+gh_xart_part(u32 tag)
+{
+	return (tag == 0x78727443u) ? 0u : 1u;
+}
+
+/*
+ * Service one patched EAN entry point.  The guest arguments land in regs[1..3]
+ * (x1..x3) after `this` in regs[0].  Across the four entry points the tag (a
+ * 32-bit "xrtC"/"xrtP"), the buffer pointer and the length are not in a fixed
+ * slot, so identify them by kind: the tag is the "xrt?" constant, the buffer
+ * is the one argument that translates as a guest VA, and the length is the
+ * remaining one.
+ */
+static void
+gh_xart_hvc(u32 op, u64 *regs)
+{
+	u8 *st = g_xart_pa;
+	u32 tag, part;
+	int i, ti = -1, bi = -1;
+	u64 bufva = 0, buflen = 0, pa;
+
+	if (!st) {
+		regs[0] = (u64)-1;
+		return;
+	}
+	if (op == 0) {			/* ean() -> fake object */
+		regs[0] = (u64)(st + GH_XART_FAKE) + g_xart_kva_base;
+		return;
+	}
+	for (i = 1; i <= 3; i++) {
+		u32 lo = (u32)regs[i];
+
+		if (lo == 0x78727443u || lo == 0x78727450u) {
+			ti = i;
+			break;
+		}
+	}
+	for (i = 1; i <= 3; i++) {
+		if (i == ti) {
+			continue;
+		}
+		if (gh_guest_pa(regs[i], &pa) == 0) {
+			bi = i;
+			bufva = regs[i];
+			break;
+		}
+	}
+	for (i = 1; i <= 3; i++) {
+		if (i != ti && i != bi) {
+			buflen = regs[i];
+			break;
+		}
+	}
+	tag = ti >= 0 ? (u32)regs[ti] : 0x78727450u;
+	part = gh_xart_part(tag);
+	if (op == 1) {			/* eanGetSize(tag) */
+		regs[0] = (XART_MAGIC(st) == GH_XART_MAGIC)
+		    ? XART_LEN(st, part) : 0;
+		return;
+	}
+	if (bi < 0 || gh_guest_pa(bufva, &pa) != 0) {
+		regs[0] = (u64)-1;
+		return;
+	}
+	if (buflen == 0 || buflen > GH_XART_PART_MAX) {
+		buflen = GH_XART_PART_MAX;
+	}
+	if (op == 3) {			/* eanWrite(tag, buf, len) */
+		gh_aes_copy(pa, (u64)XART_DATA(st, part), (u32)buflen);
+		XART_LEN(st, part) = buflen;
+		XART_MAGIC(st) = GH_XART_MAGIC;
+		XART_DIRTY(st) = 1;
+		regs[0] = 0;
+	} else {			/* eanRead(tag, buf, len) */
+		u64 ln = XART_LEN(st, part);
+
+		if (XART_MAGIC(st) != GH_XART_MAGIC || ln == 0) {
+			regs[0] = (u64)-1;
+			return;
+		}
+		if (ln > buflen) {
+			ln = buflen;
+		}
+		gh_aes_copy((u64)XART_DATA(st, part), pa, (u32)ln);
+		regs[0] = 0;
+	}
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1040,6 +1174,11 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 
+		if ((imm & 0xfffcu) == GH_XART_HVC) {
+			gh_xart_hvc(imm & 3u, regs);
+			/* HVC's preferred return address is the next insn. */
+			return elr;
+		}
 		if ((imm & 0xff00u) == GH_PROBE_MAGIC) {
 			gh_probe_hit(imm & 0xffu, elr - 4, regs);
 			/* HVC's preferred return address is the next insn. */
