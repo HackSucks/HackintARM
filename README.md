@@ -19,9 +19,12 @@ reports 5.80 GB of the 6 GiB (it previously reported the upper half, 2.92 GB,
 which also starved `WallpaperAgent` into a black desktop). The machine name,
 processor and serial are set from `config.txt` (`model=`, `chip=`,
 `serial-number=`); with `chip=` empty, About reports the CPU the machine
-actually runs on. The `?`
-Dock icons are AppOS cryptex apps whose icon cache has not been rebuilt; Safari
-and the others are present and launch.*
+actually runs on. Early bring-up images grafted the AppOS cryptex onto the
+System root, so Safari landed at `/System/Applications/Safari.app` while the
+shipped Dock and the Safari LaunchAgents address `/System/Cryptexes/App/...`
+(the cryptex's real mount); that path was empty, so the Dock drew `?` for
+Safari even though the app could still launch by bundle id. `mkimage.sh` now
+grafts AppOS at `Preboot:Cryptexes/App`, where that symlink resolves.*
 
 ![macOS Setup Assistant running under HackintARM](docs/oobe.png)
 
@@ -40,10 +43,12 @@ completes the first-boot OOBE, unlocks the login keybag, creates `gui/501`, and
 reaches a desktop through Lantern. SMP, stage 2, the paravirtual GPU, input and
 the display path all work.
 
-The remaining work is platform services rather than boot: the SEP-backed
-D-key/UIK that activation, iCloud and the App Store need; Apple Silicon SMBIOS
-details; and the bare-metal port. The home-folder/firmlink and post-login OOBE
-issues are fixed in the image builder.
+The remaining work is platform services rather than boot. The keystore state
+persists now — the XART seeds survive a reboot — so the only D-key gap left is
+that nothing creates the D-key yet: that needs the Apple Virtual Platform
+identity/PKA host device. Also left: the cryptex app icons and the bare-metal
+port. The home-folder/firmlink and post-login OOBE issues are fixed in the
+image builder.
 
 | Area | State |
 |---|---|
@@ -57,7 +62,7 @@ issues are fixed in the image builder.
 | Machine identity (`product-name`) and full `hw.memsize` | done in Gatehouse + `HackintARMFixup` |
 | Data-side firmlinks (Finder home/Dock) | fixed in `mkcombined` |
 | Post-login OOBE reports FINISHED and stops rerunning | fixed in `mkimage.sh`/quiet-oobe |
-| SEP-backed D-key/UIK (activation, iCloud, App Store, iMessage) | **in progress — the main wall** |
+| D-key/UIK (activation, iCloud, App Store, iMessage) | XART seed store persists across reboot; the D-key itself is not created yet (needs the AVP identity/PKA host device) |
 | Apple Silicon identity: model/chip/serial from `config.txt`, `tools/gensmbios-silicon` | done |
 | Bare-metal AArch64 | next |
 
@@ -183,10 +188,12 @@ QUIET_OOBE=1 \
   checkpoint `ENOSPC` under TCG.
 - `QUIET_OOBE=1` installs the TCG-only workload toggles (hang detector,
   Spotlight indexing, and the completed Setup Assistant state).
-- `SYSTEMOS` / `APPOS` are decrypted cryptex images union-overlaid on the
-  System volume; `DYLD` is the decompressed `System/Library/dyld` directory and
-  `LSS` the transplanted `libLaunchServicesSupport.dylib`. The wizard's prepare
-  step fills all four for a fresh IPSW build.
+- `SYSTEMOS` is a decrypted cryptex image union-overlaid on the System volume;
+  `APPOS` is the AppOS cryptex, grafted at `Preboot:Cryptexes/App` so it lands
+  at `/System/Cryptexes/App` (not overlaid on the System volume — see above).
+  `DYLD` is the decompressed `System/Library/dyld` directory and `LSS` the
+  transplanted `libLaunchServicesSupport.dylib`. The wizard's prepare step fills
+  all four for a fresh IPSW build.
 - `PREBOOT_OS` / `PREBOOT_APP` (with `_HASH` and `_TC`) graft the cryptexes
   under `Preboot/…/cryptex1/current`. Omit them and libignition skips the graft,
   which is the bring-up path.
@@ -367,10 +374,10 @@ tree.
 
 ## Finishing the port
 
-1. **SEP-backed keystore** — supply the persistent D-key/UIK (a virtual-SEP
-   keystore over the AES/XART path) so activation, iCloud, the App Store and
-   iMessage stop failing with `Invalid UIK/UCRT`.
-2. **SMBIOS** — a SMBIOS-only GenSMBIOS fork that emits Apple Silicon values
-   matching the VMApple machine type.
-3. **Bare metal** — Trestle standalone, AIC-over-GIC, the PAuth path on A76,
+1. **D-key creation** — the keystore state persists now (the XART seeds survive
+   a reboot), but nothing creates the D-key yet. It needs the Apple Virtual
+   Platform identity/PKA host device (a virtio identity backend) so
+   `mobileactivationd` and the D-key/UIK path run; that is also the gateway to
+   activation, iCloud, the App Store and iMessage.
+2. **Bare metal** — Trestle standalone, AIC-over-GIC, the PAuth path on A76,
    the lantern-service GPU guest, and big.LITTLE scheduling experiments.
