@@ -212,6 +212,9 @@ trestle_status trestle_platform_contribute(const trestle_platform *p,
                                            trestle_adt *adt);
 
 // Entry point.  Called once the machine description is known, before XNU runs.
-trestle_status trestle_main(const trestle_machine *machine);
+// Builds the platform's device tree into machine->dt_base (bounded by
+// dt_capacity) and returns its serialised size in *written_out, which the
+// caller needs for boot_args->deviceTreeSize.  written_out may be null.
+trestle_status trestle_main(const trestle_machine *machine, usize *written_out);
 
 #endif // TRESTLE_H

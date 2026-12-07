@@ -39,4 +39,11 @@ trestle_machine *trestle_machine_avp(void);
 // which describe the machine the description was written for.
 void trestle_machine_set_memory(trestle_machine *m, u64 base, u64 size);
 
+// Fill in the boot's CPU count.  The published CPU nodes, the GIC
+// redistributor region and the cpus= boot argument all follow from it, so the
+// boot has to state it: it is the number of vCPUs the machine actually runs,
+// and a tree claiming more or fewer makes AppleARMGICv3 panic or XNU wait for
+// CPUs that never come online.
+void trestle_machine_set_cpus(trestle_machine *m, u32 count);
+
 #endif // TRESTLE_MACHINES_H

@@ -298,3 +298,14 @@ void trestle_machine_set_memory(trestle_machine *m, u64 base, u64 size)
     if (base > m->soc_base)
         m->soc_size = base - m->soc_base;
 }
+
+// The redistributor is a run of 128 KiB frames, one per CPU (AppleARMGICv3
+// refuses a region that is not a multiple of 128K), so the count and the region
+// move together.
+void trestle_machine_set_cpus(trestle_machine *m, u32 count)
+{
+    if (m == 0 || count == 0)
+        return;
+    m->cpu_count = count;
+    m->gic_redist_size = (u64)count * 0x20000ull;
+}

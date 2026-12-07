@@ -62,7 +62,7 @@ static u32 trestle_counter_hz(void)
 #endif
 }
 
-trestle_status trestle_main(const trestle_machine *machine)
+trestle_status trestle_main(const trestle_machine *machine, usize *written_out)
 {
     trestle_boot_clock clock;
     trestle_status     st;
@@ -99,5 +99,7 @@ trestle_status trestle_main(const trestle_machine *machine)
         for (i = 0; i < written; i++)
             ((u8 *)(usize)machine->dt_base)[i] = g_adt_out[i];
     }
+    if (written_out != 0)
+        *written_out = written;
     return TRESTLE_OK;
 }
