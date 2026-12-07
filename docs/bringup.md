@@ -312,12 +312,47 @@ What still fails for want of a D-key/UIK is activation and other SEP-gated
 services — `mobileactivationd` aborts with `Invalid UIK/UCRT`. The login keybag
 on this image's non-content-protected Data volume unlocks without the D-key.
 
-Next for the porting work: give the emulated platform a persistent D-key — an
-in-memory `AppleVPKeyStore` fixup that supplies one, or a small virtual-SEP
-keystore that generates and stores it through the AES/XART path — both to fix
-activation and because bare-metal AArch64 will not have this exception. The
-account and its keybag are already on disk, so this needs no timeout and no
-reinstall; the image should be preserved rather than rebuilt.
+### D-key: what the binary shows and the decided design
+
+Reading the shipped `com.apple.driver.AppleVPKeyStore` and
+`AppleVirtualPlatform` kexts (KC 12377.121.6) pins the path:
+
+- `AppleKeyStore::_create_d_key_internal` makes a **random 32-byte D-key** and
+  wraps it with `_wrap_data(…, _hw_crypt, …)`; `_hw_crypt` drives
+  `AppleS8000AESAccelerator::performAES` (it panics, not returns, on failure).
+- `AppleKeyStore::_get_domain_key` (class 4) lazily calls `_xart_load_dkey(1)`;
+  `_oik_init` does `_xart_blob_read(8, …)` — `0` loads, `-3` ("creating new oik
+  data") creates, anything else fails.
+- The persistent state is the **xART seeds** blob: `AppleVirtualPlatformXART::load`
+  is `eanGetSize` + `eanRead("xrtC"/"xrtP")` + parse; `save` serializes the
+  seeds and `eanWrite`s them (≤0x23000 bytes), through `AppleNVMeEAN` (the
+  `com.apple.iokit.AppleVirtIOStorage` EAN, normally SEP-protected).
+
+Today `gatehouse/src/patch.c` (`patch_sep_xart_load_skip`) replaces
+`AppleVirtualPlatformXART::load`/`save` with `mov w0,#0; ret` — a no-op
+"success" — because `ean()` blocks without a SEP. So the seeds blob is never
+read or written, the D-key is recreated in RAM each boot, and `__d_key_set`
+never persists.
+
+Decided design (works on metal and on QEMU): the seeds blob persists in a
+**fixed reserved RAM window** owned by the co-located **lantern-service** (the
+second EL1 guest that also owns the GPU). Gatehouse services an HVC from a
+patched `AppleVirtualPlatformXART` (VA→PA via `gh_guest_va_to_pa`) that copies
+the blob to/from the window; the service mirrors the window to the target's
+durable storage. EL2 cannot do it: after `ExitBootServices` Gatehouse has no
+block path, and the keystore touches the window before the guest could use VFS.
+On QEMU the service role is `lantern-host` (it maps the same window in the
+shared RAM and persists it to a host file), so the guest-side window, DT node
+and patch are identical on both — only the durable medium differs.
+
+The account and its keybag are already on disk, so this needs no reinstall; the
+image is preserved rather than rebuilt.
+
+Caveat: this makes the *local* keystore correct. What `mobileactivationd` calls
+`UIK/UCRT` is a separate device-attestation chain (`signing.c`
+DAK→DCRT→UCRT/SCRT, `sw_pka.c` device-id/chip/board/fuse checks) rooted in
+Apple's PKI; a local D-key is necessary but may not make Apple's servers accept
+a fabricated identity (genuine Apple-silicon VMs also cannot use iCloud/iMessage).
 
 - `AppleKeyStoreUserClient` opens from `contextstored` (and briefly
   `audiomxd`) are denied by MACF; the key-store daemon itself is not denied.
