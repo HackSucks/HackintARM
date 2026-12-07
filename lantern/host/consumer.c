@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 #include <reims_vgpu.h>
 #include "consumer.h"
 #include "input.h"
@@ -42,6 +43,81 @@ static void win_close(void *ctx)
 {
 	(void)ctx;
 	stopping = 1;
+}
+
+/* ---- readback sink ----------------------------------------------------- */
+/*
+ * With LANTERN_SINK=/path/frame.ppm set, each guest present is encoded into a
+ * frame target and read back on the CPU, then written as a P6 PPM.  This is
+ * the scanout sink the co-located service owns on real metal: it reads the
+ * frame the guest presented without needing the host's window, so it works on
+ * a machine with no GPU-backed display (a headless compositor cannot accept a
+ * Vulkan swapchain, so the window path alone stays black).
+ */
+struct sink {
+	RvgDisplay *display;
+	RvgFrameTarget *target;
+	uint32_t width, height;
+	unsigned char *pixels;
+	const char *path;
+	int ready;
+};
+
+static void
+sink_new_frame(void *ctx)
+{
+	struct sink *s = ctx;
+	RvgFrame *frame = NULL;
+	RvgStatus st;
+	char tmp[512];
+	FILE *f;
+
+	if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) || !s->path)
+		return;
+	st = rvg_display_encode_frame(s->display, s->target, NULL, &frame);
+	if (st != RVG_OK)
+		return;
+	st = rvg_frame_commit(frame);
+	if (st == RVG_OK)
+		st = rvg_frame_wait(frame);
+	if (st == RVG_OK)
+		st = rvg_frame_target_read_pixels(s->target, s->pixels,
+		    (size_t)s->width * 4, (size_t)s->width * s->height * 4);
+	rvg_frame_release(frame);
+	if (st != RVG_OK)
+		return;
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", s->path);
+	f = fopen(tmp, "wb");
+	if (!f)
+		return;
+	fprintf(f, "P6\n%u %u\n255\n", s->width, s->height);
+	{
+		size_t npix = (size_t)s->width * s->height;
+		unsigned char *rgb = malloc(npix * 3);
+		size_t i, wrote = 0;
+
+		if (!rgb) {
+			fclose(f);
+			remove(tmp);
+			return;
+		}
+		for (i = 0; i < npix; i++) {
+			rgb[i * 3 + 0] = s->pixels[i * 4 + 2]; /* R (BGRA8) */
+			rgb[i * 3 + 1] = s->pixels[i * 4 + 1]; /* G */
+			rgb[i * 3 + 2] = s->pixels[i * 4 + 0]; /* B */
+		}
+		wrote = fwrite(rgb, 1, npix * 3, f);
+		free(rgb);
+		fflush(f);
+		fsync(fileno(f));
+		fclose(f);
+		if (wrote != npix * 3)
+			fprintf(stderr,
+			    "lantern-host: sink short write %zu/%zu (%ux%u)\n",
+			    wrote, npix * 3, s->width, s->height);
+		rename(tmp, s->path);
+	}
 }
 
 static void log_line(void *ctx, RvgLogLevel level, const char *target,
@@ -104,6 +180,8 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	RvgWindowConfig window_config = {0};
 	RvgWindowCallbacks win_cb = {0};
 	RvgDisplayConfig display_config = {0};
+	RvgDisplayCallbacks disp_cb = {0};
+	struct sink sink = {0};
 	RvgDevice *gfx = NULL;
 	RvgIOSurfaceDevice *iosfc = NULL;
 	RvgDisplay *display = NULL;
@@ -204,6 +282,13 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 	/* QEMU's apple-gfx uses a 400x300 mm panel; a window adopts the screen's. */
 	display_config.width_millimeters = 400.0;
 	display_config.height_millimeters = 300.0;
+	sink.path = getenv("LANTERN_SINK");
+	if (sink.path) {
+		disp_cb.struct_size = sizeof(disp_cb);
+		disp_cb.ctx = &sink;
+		disp_cb.new_frame = sink_new_frame;
+		display_config.callbacks = &disp_cb;
+	}
 	display_config.window = &window_config;
 	status = rvg_display_create(gfx, &display_config, &display);
 	if (status != RVG_OK)
@@ -211,6 +296,30 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 			rvg_status_message(status));
 	else
 		fprintf(stderr, "lantern-host: display created (windowed)\n");
+
+	if (sink.path && display) {
+		RvgFrameTargetConfig tcfg = {0};
+
+		tcfg.struct_size = sizeof(tcfg);
+		tcfg.width = window_config.mode_width;
+		tcfg.height = window_config.mode_height;
+		tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
+		sink.width = tcfg.width;
+		sink.height = tcfg.height;
+		sink.display = display;
+		sink.pixels = malloc((size_t)sink.width * sink.height * 4);
+		if (sink.pixels &&
+		    rvg_frame_target_create(gfx, &tcfg, &sink.target) == RVG_OK) {
+			__atomic_store_n(&sink.ready, 1, __ATOMIC_RELEASE);
+			fprintf(stderr,
+			    "lantern-host: readback sink -> %s (%ux%u PPM)\n",
+			    sink.path, sink.width, sink.height);
+		} else {
+			fprintf(stderr, "lantern-host: readback sink setup failed\n");
+			free(sink.pixels);
+			sink.pixels = NULL;
+		}
+	}
 
 	/*
 	 * Both devices exist now, so the guest may talk to us.  This is the
@@ -354,6 +463,10 @@ int lantern_host_consume(const struct lantern_host_transport *transport)
 
 done:
 	__atomic_store_n(&transport->mailbox->host_ready, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&sink.ready, 0, __ATOMIC_RELEASE);
+	if (sink.target)
+		rvg_frame_target_release(sink.target);
+	free(sink.pixels);
 	if (display)
 		rvg_display_release(display);
 	if (gfx)
