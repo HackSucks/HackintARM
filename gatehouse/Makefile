@@ -26,6 +26,16 @@ ifdef LANTERN
 CFLAGS += -DGH_LANTERN_HOST_TRANSPORT=1
 endif
 
+# TRESTLE_TREE=1 builds the device tree with Trestle (the standalone platform
+# library) in place of the ESP's gatehouse.adt.  The library is compiled for the
+# UEFI target and linked in; see trestle/Makefile's `coff` target.
+TRESTLE_INCLUDES :=
+ifdef TRESTLE_TREE
+CFLAGS += -DGH_TREE_FROM_TRESTLE=1
+TRESTLE_LIB := ../trestle/libtrestle-coff.a
+TRESTLE_INCLUDES := $(wildcard ../trestle/include/*.h)
+endif
+
 ifdef STALL
 CFLAGS += -DGH_ATTACH_STALL_MS=$(STALL)
 endif
@@ -38,19 +48,23 @@ SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c 
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c
 OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o
-HDRS := $(wildcard include/*.h)
+HDRS := $(wildcard include/*.h) $(TRESTLE_INCLUDES)
 
 LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
            /base:0x40200000
 
-.PHONY: all clean
+.PHONY: all clean trestle-coff
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(LD) $(LDFLAGS) $(OBJS)
+$(TARGET): $(OBJS) $(TRESTLE_LIB)
+	$(LD) $(LDFLAGS) $(OBJS) $(TRESTLE_LIB)
 	@echo "built $(TARGET):"
 	@file $(TARGET)
+
+$(TRESTLE_LIB): trestle-coff ;
+trestle-coff:
+	$(MAKE) -C ../trestle coff
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@

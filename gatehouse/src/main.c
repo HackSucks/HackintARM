@@ -15,6 +15,10 @@
 #include "version.h"
 #include "trestle_version.h"
 #include "lantern_version.h"
+#ifdef GH_TREE_FROM_TRESTLE
+#include "trestle.h"
+#include "machines.h"
+#endif
 
 static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
@@ -766,7 +770,10 @@ static u64 read_ramdisk(EFI_FILE_PROTOCOL *root, const u8 **payload)
 static int load_and_jump(void)
 {
 	EFI_FILE_PROTOCOL *root;
-	void *kfile = 0, *dtfile = 0;
+	void *kfile = 0;
+#ifndef GH_TREE_FROM_TRESTLE
+	void *dtfile = 0;
+#endif
 	u64 ksize = 0, dtsize = 0;
 	gh_macho m;
 	u64 span, alloc_sz, npages;
@@ -783,10 +790,30 @@ static int load_and_jump(void)
 #endif
 	int init_arg = 0;
 	u32 intx_lines = 0;
+	struct gh_config cfg;
 
 	root = open_root();
 	if (!root) {
 		return -1;
+	}
+
+	/*
+	 * The optional configuration, read before anything that consumes it --
+	 * in particular the CPU count, which the device tree's /cpus and the
+	 * GIC redistributor region follow from.  \gatehouse\config.txt sits next
+	 * to the kernel on the ESP; an absent file keeps every default.
+	 */
+	gh_config_defaults(&cfg);
+	{
+		u64 csize = 0;
+		u8 *cfile = read_file_opt(root, L"\\gatehouse\\config.txt",
+		    &csize, 1);
+
+		if (cfile) {
+			gh_config_parse(&cfg, (const char *)cfile, csize);
+			BS->FreePool(cfile);
+		}
+		gh_config_describe(&cfg);
 	}
 
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
@@ -1077,6 +1104,40 @@ static int load_and_jump(void)
 	 * values -- the PCIe INTx fold below needs /arm-io/pcie's line count.
 	 */
 	dt_phys = img + dt_off;
+#ifdef GH_TREE_FROM_TRESTLE
+	/*
+	 * Build the tree with Trestle, the platform library, in place of the
+	 * ESP's gatehouse.adt.  The two trees are the same -- tools/adt_diff.py
+	 * checks them node for node -- so this is the standalone extraction
+	 * running on the boot path.  The boot facts Trestle cannot know (RAM,
+	 * the panic region, the CPU count) are filled in first; the machine
+	 * description carries the rest.
+	 */
+	{
+		trestle_machine *tm = trestle_machine_qemu_virt();
+		usize twritten = 0;
+
+		tm->dt_base = dt_phys;
+		tm->dt_capacity = GH_DT_MAX;
+		tm->panic_phys = img + panic_off;
+		tm->panic_size = GH_PANIC_SIZE;
+		trestle_machine_set_memory(tm, gh_memory_base(),
+		    gh_memory_size() - GH_VRAM_SIZE);
+		trestle_machine_set_cpus(tm,
+		    cfg.cpus_set ? cfg.cpus : tm->cpu_count);
+
+		if (trestle_main(tm, &twritten) == TRESTLE_OK && twritten != 0) {
+			dtsize = (u64)twritten;
+			gh_log("device tree     : built by Trestle\n");
+			gh_loghex("device tree     : ", dt_phys);
+			gh_loghex("device tree size: ", dtsize);
+		} else {
+			gh_log("trestle build failed\n");
+			dtsize = 0;
+			dt_phys = 0;
+		}
+	}
+#else
 	dtfile = read_file(root, L"\\gatehouse\\gatehouse.adt", &dtsize);
 	if (dtfile && dtsize) {
 		if (dtsize > GH_DT_MAX) {
@@ -1091,6 +1152,7 @@ static int load_and_jump(void)
 		dtsize = 0;
 		dt_phys = 0;
 	}
+#endif
 	if (dtsize) {
 		const u8 *v = 0;
 		u32 vlen = 0;
@@ -1390,23 +1452,10 @@ static int load_and_jump(void)
 		 * Both are absent on an ordinary boot, which then gets exactly
 		 * the command line Gatehouse always passed.
 		 */
-		struct gh_config cfg;
 		char extra[160];
 		u64 ei = 0;
 
 		extra[0] = 0;
-		gh_config_defaults(&cfg);
-		{
-			u64 csize = 0;
-			u8 *cfile = read_file_opt(root,
-			    L"\\gatehouse\\config.txt", &csize, 1);
-
-			if (cfile) {
-				gh_config_parse(&cfg, (const char *)cfile, csize);
-				BS->FreePool(cfile);
-			}
-			gh_config_describe(&cfg);
-		}
 		{
 			u64 bsize = 0;
 			u8 *bfile = read_file_opt(root,

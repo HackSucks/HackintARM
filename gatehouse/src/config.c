@@ -224,6 +224,14 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 				c->debug_set = 1;
 				applied++;
 			}
+		} else if (cfg_key_is(key, klen, "cpus")) {
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n >= 1 && n <= 256) {
+				c->cpus = n;
+				c->cpus_set = 1;
+				applied++;
+			}
 		}
 	}
 	return applied;
@@ -242,6 +250,10 @@ void gh_config_describe(const struct gh_config *c)
 		gh_uart_puthex(c->debug);
 	} else {
 		gh_uart_puts("off");
+	}
+	if (c->cpus_set) {
+		gh_uart_puts(" cpus=");
+		gh_uart_putdec((u64)c->cpus);
 	}
 	gh_uart_putc('\n');
 	if (c->bootargs[0]) {

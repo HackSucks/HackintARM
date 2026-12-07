@@ -45,6 +45,14 @@ struct gh_config {
 	 * entirely if boot_log is off). */
 	int debug_set;
 	u32 debug;
+
+	/* Number of CPUs the platform publishes.  `cpus_set` says whether the
+	 * user chose them; when it is 0 the loader uses the machine
+	 * description's own count.  The tree's /cpus, the GIC redistributor
+	 * region and cpus= in the command line all follow from it, and it has
+	 * to match QEMU's -smp. */
+	int cpus_set;
+	u32 cpus;
 };
 
 void gh_config_defaults(struct gh_config *c);
