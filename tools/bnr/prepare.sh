@@ -114,12 +114,27 @@ if [ -s "$WORK/systemos.dmg" ]; then
 	fi
 fi
 
-echo "== trust cache with the transplanted dylib =="
-if [ -s "$WORK/trustcache.release.vma2" ] && [ -s "$WORK/lss.dylib" ]; then
-	python3 tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
-		--out "$WORK/trustcache.done" "$WORK/lss.dylib"
-elif [ -s "$WORK/trustcache.release.vma2" ]; then
-	cp "$WORK/trustcache.release.vma2" "$WORK/trustcache.done"
+echo "== trust cache with the transplanted dylib and the cryptexes =="
+#
+# The System and App cryptexes are overlaid on the System volume, and macOS 27
+# keeps the dyld shared cache in SystemOS, so their binaries must be named by
+# the boot trust cache this firmware hands XNU.  mkimage grafts the cryptex
+# trust caches into Preboot only when PREBOOT_OS/APP are set (the full path);
+# on the bring-up path nothing grafts them, so fold their entries into the
+# static cache here.  --merge dedupes by cdhash, so this is idempotent.
+if [ -s "$WORK/trustcache.release.vma2" ]; then
+	merge_args=()
+	[ -s "$WORK/systemos.trustcache" ] && merge_args+=(--merge "$WORK/systemos.trustcache")
+	[ -s "$WORK/appos.trustcache" ] && merge_args+=(--merge "$WORK/appos.trustcache")
+	lss_args=()
+	[ -s "$WORK/lss.dylib" ] && lss_args+=("$WORK/lss.dylib")
+	if [ "${#merge_args[@]}" -gt 0 ] || [ "${#lss_args[@]}" -gt 0 ]; then
+		python3 tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
+			--out "$WORK/trustcache.done" \
+			"${merge_args[@]}" "${lss_args[@]}"
+	else
+		cp "$WORK/trustcache.release.vma2" "$WORK/trustcache.done"
+	fi
 fi
 
 echo "== iSC container =="

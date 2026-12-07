@@ -86,7 +86,15 @@ fi
 [ -s "$kex" ] && cp "$kex" build/esp/gatehouse/
 if [ -s "$WORK/trustcache.done" ]; then
 	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
+elif [ -s build/trustcache.release.vma2 ]; then
+	echo "assemble: $WORK/trustcache.done missing; using build/trustcache.release.vma2" >&2
+	cp build/trustcache.release.vma2 build/esp/gatehouse/trustcache
 else
+	# Never silently fall back to the pristine IPSW cache: it lacks the
+	# transplanted libLaunchServicesSupport and the cryptex binaries, so AMFI
+	# rejects them and userspace crash-loops.  Say so loudly instead.
+	echo "assemble: WARNING: no merged trust cache; the pristine IPSW cache" >&2
+	echo "assemble: lacks the cryptex/libLaunchServicesSupport entries" >&2
 	cp kernel/trustcache.release.vma2 build/esp/gatehouse/trustcache
 fi
 
