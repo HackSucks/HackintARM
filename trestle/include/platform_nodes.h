@@ -39,14 +39,14 @@
 #define TRESTLE_PHANDLE_MEMORY                0x34
 #define TRESTLE_PHANDLE_PMGR                  0x35
 #define TRESTLE_PHANDLE_ARM_IO                0x36
-#define TRESTLE_PHANDLE_AES                   0x37
+#define TRESTLE_PHANDLE_AES                   0x3e
 #define TRESTLE_PHANDLE_UART0                 0x38
 #define TRESTLE_PHANDLE_GIC                   0x39
 #define TRESTLE_PHANDLE_AVP_CTRR              0x3a
 #define TRESTLE_PHANDLE_AVP_SEALED_REGISTERS  0x3b
 #define TRESTLE_PHANDLE_AVP_RTC               0x3c
 #define TRESTLE_PHANDLE_PL031_RTC             0x3d
-#define TRESTLE_PHANDLE_PVPANIC               0x3e
+#define TRESTLE_PHANDLE_PVPANIC               0x37
 #define TRESTLE_PHANDLE_PCIE                  0x3f
 #define TRESTLE_PHANDLE_PL061_BUTTONS         0x40
 #define TRESTLE_PHANDLE_IOSURFACE_MAPPER      0x41

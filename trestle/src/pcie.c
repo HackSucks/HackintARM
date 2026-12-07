@@ -25,9 +25,13 @@ trestle_status trestle_pcie_install(trestle_pcie *pcie)
     pcie->mmio_offset = 0;
     pcie->mmio_size = 0;
     pcie->mmio_pci_base = 0;
+    pcie->mmio64_offset = 0;
+    pcie->mmio64_size = 0;
+    pcie->mmio64_pci_base = 0;
     pcie->msi_frame_offset = 0;
     pcie->msi_frame_size = 0;
     pcie->intx_base = 0;
+    pcie->intx_line_count = 0;
     return TRESTLE_OK;
 }
 
@@ -52,6 +56,16 @@ trestle_status trestle_pcie_start(trestle_device *dev,
         pcie->mmio_size = w->size;
         pcie->mmio_pci_base = m->soc_base + w->offset;
     }
+    // The 64-bit aperture highmem adds; UEFI puts the modern-only virtio 64-bit
+    // BARs there, so the node has to translate it too or the guest cannot
+    // resolve the root disk's transport (the boot then waits in the picker).
+    w = trestle_machine_find_window(m, "pcie-mmio64");
+    if (w != 0) {
+        pcie->mmio64_offset = w->offset;
+        pcie->mmio64_size = w->size;
+        pcie->mmio64_pci_base = m->soc_base + w->offset;
+    }
+    pcie->intx_line_count = m->intx_line_count;
     // The GIC's message-based-interrupt frame, where the machine has one.  Its
     // absence is why this model publishes no "msi-frame-index": a machine with
     // only the ITS (QEMU virt) cannot service the AVP's GICv2m-shaped frames,
@@ -114,7 +128,8 @@ trestle_status trestle_pcie_contribute(trestle_device *dev, trestle_adt *adt)
     // implements -- and the PCI side is that same absolute address, because a
     // machine may decode its bus wherever it likes but here it is identity.
     {
-        u32 ranges[7];
+        u32   ranges[14];
+        usize cells;
 
         ranges[0] = 0x02000000;                     // 32-bit, non-prefetchable
         ranges[1] = (u32)pcie->mmio_pci_base;
@@ -123,13 +138,36 @@ trestle_status trestle_pcie_contribute(trestle_device *dev, trestle_adt *adt)
         ranges[4] = (u32)(pcie->mmio_offset >> 32);
         ranges[5] = (u32)pcie->mmio_size;
         ranges[6] = (u32)(pcie->mmio_size >> 32);
-        trestle_adt_set_u32v(adt, n, "ranges", ranges, 7);
+        cells = 7;
+        // The 64-bit window highmem adds, when the machine has one.  UEFI puts
+        // the modern-only virtio 64-bit BARs in it, so without this group the
+        // guest cannot resolve the root disk's transport.
+        if (pcie->mmio64_size != 0) {
+            ranges[7] = 0x03000000;                 // 64-bit, prefetchable
+            ranges[8] = (u32)pcie->mmio64_pci_base;
+            ranges[9] = (u32)(pcie->mmio64_pci_base >> 32);
+            ranges[10] = (u32)pcie->mmio64_offset;
+            ranges[11] = (u32)(pcie->mmio64_offset >> 32);
+            ranges[12] = (u32)pcie->mmio64_size;
+            ranges[13] = (u32)(pcie->mmio64_size >> 32);
+            cells = 14;
+        }
+        trestle_adt_set_u32v(adt, n, "ranges", ranges, cells);
     }
 
     // XNU's interrupt cells are raw GIC ids, so this is one too.
     trestle_adt_set_u32(adt, n, "interrupt-base", pcie->intx_base);
     trestle_adt_set_u32(adt, n, "device-interrupt-parent",
                         TRESTLE_PHANDLE_GIC);
+
+    // The root complex's INTx line fold, as a *machine* value: the guest's
+    // resolver must fold a slot onto the line four below only when the host
+    // root complex does.  A driver that does not know the property ignores it,
+    // and 0 means "a line per slot, do not fold".
+    if (pcie->intx_line_count != 0) {
+        trestle_adt_set_u32(adt, n, "interrupt-line-count",
+                            pcie->intx_line_count);
+    }
 
     if (pcie->msi_frame_size != 0) {
         trestle_adt_set_u32(adt, n, "msi-frame-index", 2);

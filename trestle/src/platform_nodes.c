@@ -233,7 +233,6 @@ static const u32_prop chosen_zero_u32[] = {
     { "max-env-partition", 0 },
     { "system-trusted", 0 },
     { "display-rotation", 0 },
-    { "amfi-allows-trust-cache-load", 0 },
     { "enable-sep-rm", 0 },
     { "dram-vendor-id", 0 },
     { "display-boot-rotation", 0 },
@@ -267,6 +266,10 @@ static const u32_prop chosen_zero_u32[] = {
 static const u32_prop chosen_set_u32[] = {
     { "protected-data-access", 1 },
     { "allow-whitelist-disable", 1 },
+    // The platform loads a trust cache (the Gatehouse-staged one carries the
+    // injected kext), and AMFI refuses to load it unless firmware says so.
+    // Present-and-one, as the bring-up tree publishes it.
+    { "amfi-allows-trust-cache-load", 1 },
     // The platform is running code Apple did not sign, and says so: AMFI would
     // otherwise expect Apple's signatures on everything it is asked to load.
     { "non-apple-or-untrusted-code", 1 },
@@ -334,6 +337,39 @@ static const char *const gic_compatible[] = {
     "gic,vmappl1", "ARM,gicv3", "arm,gic-v3",
 };
 
+// /chosen "boot-args".  The identity carries the flag set with a placeholder
+// cpus= value; the count is the machine's, so the command line, the CPU nodes
+// and the GIC redistributor region always describe the same machine.  The
+// kernel actually parses boot_args.CommandLine, which Gatehouse builds; this
+// property is the tree's own copy, which the platform and tools read back.
+static trestle_status set_boot_args(trestle_adt *adt, int chosen,
+                                    const trestle_machine *m)
+{
+    const trestle_machine_identity *id = (m != 0) ? m->identity : 0;
+    char        buf[192];
+    usize       n = 0;
+    const char *p;
+
+    if (id == 0 || id->boot_args == 0)
+        return TRESTLE_OK;
+
+    for (p = id->boot_args; *p != '\0' && n < sizeof(buf) - 1; p++) {
+        // "cpus=" is the one part of the template the machine fills in.
+        if (p[0] == 'c' && p[1] == 'p' && p[2] == 'u' && p[3] == 's' &&
+            p[4] == '=') {
+            n += (usize)put_literal(buf + n, "cpus=");
+            n += (usize)put_number(buf + n, m->cpu_count);
+            p += 4;                     // to "="; the loop's p++ then skips it
+            while (p[1] >= '0' && p[1] <= '9')
+                p++;                    // drop the template's own digits
+            continue;
+        }
+        buf[n++] = *p;
+    }
+    buf[n] = '\0';
+    return trestle_adt_set_string(adt, chosen, "boot-args", buf);
+}
+
 static trestle_status build_chosen(trestle_adt *adt, const trestle_machine *m)
 {
     static const u64 zero_u64[2] = { 0, 0 };
@@ -348,8 +384,8 @@ static trestle_status build_chosen(trestle_adt *adt, const trestle_machine *m)
         return TRESTLE_ERR_NOMEM;
     trestle_adt_set_u32(adt, chosen, "AAPL,phandle", TRESTLE_PHANDLE_CHOSEN);
 
-    if (id != 0 && id->boot_args != 0)
-        trestle_adt_set_string(adt, chosen, "boot-args", id->boot_args);
+    if (set_boot_args(adt, chosen, m) != TRESTLE_OK)
+        return TRESTLE_ERR_NOMEM;
 
     // IOKitBSDInit() reads this to find the root media: it waits for an IOMedia
     // whose UUID is the volume it names.  A 36 character UUID string (the
@@ -787,6 +823,98 @@ static trestle_status build_arm_io(trestle_adt *adt, const trestle_machine *m)
             }
         }
     }
+
+    // The virtual AES/XART crypto engine.  AppleVirtualPlatformXART binds to
+    // "aes,s8000" and AppleVPKeyStore drives it during the key-store open; with
+    // no node the client waits forever for it (powerd, then loginwindow).  Two
+    // 16 KiB windows, as the reference platform describes them; the device is
+    // stage-2's to emulate.
+    {
+        const trestle_machine_window *w0 = trestle_machine_find_window(m, "aes0");
+        const trestle_machine_window *w1 = trestle_machine_find_window(m, "aes1");
+
+        if (w0 != 0 && w1 != 0) {
+            u64 reg[4];
+
+            node = trestle_adt_add_node(adt, arm_io, "aes");
+            if (node == TRESTLE_ADT_NO_NODE)
+                return TRESTLE_ERR_NOMEM;
+            trestle_adt_set_string(adt, node, "compatible", "aes,s8000");
+            trestle_adt_set_string(adt, node, "device_type", "aes");
+            trestle_adt_set_u32(adt, node, "aes-version", 3);
+            trestle_adt_set_u32(adt, node, "clock-gates", 0x30);
+            trestle_adt_set_u32(adt, node, "AAPL,phandle", TRESTLE_PHANDLE_AES);
+            reg[0] = w0->offset;
+            reg[1] = w0->size;
+            reg[2] = w1->offset;
+            reg[3] = w1->size;
+            trestle_adt_set_u64v(adt, node, "reg", reg, 4);
+            if (w0->irq != 0) {
+                u32 irq[2];
+
+                irq[0] = w0->irq;
+                irq[1] = 1;
+                trestle_adt_set_u32v(adt, node, "interrupts", irq, 2);
+                trestle_adt_set_u32(adt, node, "interrupt-parent",
+                                    TRESTLE_PHANDLE_GIC);
+            }
+        }
+    }
+
+    // Lantern's paravirtual GPU and IOSurface mapper.  Publishing them makes
+    // AppleParavirtGPU and AppleParavirtIOSurface match and probe, which is only
+    // useful once the stage-2 trap handler can answer them -- so they are
+    // described whenever the machine has their windows (the bring-up machine
+    // does, with opt-in traps).  The driver matches "compatible", reads "role",
+    // maps "reg" through /arm-io's ranges and registers "interrupts" against
+    // "interrupt-parent".  "gpu-sysmem-reserve-percent" is a syscfg reference,
+    // not a number: the authentic tree names the entry and iBoot resolves it.
+    {
+        const trestle_machine_window *wf =
+            trestle_machine_find_window(m, "gfx");
+        const trestle_machine_window *wi =
+            trestle_machine_find_window(m, "iosurface-mapper");
+        u64 reg[2];
+        u32 irq[2];
+
+        if (wi != 0) {
+            node = trestle_adt_add_node(adt, arm_io, "iosurface-mapper");
+            if (node == TRESTLE_ADT_NO_NODE)
+                return TRESTLE_ERR_NOMEM;
+            trestle_adt_set_string(adt, node, "compatible",
+                                   "paravirtualizedgraphics,iosurface");
+            trestle_adt_set_string(adt, node, "role", "APV_IOSFC");
+            trestle_adt_set_u32(adt, node, "AAPL,phandle",
+                                TRESTLE_PHANDLE_IOSURFACE_MAPPER);
+            reg[0] = wi->offset;
+            reg[1] = wi->size;
+            trestle_adt_set_u64v(adt, node, "reg", reg, 2);
+            irq[0] = wi->irq;
+            irq[1] = 0;
+            trestle_adt_set_u32v(adt, node, "interrupts", irq, 2);
+            trestle_adt_set_u32(adt, node, "interrupt-parent",
+                                TRESTLE_PHANDLE_GIC);
+        }
+        if (wf != 0) {
+            node = trestle_adt_add_node(adt, arm_io, "gfx");
+            if (node == TRESTLE_ADT_NO_NODE)
+                return TRESTLE_ERR_NOMEM;
+            trestle_adt_set_string(adt, node, "compatible",
+                                   "paravirtualizedgraphics,gpu");
+            trestle_adt_set_string(adt, node, "role", "APV_GFX");
+            trestle_adt_set_string(adt, node, "gpu-sysmem-reserve-percent",
+                                   "syscfg/gsrp");
+            trestle_adt_set_u32(adt, node, "AAPL,phandle", TRESTLE_PHANDLE_GFX);
+            reg[0] = wf->offset;
+            reg[1] = wf->size;
+            trestle_adt_set_u64v(adt, node, "reg", reg, 2);
+            irq[0] = wf->irq;
+            irq[1] = 0;
+            trestle_adt_set_u32v(adt, node, "interrupts", irq, 2);
+            trestle_adt_set_u32(adt, node, "interrupt-parent",
+                                TRESTLE_PHANDLE_GIC);
+        }
+    }
     return TRESTLE_OK;
 }
 
@@ -800,8 +928,9 @@ static trestle_status build_cpus(trestle_adt *adt, const trestle_machine *m)
     // 0x17 = PPI 7, the PMU overflow interrupt.  The ids are machine-neutral
     // -- the machine's own DTB wires PPI 7 to arm,armv8-pmuv3 as well.
     static const u32 cpu_interrupts[6] = { 1, 1, 0x17, 1, 1, 1 };
+    u32 count = m->cpu_count;
     int cpus;
-    int cpu0;
+    u32 i;
 
     cpus = trestle_adt_add_node(adt, TRESTLE_ADT_NO_NODE, "cpus");
     if (cpus == TRESTLE_ADT_NO_NODE)
@@ -810,33 +939,61 @@ static trestle_status build_cpus(trestle_adt *adt, const trestle_machine *m)
     trestle_adt_set_u32(adt, cpus, "#address-cells", 1);
     trestle_adt_set_u32(adt, cpus, "#size-cells", 0);
 
-    cpu0 = trestle_adt_add_node(adt, cpus, "cpu0");
-    if (cpu0 == TRESTLE_ADT_NO_NODE)
-        return TRESTLE_ERR_NOMEM;
-    // Only cpus whose state reads "running" are parsed.
-    trestle_adt_set_string(adt, cpu0, "state", "running");
-    if (set_string_list(adt, cpu0, "compatible", cpu_compatible,
-                        TRESTLE_ARRAY_SIZE(cpu_compatible)) != TRESTLE_OK) {
-        return TRESTLE_ERR_NOMEM;
+    if (count == 0)
+        count = 1;
+
+    for (i = 0; i < count; i++) {
+        char name[8];
+        int  cpu;
+
+        name[0] = 'c';
+        name[1] = 'p';
+        name[2] = 'u';
+        name[3] = (char)('0' + (i % 10));
+        name[4] = '\0';
+        if (i >= 10) {
+            // Two digits: keep it simple and exact for the counts a machine
+            // publishes (16K granule kernel, at most a few dozen CPUs).
+            name[3] = (char)('0' + ((i / 10) % 10));
+            name[4] = (char)('0' + (i % 10));
+            name[5] = '\0';
+        }
+
+        cpu = trestle_adt_add_node(adt, cpus, name);
+        if (cpu == TRESTLE_ADT_NO_NODE)
+            return TRESTLE_ERR_NOMEM;
+        // cpu0 is the boot CPU; every other CPU is "waiting" for XNU to bring
+        // it online through PSCI, exactly as iBoot's ADT describes the machine
+        // (cpu0 running, cpu1..cpuN waiting).  Marking a secondary "running"
+        // makes XNU believe it is already up: it counts the CPU but never
+        // issues CPU_ON, and then dlil_init waits forever for a dlil thread
+        // that can never be scheduled.
+        trestle_adt_set_string(adt, cpu, "state", (i == 0) ? "running"
+                                                            : "waiting");
+        if (set_string_list(adt, cpu, "compatible", cpu_compatible,
+                            TRESTLE_ARRAY_SIZE(cpu_compatible)) != TRESTLE_OK) {
+            return TRESTLE_ERR_NOMEM;
+        }
+        trestle_adt_set_u32(adt, cpu, "AAPL,phandle",
+                            TRESTLE_PHANDLE_CPU0 + i);
+        trestle_adt_set_string(adt, cpu, "device_type", "cpu");
+        trestle_adt_set_u32(adt, cpu, "interrupt-parent", TRESTLE_PHANDLE_GIC);
+        trestle_adt_set_u32v(adt, cpu, "interrupts", cpu_interrupts,
+                             TRESTLE_ARRAY_SIZE(cpu_interrupts));
+        trestle_adt_set_u32(adt, cpu, "cpu-id", i);
+        // reg is the *physical* cpu id (the masked MPIDR_EL1), which is what
+        // the architected timer and cpu-local code compare against.
+        trestle_adt_set_u32(adt, cpu, "reg", i);
+        trestle_adt_set_u32(adt, cpu, "cpu-version", 0);
+        trestle_adt_set_u64(adt, cpu, "timebase-frequency", freq);
+        trestle_adt_set_u64(adt, cpu, "clock-frequency", freq);
+        trestle_adt_set_u64(adt, cpu, "memory-frequency", freq);
+        trestle_adt_set_u64(adt, cpu, "peripheral-frequency", freq);
+        trestle_adt_set_u64(adt, cpu, "fixed-frequency", freq);
+        trestle_adt_set_u64(adt, cpu, "bus-frequency", freq);
+        // An empty property: its presence is what is read.
+        trestle_adt_set_empty(adt, cpu, "function-enable_core");
     }
-    trestle_adt_set_u32(adt, cpu0, "AAPL,phandle", TRESTLE_PHANDLE_CPU0);
-    trestle_adt_set_string(adt, cpu0, "device_type", "cpu");
-    trestle_adt_set_u32(adt, cpu0, "interrupt-parent", TRESTLE_PHANDLE_GIC);
-    trestle_adt_set_u32v(adt, cpu0, "interrupts", cpu_interrupts,
-                         TRESTLE_ARRAY_SIZE(cpu_interrupts));
-    trestle_adt_set_u32(adt, cpu0, "cpu-id", 0);
-    // reg is the *physical* cpu id (the masked MPIDR_EL1), which is what the
-    // architected timer and cpu-local code compare against.
-    trestle_adt_set_u32(adt, cpu0, "reg", 0);
-    trestle_adt_set_u32(adt, cpu0, "cpu-version", 0);
-    trestle_adt_set_u64(adt, cpu0, "timebase-frequency", freq);
-    trestle_adt_set_u64(adt, cpu0, "clock-frequency", freq);
-    trestle_adt_set_u64(adt, cpu0, "memory-frequency", freq);
-    trestle_adt_set_u64(adt, cpu0, "peripheral-frequency", freq);
-    trestle_adt_set_u64(adt, cpu0, "fixed-frequency", freq);
-    trestle_adt_set_u64(adt, cpu0, "bus-frequency", freq);
-    // An empty property: its presence is what is read.
-    trestle_adt_set_empty(adt, cpu0, "function-enable_core");
     return TRESTLE_OK;
 }
 

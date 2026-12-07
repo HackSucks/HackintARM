@@ -125,6 +125,17 @@ typedef struct {
     u64  gic_redist_offset;
     u64  gic_redist_size;
 
+    // How many CPUs the platform publishes.  One "cpuN" node is built per CPU,
+    // and the count also sizes the GIC redistributor region (one 128 KiB frame
+    // per CPU) and the cpus= boot argument, so the three always agree.
+    u32  cpu_count;
+
+    // How many INTx lines the root complex folds a slot onto, published as
+    // /arm-io/pcie "interrupt-line-count".  A standard four-line complex makes
+    // a device in slot >= 4 share the line of the slot four below; 0 means the
+    // machine gives every slot its own line and the guest must not fold.
+    u32  intx_line_count;
+
     const trestle_machine_window *windows;
     usize                         window_count;
 

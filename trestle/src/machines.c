@@ -31,7 +31,7 @@ static const trestle_machine_identity g_identity = {
     .secure_root_prefix = "md",
     .time_stamp = "Thu Jan 1 00:00:00 UTC 2026",
     .boot_args =
-        "debug=0x14e -v -noprogress serial=1 cpus=1 kextlog=0xfff keepsyms=1 "
+        "debug=0x14e -v -noprogress serial=3 cpus=1 kextlog=0xfff keepsyms=1 "
         "exe_boothash_salt=0",
     // The bring-up root volume's APFS volume UUID (sat in the APSB of
     // vmapple-rootfs).  iBoot reads the boot volume's UUID out of the boot
@@ -84,9 +84,9 @@ static void machine_seed_once(void)
 // publish.
 // ---------------------------------------------------------------------------
 static const trestle_machine_window g_qemu_windows[] = {
-    // name             offset from soc_base   size     GIC interrupt id
-    { "uart0",          0x01000000ull,         0x1000,  0 },
-    { "pl031-rtc",      0x01010000ull,         0x1000,  0 },
+    // name             offset from soc_base   size          GIC interrupt id
+    { "uart0",          0x01000000ull,         0x1000ull,    0 },
+    { "pl031-rtc",      0x01010000ull,         0x1000ull,    0 },
     // No "pl061-buttons" on this machine, and so no node for it in the tree.
     //
     // QEMU's own generated device tree still advertises pl061@9030000 with a
@@ -104,20 +104,19 @@ static const trestle_machine_window g_qemu_windows[] = {
     //     pc=0xfffffe000a828b24 instr=d53ef008 @sleh.c:1930
     //
     // A node whose device no machine can back is worse than no node, so this
-    // description leaves it out the same way it leaves out avp-rtc and the rest
-    // of the AVP surface.  The AVP description below carries it, because the
-    // real platform has the controller; there XNU's "interrupts" cells are raw
-    // GIC ids, so the reference platform's SPI 5 is 0x25.
+    // description leaves it out the same way it leaves out avp-rtc, avp-ctrr
+    // and pvpanic.  The AVP description below carries it, because the real
+    // platform has the controller; there XNU's "interrupts" cells are raw GIC
+    // ids, so the reference platform's SPI 5 is 0x25.
     //
     // The PCIe host bridge is the opposite case: this machine does have one
     // (GPEX), and it is where the root disk is.  "pcie" is its ECAM, "pcie-mmio"
-    // the CPU window its bus decodes to, and the window's irq is the first raw
-    // GIC id of the bridge's INTx lines -- QEMU wires INTx to SPI 3..6, and
-    // XNU's ids are raw, so the base is 35.  No "gic-msi-frame": QEMU virt's
-    // MSI goes through an ITS, which the guest's AVP-shaped GIC driver does not
-    // drive, so the node publishes no msi-frame-index and the virtio transport
-    // falls back to INTx (as it does on QEMU's own vmapple machine, which has
-    // no MSI frame either).
+    // the CPU window its 32-bit bus decodes to, and the window's irq is the
+    // first raw GIC id of the bridge's INTx lines -- QEMU wires INTx to SPI
+    // 3..6, and XNU's ids are raw, so the base is 35.  "pcie-mmio64" is the
+    // 64-bit aperture highmem adds (UEFI places the modern-only virtio 64-bit
+    // BARs there, so the node must translate it or the guest cannot resolve
+    // the root disk's transport).
     //
     // The ECAM offset is the machine's low one (0x3f000000, highmem-ecam=off).
     // It has to fall inside the SoC window, because the platform resolves a
@@ -125,8 +124,33 @@ static const trestle_machine_window g_qemu_windows[] = {
     // window gets no IODeviceMemory at all -- AppleVirtualPlatformPCIE::start()
     // then panics on "fEcamMM != NULL".  SoC-relative that is 0x37000000,
     // under the 0x38000000 window the machine description publishes.
-    { "pcie",           0x37000000ull,         0x1000000ull,  35 },
+    { "pcie",           0x37000000ull,         0x1000000ull, 35 },
     { "pcie-mmio",      0x08000000ull,         0x2eff0000ull, 0 },
+    { "pcie-mmio64",    0x7ff8000000ull,       0x8000000000ull, 0 },
+    // The machine backs a GICv2m (QEMU -M virt,msi=gicv2m, so the ITS is off),
+    // published as the GIC's third "reg" region and selected by /arm-io/pcie
+    // "msi-frame-index"; see build_adt.py's GICV2M_PHYS.  A virtio device's
+    // MSI write lands in the v2m frame and raises the SPI, so the transport
+    // does not need to share an INTx line.  Absent it the guest would map the
+    // GIC's first region instead and the virtio transport would fall back to
+    // INTx -- which this guest cannot share, so a fifth device stops the boot.
+    { "gic-msi-frame",  0x00020000ull,         0x1000ull,    0 },
+    // The virtual AES/XART crypto engine and the sealed-registers block the key
+    // store waits for.  Their windows sit in the unused peripheral window below
+    // the PCIe MMIO32 aperture, at the same SoC-relative offsets
+    // gatehouse/dt/build_adt.py publishes (AES0/AES1/SEALED_PHYS); the devices
+    // behind them are Trestle's to emulate (stage 2 traps them on the bring-up
+    // machine, so their addresses stay clear of real devices).
+    { "aes0",           0x03020000ull,         0x4000ull,    0x32 },
+    { "aes1",           0x03032000ull,         0x4000ull,    0 },
+    { "avp-sealed-registers", 0x03040000ull,   0x100ull,     0 },
+    // Lantern's two paravirtual windows (gfx and the IOSurface mapper).  Stage 2
+    // traps exactly these addresses, so this table and the page-table holes
+    // have to agree; see build_adt.py's LANTERN_* and gatehouse/src/stage2.c.
+    // The interrupt ids are raw GIC ids (0x31 = SPI 17, 0x30 = SPI 16), and the
+    // node's "interrupts" is two cells because the GIC says #interrupt-cells=2.
+    { "gfx",            0x03000000ull,         0x10000ull,   0x31 },
+    { "iosurface-mapper", 0x03010000ull,       0x10000ull,   0x30 },
 };
 
 trestle_machine *trestle_machine_qemu_virt(void)
@@ -137,9 +161,11 @@ trestle_machine *trestle_machine_qemu_virt(void)
 
     // Defaults for a tree built without a boot context (the model tests).
     // Gatehouse replaces them with the firmware map's largest usable run via
-    // trestle_machine_set_memory() before trestle_main().
+    // trestle_machine_set_memory() before trestle_main().  They match
+    // gatehouse/dt/build_adt.py's RAM_BASE/RAM_SIZE template (the bring-up
+    // QEMU MEM=6G).
     m.ram_base = 0x40000000ull;
-    m.ram_size = 0xC0000000ull;         // MEM=3G + highmem=off in qemu/run.sh
+    m.ram_size = 0x180000000ull;        // 6 GiB, the bring-up MEM=6G
 
     m.soc_base = 0x08000000ull;         // QEMU virt's GIC base
     m.soc_size = 0x38000000ull;         // up to the RAM base: the /arm-io window
@@ -148,11 +174,17 @@ trestle_machine *trestle_machine_qemu_virt(void)
     m.gic_dist_size = 0x00010000ull;
     // One 128 KiB redistributor frame per CPU: Apple's GICv3 driver refuses a
     // region whose size is not a multiple of 128K (AppleARMGICv3.cpp:182), and
-    // this machine declares one CPU.  QEMU's own region covers its 123 possible
-    // vCPUs (0xF60000); describing just CPU 0's frame keeps every byte of the
-    // region backed by a real redistributor.
+    // the count is the machine's published CPU count.  QEMU's own region covers
+    // its 123 possible vCPUs (0xF60000); describing just the frames we publish
+    // keeps every byte of the region backed by a real redistributor.
     m.gic_redist_offset = 0x000a0000ull;
-    m.gic_redist_size = 0x00020000ull;
+    m.gic_redist_size = 0x000c0000ull;  // cpu_count (6) * GICR_FRAME (0x20000)
+    m.cpu_count = 6;
+
+    // The GPEX root complex folds four INTx lines (INTA..INTD); see build_adt.py
+    // PCIE_INTX_LINES.  Gatehouse reads this to rewrite the guest resolver's
+    // line fold.
+    m.intx_line_count = 4;
 
     m.windows = g_qemu_windows;
     m.window_count = TRESTLE_ARRAY_SIZE(g_qemu_windows);
@@ -231,6 +263,11 @@ trestle_machine *trestle_machine_avp(void)
     // this with it.
     m.gic_redist_offset = 0x00010000ull;
     m.gic_redist_size = 0x00400000ull;
+    m.cpu_count = 32;                   // the reference platform's CPU count
+
+    // The AVP gives every slot its own INTx line (its resolver adds the slot
+    // with no fold), so the guest must not fold: 0 means "unique per slot".
+    m.intx_line_count = 0;
 
     m.windows = g_avp_windows;
     m.window_count = TRESTLE_ARRAY_SIZE(g_avp_windows);

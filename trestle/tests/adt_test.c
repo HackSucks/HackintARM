@@ -256,9 +256,12 @@ static void check_machine_specific(trestle_adt *adt,
         v = prop(adt, "/arm-io/pcie", "reg", &length);
         assert(v != 0 && length == 16);
         // <child address: 3, parent address: 2, size: 2> in the ADT's native
-        // cell encoding, and the CPU side is SoC-relative like "reg".
+        // cell encoding, and the CPU side is SoC-relative like "reg".  A
+        // machine with a 64-bit aperture adds a second group.
         v = prop(adt, "/arm-io/pcie", "ranges", &length);
-        assert(v != 0 && length == 28);
+        assert(v != 0 && (length == 28 ||
+                          (length == 56 &&
+                           trestle_machine_find_window(m, "pcie-mmio64") != 0)));
         assert(prop_u64(adt, "/arm-io/pcie", "reg") == w->offset);
     } else {
         assert(trestle_adt_find(adt, "/arm-io/pcie") == TRESTLE_ADT_NO_NODE);
@@ -316,13 +319,18 @@ int main(int argc, char **argv)
     assert(written > 0);
     assert(written == trestle_adt_size(&adt));
 
-    // This machine has QEMU's devices and none of the AVP's: a device whose
-    // window is absent must publish nothing at all.
+    // This machine has QEMU's devices and the paravirtual ones its windows
+    // back (the AES/XART engine, the sealed registers and the Lantern GPU),
+    // but not the AVP-only devices whose windows are absent.
     assert(trestle_adt_find(&adt, "/arm-io/avp-rtc") == TRESTLE_ADT_NO_NODE);
     assert(trestle_adt_find(&adt, "/arm-io/avp-ctrr") == TRESTLE_ADT_NO_NODE);
-    assert(trestle_adt_find(&adt, "/arm-io/avp-sealed-registers") ==
+    assert(trestle_adt_find(&adt, "/arm-io/avp-sealed-registers") !=
            TRESTLE_ADT_NO_NODE);
     assert(trestle_adt_find(&adt, "/arm-io/pvpanic") == TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/arm-io/aes") != TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/arm-io/gfx") != TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/arm-io/iosurface-mapper") !=
+           TRESTLE_ADT_NO_NODE);
 
     // A boot tells the machine what memory this instance actually has, and
     // the tree and the /arm-io window follow.  Gatehouse supplies the largest
@@ -345,7 +353,7 @@ int main(int argc, char **argv)
 
         // Restore the machine the rest of the test describes.
         mm = trestle_machine_qemu_virt();
-        trestle_machine_set_memory(mm, 0x40000000ull, 0xC0000000ull);
+        trestle_machine_set_memory(mm, 0x40000000ull, 0x180000000ull);
     }
 
     if (argc > 1) {

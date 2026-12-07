@@ -38,9 +38,13 @@ typedef struct {
     u64 mmio_offset;
     u64 mmio_size;
     u64 mmio_pci_base;      // the CPU/PCI absolute base of that window
+    u64 mmio64_offset;      // the 64-bit aperture highmem adds; 0 when none
+    u64 mmio64_size;
+    u64 mmio64_pci_base;
     u64 msi_frame_offset;
     u64 msi_frame_size;
     u32 intx_base;          // raw GIC id of INTx pin 0, e.g. 35 or 0x40
+    u32 intx_line_count;    // 4 when the root complex folds a slot onto a line
 } trestle_pcie;
 
 // Install the model.  Nothing to configure: the windows come from the machine.

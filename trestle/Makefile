@@ -28,7 +28,7 @@ MODEL_SRCS := src/boot.c src/adt.c src/machines.c src/platform.c \
               src/platform_nodes.c src/nvram.c src/rtc.c src/pmgr.c \
               src/panic.c src/aprr.c src/pcie.c src/pauth.c
 
-.PHONY: all clean test coff
+.PHONY: all clean test coff adt-diff
 all: $(LIB)
 
 $(LIB): $(OBJS)
@@ -68,6 +68,21 @@ test: tests/nvram_test tests/adt_test tests/pauth_test
 	./tests/nvram_test
 	./tests/adt_test
 	./tests/pauth_test
+
+# Cross-check Trestle's bring-up tree against the one
+# gatehouse/dt/build_adt.py generates for the same machine -- the tree Gatehouse
+# ships today.  The two have to agree node for node and property for property
+# (tools/adt_diff.py); this is the gate that keeps the standalone extraction
+# honest, and it is what let the two trees drift (the gfx/AES/sealed nodes, the
+# GICv2m frame, the PCIe 64-bit window, the CPU count).
+ADT_CPUS ?= 6
+ADT_ARGS := --cpus $(ADT_CPUS) --lantern --gsrp syscfg
+
+adt-diff: tests/adt_test
+	@mkdir -p build
+	python3 ../gatehouse/dt/build_adt.py -o build/gh-template.adt $(ADT_ARGS)
+	./tests/adt_test build/trestle.adt
+	python3 ../tools/adt_diff.py build/gh-template.adt build/trestle.adt
 
 tests/nvram_test: tests/nvram_test.c src/nvram.c src/adt.c $(HDRS)
 	$(CC) -O2 -g -Wall -Wextra -Iinclude tests/nvram_test.c src/nvram.c \
