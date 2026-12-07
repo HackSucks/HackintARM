@@ -1,0 +1,54 @@
+# service: the co-located GPU service
+
+The GPU stack lives in a firmware-class Linux guest, not in XNU.  This
+directory is that guest: a mini Linux built from `tinyconfig` plus one target
+fragment, whose `/init` is a single static musl binary.  The design and its
+budgets are in [`docs/lantern-service.md`](../docs/lantern-service.md) and
+[`docs/baremetal.md`](../docs/baremetal.md).
+
+## First slice: scanout on QEMU `virt`
+
+`targets/qemu-virt` is the one target that needs no real hardware.  Its display
+path is QEMU's own virtio-gpu, so the service's KMS scanout lands on the QEMU GTK
+window -- the same shape the bare-metal targets use, with a different panel.
+This slice proves the service can own scanout on a target:
+
+![the service's KMS output on QEMU's GTK display](../docs/service-qemu-virt.png)
+
+It boots with no Lantern host and no Apple guest in the picture: a stock QEMU
+machine, a stock virtio-gpu, and the service as PID 1.
+
+## Build
+
+```sh
+service/fetch-deps.sh          # Linux 6.18 LTS + an aarch64 musl sysroot
+make -C service kernel         # tinyconfig + targets/<target>/kernel.fragment
+make -C service                # the static /init and its initramfs
+make -C service check-sizes    # the on-disk gates in targets/<target>/budget.json
+make -C service boot           # run it on QEMU (GTK)
+```
+
+`TARGET=` selects a directory under `targets/` (default `qemu-virt`).  Nothing
+accumulates in a shared defconfig: the kernel is exactly `tinyconfig` merged
+with `targets/$TARGET/kernel.fragment`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `init.c` | the service: PID 1, raw DRM/KMS ioctls, no libdrm |
+| `Makefile` | kernel, `/init`, initramfs, size gates |
+| `run-qemu.sh` | the QEMU `virt` development shelf |
+| `fetch-deps.sh` | the build inputs the repo does not vendor |
+
+## Status
+
+- [x] mini Linux boots on QEMU `virt` from the target fragment
+- [x] static musl `/init` owns KMS scanout through virtio-gpu
+- [ ] the Lantern shared-memory mailbox and the reims-vgpu backend in `/init`
+- [ ] the per-target Vulkan ICD (pi5 V3DV, rk3588 PanVK)
+- [ ] the service counter page and the runtime gates (idle wakeups, RSS,
+      frame-submit p99) that the boot harness checks
+
+The kernel is 3.70 MiB today: under the 4 MiB hard gate but over the 3 MiB
+target, so `check-sizes` warns.  Trimming it is a target-by-target job.

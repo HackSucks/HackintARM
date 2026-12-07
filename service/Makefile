@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+#
+# service/Makefile - the co-located GPU service.
+#
+# One static musl binary as /init, packed as an initramfs, booted on top of the
+# target's mini Linux (tinyconfig + targets/$(TARGET)/kernel.fragment).  The
+# first slice scans out a test pattern through KMS, which is what proves the
+# service owns the display path on a target.
+#
+# The kernel, musl and the uapi headers are build inputs under build/service;
+# `make deps` fetches and builds them.  Everything is cross-compiled for
+# aarch64.
+
+ROOT       := $(abspath $(CURDIR)/..)
+BUILD      := $(ROOT)/build/service
+KERNEL_SRC ?= $(BUILD)/linux-6.18.67
+SYSROOT    ?= $(BUILD)/musl-aarch64
+KHDR       ?= $(BUILD)/kernel-headers
+TARGET     ?= qemu-virt
+OUT        ?= $(BUILD)/out/$(TARGET)
+
+CROSS      ?= aarch64-linux-gnu-
+TRIPLE     ?= aarch64-linux-musl
+CLANG      ?= clang
+NPROC      := $(shell nproc)
+
+# -I the installed uapi headers ahead of musl's own minimal set: DRM's uapi
+# (drm/*.h) is not in musl, and the kernel tree is its canonical source.
+CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 -static \
+           -fno-stack-protector -march=armv8-a \
+           -isystem $(KHDR)/include -Wall -Wextra
+# Link with the GNU driver: clang ships no aarch64 compiler-rt here, so libgcc
+# is the only builtins library.  -nostdlib keeps glibc out; musl's crt1/crti/
+# crtn and libc.a are named explicitly.
+LDFLAGS := -static -nostdlib
+
+KERNEL_IMAGE := $(KERNEL_SRC)/arch/arm64/boot/Image
+
+.PHONY: all kernel headers initramfs check-sizes boot clean deps
+
+all: $(OUT)/service.img
+
+# ---- the target's mini Linux ----------------------------------------------
+kernel: $(KERNEL_IMAGE)
+
+$(KERNEL_IMAGE): $(ROOT)/targets/$(TARGET)/kernel.fragment
+	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) tinyconfig
+	$(KERNEL_SRC)/scripts/kconfig/merge_config.sh -m -O $(KERNEL_SRC) \
+	    $(KERNEL_SRC)/.config $(ROOT)/targets/$(TARGET)/kernel.fragment
+	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) olddefconfig
+	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) -j$(NPROC) Image
+
+# ---- the service binary and its initramfs ---------------------------------
+headers: $(KHDR)/.stamp
+
+$(KHDR)/.stamp:
+	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 INSTALL_HDR_PATH=$(KHDR) headers_install
+	touch $@
+
+$(OUT):
+	mkdir -p $(OUT)
+
+$(OUT)/init: init.c $(KHDR)/.stamp | $(OUT)
+	$(CLANG) $(CFLAGS) -c init.c -o $(OUT)/init.o
+	$(CROSS)gcc $(LDFLAGS) \
+	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o \
+	    -L$(SYSROOT)/lib -lc -lgcc \
+	    $(SYSROOT)/lib/crtn.o -o $@
+
+$(OUT)/initramfs.cpio.gz: $(OUT)/init
+	rm -rf $(OUT)/rootfs
+	mkdir -p $(OUT)/rootfs/dev $(OUT)/rootfs/proc $(OUT)/rootfs/sys
+	cp $(OUT)/init $(OUT)/rootfs/init
+	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -9 \
+	    > ../initramfs.cpio.gz
+
+# A single on-disk image for the size gates: the initramfs, which is the whole
+# root filesystem.  The kernel is measured on its own.
+$(OUT)/service.img: $(OUT)/initramfs.cpio.gz
+	cp $< $@
+
+# ---- gates and boot --------------------------------------------------------
+check-sizes: all kernel
+	python3 $(ROOT)/ci/check-sizes.py --target $(TARGET) \
+	    --kernel $(KERNEL_IMAGE) --rootfs $(OUT)/initramfs.cpio.gz \
+	    --total $(OUT)/service.img
+
+boot: all kernel
+	$(ROOT)/service/run-qemu.sh
+
+deps:
+	$(ROOT)/service/fetch-deps.sh
+
+clean:
+	rm -rf $(OUT)

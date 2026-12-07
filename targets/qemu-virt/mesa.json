@@ -1,0 +1,27 @@
+{
+  "target": "qemu-virt",
+  "gpu": "QEMU virtio-gpu (virtio 1.0, KMS only)",
+  "vulkan_driver": null,
+  "note": "virtio-gpu has no Vulkan ICD; this target exercises the service's KMS scanout and scheduling path, not the GPU stack. The bare-metal targets (pi5, rk3588) supply the real ICDs.",
+  "meson_options": {
+    "gallium-drivers": "",
+    "vulkan-drivers": "",
+    "platforms": "drm",
+    "glx": "disabled",
+    "egl": "disabled",
+    "gles2": "disabled",
+    "llvm": "disabled",
+    "lto": "enabled"
+  },
+  "disabled_drivers": [
+    "llvmpipe",
+    "lavapipe",
+    "swrast",
+    "zink",
+    "v3dv",
+    "panvk",
+    "turnip",
+    "radv",
+    "anv"
+  ]
+}

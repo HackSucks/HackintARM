@@ -60,6 +60,11 @@ immediately re-enters its idle loop. That keeps the trap but does not
 deschedule the vCPU, and Trestle/Gatehouse today has one EL1 guest and no vCPU
 scheduler. Items 1–3 are therefore new EL2 code.
 
+The service itself has a development shelf that needs no real hardware:
+`service/` boots a mini Linux on QEMU `virt` (target `targets/qemu-virt`) whose
+static musl `/init` owns KMS scanout through virtio-gpu, with no Lantern host
+and no Apple guest. See `service/README.md`.
+
 ## Two memory pools
 
 | Pool | Budget | Contains |

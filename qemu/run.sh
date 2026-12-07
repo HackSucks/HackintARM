@@ -112,12 +112,18 @@ RAMDISKTC="${RAMDISKTC:-$ROOT/kernel/ramdisk.trustcache}"
 FW_CODE=/usr/share/edk2/aarch64/QEMU_EFI.fd
 FW_VARS=/usr/share/edk2/aarch64/QEMU_VARS.fd
 
+# TREE=1 builds the device tree with Trestle (the standalone platform library)
+# instead of reading the ESP's gatehouse.adt; see gatehouse/Makefile.
+KEEXTRA=()
+if [[ "${TREE:-0}" == "1" ]]; then
+  KEEXTRA+=(TRESTLE_TREE=1)
+fi
 echo "== building gatehouse =="
 make -C "$GH" clean >/dev/null
 if [[ "${LANTERN:-0}" == "1" ]]; then
-  make -C "$GH" ${STALL:+STALL=$STALL} LANTERN=1 >/dev/null
+  make -C "$GH" ${STALL:+STALL=$STALL} LANTERN=1 "${KEEXTRA[@]}" >/dev/null
 else
-  make -C "$GH" ${STALL:+STALL=$STALL} >/dev/null
+  make -C "$GH" ${STALL:+STALL=$STALL} "${KEEXTRA[@]}" >/dev/null
 fi
 
 if [[ ! -f "$KERNEL" ]]; then
@@ -349,7 +355,13 @@ fi
 #	socat -,raw,echo=0 UNIX-CONNECT:/tmp/opencode/ser.sock
 #
 # or build/console.py, which also tees the port to a log file.
-if [[ -n "${SERIAL:-}" ]]; then
+if [[ -n "${GUI:-}" ]]; then
+  # GUI: run the machine on QEMU's own display (e.g. gtk) instead of the
+  # serial console.  This is the "regular arm machine" test -- a stock QEMU
+  # window and no Lantern host -- while the guest's serial log still goes to a
+  # file so the run stays inspectable.
+  QARGS+=(-display "$GUI" -serial "file:build/run/serial-virt.log")
+elif [[ -n "${SERIAL:-}" ]]; then
   # The pl011 carries XNU's own printf: pe_serial drives it from the
   # /arm-io/uart0 node ("arm,pl011"), which is where the boot log comes from.
   # Userland has no driver for "arm,pl011" at all, so it is a log and nothing
