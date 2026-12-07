@@ -49,9 +49,26 @@ TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 # RAM is already dynamic (Gatehouse rewrites it at handover); the CPU count
 # can be, because the ESP is a plain FAT image we can update in place.
 if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; then
+	# Machine identity: model= names the computer and chip= names the
+	# processor shown in About This Mac.  The ADT is rebuilt every boot, so
+	# a config edit takes effect on reboot; with no chip= the host CPU's
+	# model name is used.  The boot config is $CONFIG if set, else the
+	# in-tree gatehouse/config.txt the user edits.
+	CFG_ADT=${CONFIG:-$ROOT/gatehouse/config.txt}
+	ADT_MODEL=""
+	ADT_CHIP=""
+	ADT_SERIAL=""
+	if [ -f "$CFG_ADT" ]; then
+		ADT_MODEL=$(sed -n 's/^[[:space:]]*model[[:space:]]*=[[:space:]]*//p' "$CFG_ADT" | tail -1)
+		ADT_CHIP=$(sed -n 's/^[[:space:]]*chip[[:space:]]*=[[:space:]]*//p' "$CFG_ADT" | tail -1)
+		ADT_SERIAL=$(sed -n 's/^[[:space:]]*serial-number[[:space:]]*=[[:space:]]*//p' "$CFG_ADT" | tail -1)
+	fi
 	python3 "$ROOT/gatehouse/dt/build_adt.py" \
 		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
-		--cpus "$CPUS" --lantern --gsrp syscfg >/dev/null
+		--cpus "$CPUS" --lantern --gsrp syscfg \
+		${ADT_MODEL:+--model "$ADT_MODEL"} \
+		${ADT_CHIP:+--soc-name "$ADT_CHIP"} \
+		${ADT_SERIAL:+--serial "$ADT_SERIAL"} >/dev/null
 	mcopy -o -i "$ROOT/build/esp.img" \
 		"$ROOT/build/esp/gatehouse/gatehouse.adt" \
 		::/gatehouse/gatehouse.adt >/dev/null 2>&1 || true

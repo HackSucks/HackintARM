@@ -13,6 +13,16 @@
 #   bootargs=-x -lilubetaall
 bootargs=
 
+# Machine identity shown in About This Mac.  `model` names the computer;
+# `chip` names the processor.  boot_lantern.sh rebuilds the device tree with
+# these each boot, so an edit takes effect on reboot.  Leave `chip` empty to
+# report the actual CPU the machine runs on (read from the host).
+model=HackintARM
+chip=
+# Serial number (the platform's IOPlatformSerialNumber).  Generate one with
+# tools/gensmbios-silicon; empty keeps the built-in default.
+serial-number=
+
 # Show the kernel's early and regular boot log on the serial port.  This is the
 # OpenCore `-v` equivalent: 1 adds `-v kextlog=0xfff` and keeps the early
 # `debug=` printing; 0 boots quiet (Gatehouse's own output still goes to the

@@ -671,7 +671,35 @@ def nvram_proxy_data(size=NVRAM_SIZE):
 # between Gatehouse and XNU, and the only thing that has to change to move to a
 # different machine.
 # ---------------------------------------------------------------------------
-def build(lantern=False, gsrp="syscfg", cpus=1):
+def _ident(text, suffix=""):
+    """Uppercase alphanumerics, as the platform's identity strings are."""
+    out = "".join(c for c in text.upper() if c.isalnum())
+    return (out or "HACKINTARM") + suffix
+
+
+def detect_host_cpu():
+    """The real processor's model name, for About This Mac's "Chip" line.
+
+    macOS reads /product/product-soc-name into machdep.cpu.brand_string
+    (bsd/dev/arm64/sysctl.c).  Absent, the kernel conses up a VMApple
+    placeholder from the CPUID registers.  Default the property to the
+    host CPU so the guest reports the machine it actually runs on; SOC_NAME
+    overrides it for a themed image.
+    """
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.lower().startswith("model name"):
+                    value = line.split(":", 1)[1].strip()
+                    if value:
+                        return value
+    except OSError:
+        pass
+    return "Apple Silicon"
+
+
+def build(lantern=False, gsrp="syscfg", cpus=1, model="HackintARM",
+          soc_name=None, serial=None):
     if cpus < 1:
         raise SystemExit("cpus must be at least 1")
 
@@ -1144,6 +1172,7 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("vendor-id", u32(0x5AC)),
     )
 
+    product_soc = [("product-soc-name", s(soc_name))] if soc_name else []
     product = node(
         "product",
         ("AAPL,phandle", u32(PHANDLE_PRODUCT)),
@@ -1181,7 +1210,8 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("assistant", u32(0)),
         ("partition-style", s("macOS")),
         ("product-id", bytes.fromhex("23f17bc00dc6eab8162e14033bea91e057f61510")),
-        ("product-name", s("HackintARM")),
+        ("product-name", s(model)),
+        *product_soc,
         ("udid-version", u32(2)),
         ("ephemeral-data-mode", u32(0)),
         ("lockdown-certtype", u32(0)),
@@ -1311,14 +1341,14 @@ def build(lantern=False, gsrp="syscfg", cpus=1):
         ("device-tree-tag", s("EmbeddedDeviceTrees-12661.1.5")),
         ("manufacturer", s("Apple Inc.")),
         ("model", s("VirtualMac2,1")),
-        ("model-config", s("HackintARM")),
-        ("model-number", s("HACKINTARM1")),
+        ("model-config", s(model)),
+        ("model-number", s(_ident(model, "1"))),
         ("target-type", s("VMA2MACOS")),
         ("target-sub-type", s("VMA2MACOSAP")),
-        ("serial-number", s("HACKINTARM0001")),
-        ("mlb-serial-number", s("HACKINTARMMLB0001")),
-        ("config-number", s("HACKINTARM0001")),
-        ("regulatory-model-number", s("HACKINTARM1")),
+        ("serial-number", s(serial or "HACKINTARM0001")),
+        ("mlb-serial-number", s((serial or "HACKINTARM0001") + "MLB")),
+        ("config-number", s(serial or "HACKINTARM0001")),
+        ("regulatory-model-number", s(_ident(model, "1"))),
         ("region-info", s("LL/A")),
         ("country-of-origin", s("US")),
         # secure-root-prefix is deliberately absent (the reference ships "md").
@@ -1369,9 +1399,23 @@ def main():
                     help="number of CPUs to publish: one /cpus child each, "
                          "a GICR region of that many frames, and cpus=N in "
                          "the command line (default 1)")
+    ap.add_argument("--model",
+                    default=os.environ.get("MODEL", "HackintARM"),
+                    help="computer model name (About This Mac); also "
+                         "settable as model= in config.txt")
+    ap.add_argument("--soc-name", default=os.environ.get("SOC_NAME"),
+                    help="processor name shown as the Chip (default: the "
+                         "host CPU's model name); also settable as chip= "
+                         "in config.txt")
+    ap.add_argument("--serial", default=os.environ.get("SERIAL"),
+                    help="serial number (default HACKINTARM0001)")
     args = ap.parse_args()
 
-    root = build(lantern=args.lantern, gsrp=args.gsrp, cpus=args.cpus)
+    if not args.soc_name:
+        args.soc_name = detect_host_cpu()
+    root = build(lantern=args.lantern, gsrp=args.gsrp, cpus=args.cpus,
+                 model=args.model, soc_name=args.soc_name,
+                 serial=args.serial)
     blob = emit(root)
 
     out = args.output

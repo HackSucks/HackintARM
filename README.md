@@ -16,8 +16,10 @@ the restored wallpaper and About This Mac, all drawn through Lantern
 Apple hypervisor. `HackintARMFixup` renamed the machine to **HackintARM**, and
 Gatehouse now places the kernel window at the bottom of RAM so `hw.memsize`
 reports 5.80 GB of the 6 GiB (it previously reported the upper half, 2.92 GB,
-which also starved `WallpaperAgent` into a black desktop). The Chip and Serial
-lines are still VMApple placeholders that the SMBIOS fork will fill. The `?`
+which also starved `WallpaperAgent` into a black desktop). The machine name,
+processor and serial are set from `config.txt` (`model=`, `chip=`,
+`serial-number=`); with `chip=` empty, About reports the CPU the machine
+actually runs on. The `?`
 Dock icons are AppOS cryptex apps whose icon cache has not been rebuilt; Safari
 and the others are present and launch.*
 
@@ -56,7 +58,7 @@ issues are fixed in the image builder.
 | Data-side firmlinks (Finder home/Dock) | fixed in `mkcombined` |
 | Post-login OOBE reports FINISHED and stops rerunning | fixed in `mkimage.sh`/quiet-oobe |
 | SEP-backed D-key/UIK (activation, iCloud, App Store, iMessage) | **in progress — the main wall** |
-| Apple Silicon SMBIOS details (GenSMBIOS fork) | pending |
+| Apple Silicon identity: model/chip/serial from `config.txt`, `tools/gensmbios-silicon` | done |
 | Bare-metal AArch64 | next |
 
 The boot path does not modify Apple's signed binaries on disk. Gatehouse applies
@@ -234,6 +236,12 @@ Useful variables:
 | `QEMU_EXTRA=` | extra QEMU arguments, e.g. `-device ramfb` for a GOP |
 | `TAG=` | names the run's logs under `build/run/` |
 | `QMP=` | QEMU monitor socket; use `QEMU_EXTRA` for a second socket |
+
+`config.txt` (installed with `CONFIG=`, or the in-tree `gatehouse/config.txt`)
+also carries the machine identity: `model=` names the computer, `chip=` names
+the processor (empty reports the CPU the machine runs on), and `serial-number=`
+sets the platform serial. `tools/gensmbios-silicon` generates a serial and
+writes those keys; `boot_lantern.sh` rebuilds the device tree from it each boot.
 
 `qemu/run.sh` remains for non-Lantern boots and GDB.
 

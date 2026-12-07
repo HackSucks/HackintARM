@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+"""
+tools/gensmbios-silicon - GenSMBIOS for Apple Silicon.
+
+An Apple Silicon Mac has no SMBIOS: the machine identity lives in the device
+tree (/product).  This tool generates a plausible Apple serial for a chosen
+Apple Silicon model identifier and writes the `model=`, `serial-number=` (and
+optionally `chip=`) keys that boot_lantern.sh feeds to build_adt.py.
+
+Serial format (why this is not one fixed shape):
+  * Macs that launched from April 2021 on use Apple's randomized serials:
+    10 random alphanumeric characters, no factory/date/config information.
+  * The three November-2020 launch M1 Macs (MacBookAir10,1, MacBookPro17,1,
+    Macmini9,1) predate that switch and use the old 12-character layout:
+    PPP Y W SSS CCCC (factory, half-year, week, unit, config code).
+  Intel-style serials are never generated for the randomized models.
+
+Usage:
+    gensmbios-silicon                       # interactive menu (on a terminal)
+    gensmbios-silicon --list
+    gensmbios-silicon --model MacBookPro18,3
+    gensmbios-silicon --model Mac13,1 --chip auto --out gatehouse/config.txt
+    gensmbios-silicon --model Mac14,2 --count 5 --json
+
+Without --out the keys are printed; with --out they are rewritten in place in
+an existing config.txt, leaving every other line untouched.  A random serial
+boots and displays, but iCloud/App Store activation still needs the SEP-backed
+key this machine does not have (see docs/bringup.md, the D-key/UIK wall).
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import sys
+
+# Characters used for random positions (I and O left out as ambiguous).
+ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+# Legacy 12-char layout tables.
+LEGACY_FACTORIES = ("C02", "C07", "FVF", "FVH")
+# Half-year letter: 2019H1=C 2019H2=D 2020H1=F 2020H2=G 2021H1=H
+# Week-in-half character: 1-9 then C D F G H J K L M N P Q R T V W X Y (27).
+WEEK_CHARS = "123456789CDFGHJKLMNPQRTVWXY"
+
+# model identifier -> (description, chip, legacy 12-char format?)
+MODELS = {
+    "MacBookAir10,1":  ("MacBook Air (M1, 2020)",           "Apple M1",       True),
+    "MacBookPro17,1":  ("MacBook Pro 13\" (M1, 2020)",      "Apple M1",       True),
+    "Macmini9,1":      ("Mac mini (M1, 2020)",              "Apple M1",       True),
+    "iMac21,1":        ("iMac 24\" (M1, 2021)",             "Apple M1",       False),
+    "MacBookPro18,1":  ("MacBook Pro 16\" (M1 Pro, 2021)",  "Apple M1 Pro",   False),
+    "MacBookPro18,2":  ("MacBook Pro 16\" (M1 Max, 2021)",  "Apple M1 Max",   False),
+    "MacBookPro18,3":  ("MacBook Pro 14\" (M1 Pro, 2021)",  "Apple M1 Pro",   False),
+    "MacBookPro18,4":  ("MacBook Pro 14\" (M1 Max, 2021)",  "Apple M1 Max",   False),
+    "Mac13,1":         ("Mac Studio (M1 Max, 2022)",        "Apple M1 Max",   False),
+    "Mac13,2":         ("Mac Studio (M1 Ultra, 2022)",      "Apple M1 Ultra", False),
+    "Mac14,2":         ("MacBook Air 13\" (M2, 2022)",      "Apple M2",       False),
+    "Mac14,7":         ("MacBook Pro 13\" (M2, 2022)",      "Apple M2",       False),
+    "Mac14,3":         ("Mac mini (M2, 2023)",              "Apple M2",       False),
+    "Mac14,12":        ("Mac mini (M2 Pro, 2023)",          "Apple M2 Pro",   False),
+    "Mac14,9":         ("MacBook Pro 14\" (M2 Pro, 2023)",  "Apple M2 Pro",   False),
+    "Mac14,10":        ("MacBook Pro 16\" (M2 Pro, 2023)",  "Apple M2 Pro",   False),
+    "Mac14,5":         ("MacBook Pro 14\" (M2 Max, 2023)",  "Apple M2 Max",   False),
+    "Mac14,6":         ("MacBook Pro 16\" (M2 Max, 2023)",  "Apple M2 Max",   False),
+    "Mac14,15":        ("MacBook Air 15\" (M2, 2023)",      "Apple M2",       False),
+    "Mac14,13":        ("Mac Studio (M2 Max, 2023)",        "Apple M2 Max",   False),
+    "Mac14,14":        ("Mac Studio (M2 Ultra, 2023)",      "Apple M2 Ultra", False),
+    "Mac14,8":         ("Mac Pro (M2 Ultra, 2023)",         "Apple M2 Ultra", False),
+}
+
+DEFAULT_MODEL = "MacBookPro18,3"
+_MODEL_RE = re.compile(r"^(Mac|MacBook(Air|Pro)?|Macmini|iMac|MacPro)\d+,\d+$")
+
+
+def _pick(chars, n):
+    return "".join(secrets.choice(chars) for _ in range(n))
+
+
+def random_serial(model):
+    """Serial in the format that really shipped on `model`."""
+    legacy = MODELS.get(model, (None, None, False))[2]
+    if not legacy:
+        return _pick(ALPHABET, 10)
+    factory = secrets.choice(LEGACY_FACTORIES)
+    # Built Sep 2020 - Feb 2021: 2020H2 weeks 10-27 (G) or 2021H1 weeks 1-8 (H).
+    if secrets.randbelow(3):
+        year, week = "G", WEEK_CHARS[9 + secrets.randbelow(18)]
+    else:
+        year, week = "H", WEEK_CHARS[secrets.randbelow(8)]
+    return factory + year + week + _pick(ALPHABET, 3) + _pick(ALPHABET, 4)
+
+
+def check_model(model):
+    if model in MODELS:
+        return
+    if not _MODEL_RE.match(model):
+        sys.exit("'%s' is not a Mac model identifier (try --list)" % model)
+    print("warning: %s is not in the built-in table; using the randomized "
+          "10-char format" % model, file=sys.stderr)
+
+
+def resolve_chip(model, chip):
+    if chip == "auto":
+        info = MODELS.get(model)
+        if not info:
+            sys.exit("--chip auto: unknown model %s; pass the chip name" % model)
+        return info[1]
+    return chip
+
+
+def make_entry(model, chip=None):
+    return {"model": model, "serial-number": random_serial(model),
+            **({"chip": chip} if chip else {})}
+
+
+def render_lines(entry):
+    return ["%s=%s" % (k, v) for k, v in entry.items()]
+
+
+def read_config(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().splitlines()
+    except OSError as e:
+        sys.exit("cannot read %s: %s" % (path, e))
+
+
+def set_key(lines, key, value):
+    """Replace the last `key=` line, else append one."""
+    pat = re.compile(r"^\s*%s\s*=" % re.escape(key))
+    for i in range(len(lines) - 1, -1, -1):
+        if pat.match(lines[i]):
+            lines[i] = "%s=%s" % (key, value)
+            return True
+    lines.append("%s=%s" % (key, value))
+    return False
+
+
+def write_config(path, entry):
+    if not os.path.isfile(path):
+        sys.exit("--out %s: no such file (point it at gatehouse/config.txt)" % path)
+    lines = read_config(path)
+    for k, v in entry.items():
+        set_key(lines, k, v)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# --------------------------------------------------------------------------
+# Interactive menu (CorpNewt-style; stdlib only)
+# --------------------------------------------------------------------------
+
+QUOTES = {
+    "game": [
+        "The cake is a lie.  (Portal)",
+        "War never changes.  (Fallout)",
+        "It's dangerous to go alone! Take this.  (The Legend of Zelda)",
+        "Would you kindly?  (BioShock)",
+        "A man chooses, a slave obeys.  (BioShock)",
+        "Stay awhile and listen.  (Diablo)",
+        "Praise the sun!  (Dark Souls)",
+        "Nothing is true, everything is permitted.  (Assassin's Creed)",
+        "Do a barrel roll!  (Star Fox 64)",
+        "Wake up, Samurai.  (Cyberpunk 2077)",
+        "Snake? Snake?! SNAAAKE!  (Metal Gear Solid)",
+        "The Vault Dweller never saves before the boss fight.  (every one of us)",
+    ],
+    "life": [
+        "You don't have to finish everything today. You have to start something today.",
+        "Most 'impossible' problems are just six small problems in a trench coat.",
+        "Being stuck is information, not failure.",
+        "Rest is part of the build process, not a delay in it.",
+        "Be kind to future you: leave notes, write things down, name your variables.",
+        "Curiosity beats talent when talent gets bored.",
+        "You learn more from one broken thing you fixed than ten things that worked.",
+        "Nobody remembers how many tries it took.",
+        "Ship the small thing. Polish comes after it exists.",
+        "The expert in the room has simply failed at it more times than you.",
+    ],
+    "hack": [
+        "Back up your EFI before you touch anything. Then back it up again.",
+        "A kernel panic is just the kernel asking for attention.",
+        "If it boots, don't touch it. If it doesn't, touch exactly one thing at a time.",
+        "Change one setting, reboot, take notes. Change five, and you get folklore.",
+        "SIP is not your enemy. Your 3 a.m. self is.",
+        "There are two kinds of Hackintoshers: those who keep a known-good EFI on a USB stick, and those who will.",
+        "Read the log before you read the forum.",
+        "Every working config is a tower of tiny, correct decisions. Respect the tower.",
+        "Never update on a day you need the machine.",
+        "Verbose boot is just the machine telling you its life story. Listen.",
+        "ACPI was written by committee. Forgive it.",
+    ],
+}
+
+
+def random_quote():
+    cat = secrets.choice(sorted(QUOTES))
+    return secrets.choice(QUOTES[cat])
+
+
+def _clean_path(raw):
+    """Accept drag-and-drop style paths: quotes and backslash-escaped spaces."""
+    p = raw.strip()
+    if len(p) > 1 and p[0] == p[-1] and p[0] in "'\"":
+        p = p[1:-1]
+    p = p.replace("\\ ", " ")
+    return os.path.expanduser(p)
+
+
+def run_menu(default_out=None):
+    import shutil
+
+    use_color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+    def col(code, s):
+        return "\x1b[%sm%s\x1b[0m" % (code, s) if use_color else s
+
+    keys = list(MODELS)
+    state = {
+        "model": DEFAULT_MODEL,
+        "chip": True,
+        "path": default_out,
+        "serial": None,
+    }
+    status = ""
+
+    def clear():
+        if use_color:
+            sys.stdout.write("\x1b[H\x1b[2J")
+        else:
+            sys.stdout.write("\n" * 3)
+
+    def header(title):
+        w = max(40, min(shutil.get_terminal_size((70, 24)).columns, 70))
+        bar = "#" * w
+        pad = w - 2 - len(title)
+        left = pad // 2
+        print(col("1;36", bar))
+        print(col("1;36", "#" + " " * left + title + " " * (pad - left) + "#"))
+        print(col("1;36", bar))
+        print()
+
+    def ask(prompt):
+        try:
+            return input(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return "q"
+
+    def pause():
+        ask(col("2", "\nPress [enter] to continue..."))
+
+    def pick_model():
+        nonlocal status
+        while True:
+            clear()
+            header("Select Model")
+            for n, m in enumerate(keys, 1):
+                mark = "*" if m == state["model"] else " "
+                print(" %s %2d. %-16s %s" % (mark, n, m, MODELS[m][0]))
+            print()
+            print("   B. Back")
+            print("   Q. Quit")
+            print()
+            print(col("2", "Enter a number or a model identifier (e.g. Mac13,1)."))
+            c = ask("Please select an option:  ")
+            if c.lower() == "b" or c == "":
+                return True
+            if c.lower() == "q":
+                return False
+            m = None
+            if c.isdigit() and 1 <= int(c) <= len(keys):
+                m = keys[int(c) - 1]
+            elif c in MODELS:
+                m = c
+            elif _MODEL_RE.match(c):
+                m = c
+            if m:
+                state["model"] = m
+                state["serial"] = None
+                status = "Model set to %s" % m
+                return True
+            print(col("33", "\nNot a valid selection."))
+            pause()
+
+    def pick_path():
+        nonlocal status
+        clear()
+        header("Select config.txt")
+        print("Current: %s\n" % (state["path"] or "(none)"))
+        print("Drag and drop the file here, or type its path.")
+        print("Leave blank to go back.\n")
+        c = ask("Path:  ")
+        if c.lower() == "q":
+            return False
+        if c:
+            p = _clean_path(c)
+            if os.path.isfile(p):
+                state["path"] = p
+                status = "Config set to %s" % p
+            else:
+                status = "No such file: %s" % p
+        return True
+
+    def generate():
+        nonlocal status
+        m = state["model"]
+        state["serial"] = random_serial(m)
+        legacy = MODELS.get(m, (None, None, False))[2]
+        status = "Generated a %d-character %s serial" % (
+            len(state["serial"]), "legacy" if legacy else "randomized")
+
+    def write():
+        nonlocal status
+        if not state["serial"]:
+            status = "Generate a serial first (option 3)."
+            return
+        if not state["path"] or not os.path.isfile(state["path"]):
+            status = "Select a config.txt first (option 2)."
+            return
+        e = {"model": state["model"], "serial-number": state["serial"]}
+        if state["chip"] and state["model"] in MODELS:
+            e["chip"] = MODELS[state["model"]][1]
+        write_config(state["path"], e)
+        status = "Wrote %s to %s" % (", ".join(e), state["path"])
+
+    while True:
+        clear()
+        header("GenSMBIOS Silicon")
+        m = state["model"]
+        desc = MODELS[m][0] if m in MODELS else "unlisted model"
+        print("Model:   %s  %s" % (col("1", m), col("2", "(%s)" % desc)))
+        print("Chip:    %s" % (
+            col("1", MODELS[m][1]) if state["chip"] and m in MODELS
+            else col("2", "(chip= left alone)")))
+        print("Config:  %s" % (state["path"] or col("2", "(none selected)")))
+        print("Serial:  %s" % (col("1;32", state["serial"]) if state["serial"]
+                               else col("2", "(not generated yet)")))
+        print()
+        print("1. Select Model")
+        print("2. Select config.txt")
+        print("3. Generate Serial")
+        print("4. Write to config.txt")
+        print("5. Toggle chip= line  [%s]" % ("on" if state["chip"] else "off"))
+        print()
+        print("Q. Quit")
+        print()
+        if state["serial"]:
+            print(col("2", "Tip: check the serial at checkcoverage.apple.com. You want it to NOT\n"
+                            "     match a real unit. If it does, generate another."))
+            print()
+        if status:
+            print(col("33", status))
+            print()
+            status = ""
+        c = ask("Please select an option:  ").lower()
+        if c == "1":
+            if not pick_model():
+                break
+        elif c == "2":
+            if not pick_path():
+                break
+        elif c == "3":
+            generate()
+        elif c == "4":
+            write()
+        elif c == "5":
+            state["chip"] = not state["chip"]
+        elif c == "q":
+            break
+
+    clear()
+    if state["serial"]:
+        print("model=%s" % state["model"])
+        print("serial-number=%s" % state["serial"])
+        if state["chip"] and state["model"] in MODELS:
+            print("chip=%s" % MODELS[state["model"]][1])
+        print()
+    print(col("3;35", random_quote()))
+    print()
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default=None,
+                    help="model identifier (default %s)" % DEFAULT_MODEL)
+    ap.add_argument("--chip", default=None,
+                    help="chip name for the chip= key, or 'auto' to use the "
+                         "model's chip (default: leave chip= alone)")
+    ap.add_argument("--out", default=None,
+                    help="rewrite these keys in an existing config.txt")
+    ap.add_argument("--count", type=int, default=1,
+                    help="generate N serials (print only, not with --out)")
+    ap.add_argument("--json", action="store_true", help="print JSON")
+    ap.add_argument("--list", action="store_true", help="list known models")
+    ap.add_argument("--tui", action="store_true", help="force the interactive menu")
+    ap.add_argument("--no-tui", action="store_true", help="never start the menu")
+    ap.add_argument("--quote", action="store_true",
+                    help="CLI: print a random quote to stderr afterwards")
+    args = ap.parse_args()
+
+    if args.list:
+        for m, (d, chip, legacy) in MODELS.items():
+            print("%-16s %-34s %-15s %s" % (m, d, chip, "12-char" if legacy else "10-char"))
+        return
+
+    headless = args.model or args.chip or args.out or args.json or args.no_tui \
+        or args.count != 1
+    if args.tui or (not headless and sys.stdin.isatty() and sys.stdout.isatty()):
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            sys.exit("--tui needs a terminal")
+        return run_menu(args.out)
+
+    model = args.model or DEFAULT_MODEL
+    check_model(model)
+    chip = resolve_chip(model, args.chip)
+    if args.count < 1:
+        sys.exit("--count must be >= 1")
+    if args.out and args.count != 1:
+        sys.exit("--count cannot be combined with --out")
+
+    entries = [make_entry(model, chip) for _ in range(args.count)]
+    if args.out:
+        write_config(args.out, entries[0])
+        e = entries[0]
+        print("updated %s: model=%s serial-number=%s%s" %
+              (args.out, e["model"], e["serial-number"],
+               (" chip=%s" % e["chip"]) if "chip" in e else ""))
+    elif args.json:
+        print(json.dumps(entries if args.count > 1 else entries[0], indent=2))
+    else:
+        for i, e in enumerate(entries):
+            if i:
+                print()
+            print("\n".join(render_lines(e)))
+    if args.quote:
+        print("\n" + random_quote(), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
