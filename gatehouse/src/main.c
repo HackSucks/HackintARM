@@ -999,6 +999,7 @@ static int load_and_jump(void)
 		gh_config_describe(&cfg);
 	}
 	gh_overcommit = cfg.overcommit;
+	gh_xnu_first = cfg.xnu_first;
 
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
 	if (!kfile) {

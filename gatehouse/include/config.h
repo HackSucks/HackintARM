@@ -63,6 +63,10 @@ struct gh_config {
 	 * core 0 (the vCPU scheduler).  QEMU then needs no extra vCPU, and the
 	 * service's device tree names cpu@0. */
 	int overcommit;
+
+	/* Bring-up only: with overcommit, run XNU first instead of the service
+	 * (isolates the context switch from the service's effect on the core). */
+	int xnu_first;
 };
 
 void gh_config_defaults(struct gh_config *c);

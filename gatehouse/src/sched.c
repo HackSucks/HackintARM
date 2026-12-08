@@ -30,6 +30,7 @@ struct gh_vcpu_ctx *gh_switch_next;
 int gh_overcommit;
 int gh_xnu_booted;
 int gh_svc_ready;
+int gh_xnu_first;
 
 /* VMID 0 is XNU everywhere (the secondaries rely on it for broadcast TLBI);
  * the service, which only ever runs on core 0, gets its own. */
@@ -174,7 +175,7 @@ void gh_vcpu_switch(u64 *frame)
 
 void gh_sched_start_frame(u64 *frame)
 {
-	gh_vcpu_load(&gh_vc[GH_VC_SVC], frame);
+	gh_vcpu_load(&gh_vc[gh_vc_cur], frame);
 }
 
 /* Boot-first readiness: the service has had the core to itself for long
@@ -228,11 +229,19 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	s->x[0] = gh_svc_dtb;
 	s->vttbr = gh_s2_vttbr | (GH_SVC_VMID << 48);
 
-	gh_vc_cur = GH_VC_SVC;
-	gh_xnu_booted = 0;
+	gh_vc_cur = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
+	gh_xnu_booted = gh_xnu_first ? 1 : 0;
 	gh_svc_ready = 0;
 	gh_switch_next = 0;
 	gh_svc_t0 = sched_cntpct();
+	/* Trap WFE too (HCR_EL2.TWE) so a halted guest's MMU state can be
+	 * inspected from EL2 by the diagnostic below. */
+	{
+		u64 hcr;
+		__asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
+		hcr |= 1ull << 14;	/* TWE */
+		__asm__ volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr));
+	}
 	gh_loghex("sched xnu entry : ", xnu_entry);
 	gh_loghex("sched svc entry : ", gh_svc_entry);
 	gh_loghex("sched svc vttbr : ", s->vttbr);

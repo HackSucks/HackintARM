@@ -128,9 +128,10 @@ if [ "${SVC}" = 1 ]; then
 	# `service=1` without editing the user's config file.
 	CFG_IN=${CONFIG:-$ROOT/gatehouse/config.txt}
 	CFG_TMP=$ROOT/build/run/config-service.txt
-	{ grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
+	{ grep -viE '^[[:space:]]*(service|overcommit|xnu[_-]first)[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
 	echo "service=1" >> "$CFG_TMP"
 	[ "${OCC}" = 1 ] && echo "overcommit=1" >> "$CFG_TMP"
+	[ "${XNUTF:-0}" = 1 ] && echo "xnu-first=1" >> "$CFG_TMP"
 	mcopy -o -i "$ROOT/build/esp.img" "$CFG_TMP" ::/gatehouse/config.txt \
 		>/dev/null 2>&1 || { echo "service: ESP too small for the config" >&2; exit 1; }
 	# QEMU's machine tree for this exact machine (-S: dump and stop).

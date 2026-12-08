@@ -236,6 +236,9 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 			applied += cfg_parse_bool(val, vlen, &c->service);
 		} else if (cfg_key_is(key, klen, "overcommit")) {
 			applied += cfg_parse_bool(val, vlen, &c->overcommit);
+		} else if (cfg_key_is(key, klen, "xnu-first") ||
+			   cfg_key_is(key, klen, "xnu_first")) {
+			applied += cfg_parse_bool(val, vlen, &c->xnu_first);
 		}
 	}
 	return applied;

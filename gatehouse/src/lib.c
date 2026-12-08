@@ -1230,6 +1230,31 @@ gh_xart_hvc(u32 op, u64 *regs)
  */
 #define GH_GICR0_BASE 0x080a0000ull
 
+/*
+ * Diagnostic for the overcommit handover: XNU halts in a `wfe` loop after
+ * taking a level-2 permission fault on a kernel VA.  Trap that WFE (HCR.TWE)
+ * and ask the hardware MMU what it thinks of the faulting address: dump XNU's
+ * TTBR1/TCR/SCTLR and the PAR_EL1 from both a read and a write translation.
+ */
+static void gh_xnu_pte_diag(void)
+{
+	u64 ttbr1 = 0, tcr = 0, sctlr = 0, va = 0xfffffe000ac67fa0ull;
+	u64 parw = 0, parr = 0;
+
+	__asm__ volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+	__asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+	__asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+	__asm__ volatile("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1"
+	    : "=r"(parw) : "r"(va) : "memory");
+	__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+	    : "=r"(parr) : "r"(va) : "memory");
+	gh_loghex("xnu ttbr1  : ", ttbr1);
+	gh_loghex("xnu tcr    : ", tcr);
+	gh_loghex("xnu sctlr  : ", sctlr);
+	gh_loghex("at s1e1w   : ", parw);
+	gh_loghex("at s1e1r   : ", parr);
+}
+
 /* Diagnostic: what did the outgoing guest leave enabled/pending, and what is
  * the CPU interface doing?  Used around the handover. */
 static void gh_gic_dump(const char *tag)
@@ -1410,6 +1435,13 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			/* XNU idle: Lantern polling, plus a service slice now
 			 * and then. */
+			{
+				static int dbg_pte;
+				if (dbg_pte < 16) {
+					dbg_pte++;
+					gh_xnu_pte_diag();
+				}
+			}
 			gh_lantern_deliver_irqs();
 			gh_aes_deliver_irq();
 			if (gh_svc_ready && (((++traps) & 0x3ffu) == 0)) {

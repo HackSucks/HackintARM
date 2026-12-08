@@ -222,6 +222,7 @@ extern struct gh_vcpu_ctx *gh_switch_next;
 extern int gh_overcommit;
 extern int gh_xnu_booted;
 extern int gh_svc_ready;
+extern int gh_xnu_first;	/* bring-up: overcommit boots XNU, not the service */
 
 void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack);
 void gh_sched_start(void) __attribute__((noreturn));
