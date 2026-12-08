@@ -1310,11 +1310,25 @@ static void gh_gic_quiesce(void)
 {
 	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
 	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
+	u64 all = ~0ull;
 
 	/* Disarm both EL1 timers so a stale deadline can't fire into XNU. */
 	__asm__ volatile(
 	    "msr cntp_ctl_el0, xzr\n\tmsr cntp_cval_el0, xzr\n\t"
 	    "msr cntv_ctl_el0, xzr\n\tmsr cntv_cval_el0, xzr\n\tisb");
+	/*
+	 * Stop the PMU and clear its enables/overflows.  The service's Linux
+	 * may have left the performance monitors counting with the overflow
+	 * interrupt (PPI 23) enabled; XNU's early boot does not reset them, so
+	 * a stray PMU interrupt reaches its exception vectors.
+	 */
+	__asm__ volatile(
+	    "msr pmcr_el0, xzr\n\t"
+	    "msr pmcntenclr_el0, %0\n\t"
+	    "msr pmovsclr_el0, %0\n\t"
+	    "msr pmintenclr_el1, %0\n\t"
+	    "msr pmuserenr_el0, xzr\n\t"
+	    "isb" :: "r"(all) : "memory");
 
 	if (gicd) {
 		u32 i;
