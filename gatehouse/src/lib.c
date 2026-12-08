@@ -1265,6 +1265,20 @@ static void gh_gic_dump(const char *tag)
 		gh_loghex(" cntv cval ", vcval);
 		gh_loghex(" cntkctl   ", kctl);
 	}
+	{
+		u64 a0 = 0, b0 = 0, a1 = 0, b1 = 0, g0 = 0;
+
+		__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(a0)); /* APIA */
+		__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(b0)); /* APIB */
+		__asm__ volatile("mrs %0, s3_0_c2_c2_0" : "=r"(a1)); /* APDA */
+		__asm__ volatile("mrs %0, s3_0_c2_c2_1" : "=r"(b1)); /* APDB */
+		__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(g0)); /* APGA */
+		gh_loghex(" pac apia  ", a0);
+		gh_loghex(" pac apib  ", b0);
+		gh_loghex(" pac apda  ", a1);
+		gh_loghex(" pac apdb  ", b1);
+		gh_loghex(" pac apga  ", g0);
+	}
 }
 
 static void gh_gic_quiesce(void)
@@ -1372,6 +1386,17 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 						    "isb" ::: "memory");
 						gh_gic_quiesce();
 						gh_gic_dump("gic post :");
+						/*
+						 * Drop every cache line and
+						 * translation the service left
+						 * behind, so XNU starts from a
+						 * genuinely cold CPU and its
+						 * own page tables/TLB walks
+						 * are not shadowed by the
+						 * other guest's state.
+						 */
+						gh_cache_cold_reset();
+						gh_log("sched: caches+TLB purged for XNU\n");
 						gh_xnu_booted = 1;
 						gh_svc_ready = 1;
 						gh_switch_next =

@@ -237,6 +237,9 @@ int gh_sched_service_booted(void);
 int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
     const void *val, u32 len);
 
+/* el2.S - full D/I-cache clean+invalidate and TLB purge (overcommit handover). */
+void gh_cache_cold_reset(void);
+
 /* lib.c - clean a range to the point of coherency.  The service core starts
  * with its caches off and reads gh_svc_* straight from DRAM, so the boot CPU
  * must not leave them dirty. */

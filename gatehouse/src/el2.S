@@ -340,6 +340,81 @@ gh_sched_start:
 	add	sp, sp, #256
 	eret
 
+/*
+ * Clean and invalidate the whole data cache by set/way, then invalidate the
+ * whole instruction cache.  Ported from ARM Trusted Firmware's do_dcsw_op
+ * (including the FEAT_CCIDX 24-bit NumSets / 21-bit associativity fields), so
+ * the set/way operand encoding is exactly right.  Used once at the overcommit
+ * handover: the outgoing guest's dirty lines are cleaned to memory and every
+ * cache line is dropped, so the incoming guest (XNU) starts with no stale TLB
+ * or cache state from the other guest.
+ */
+	.text
+	.globl gh_cache_cold_reset
+gh_cache_cold_reset:
+	mrs	x9, clidr_el1
+	ubfx	x3, x9, #24, #3		/* LOC: last cache level */
+	lsl	x3, x3, #1		/* csselr level encoding */
+	cbz	x3, .Lcache_ic
+	mrs	x12, id_aa64mmfr2_el1
+	ubfx	x12, x12, #20, #4	/* FEAT_CCIDX */
+	mov	x0, x9
+	mov	w8, #1
+	mov	x10, xzr			/* current level */
+.Lcache_level:
+	add	x2, x10, x10, lsr #1
+	lsr	x1, x0, x2
+	and	x1, x1, #7		/* cache type at this level */
+	cmp	x1, #2
+	b.lo	.Lcache_next		/* <2: no data cache here */
+	msr	csselr_el1, x10
+	isb
+	mrs	x1, ccsidr_el1
+	and	x2, x1, #7
+	add	x2, x2, #4		/* line-size shift */
+	cbz	x12, 1f
+	ubfx	x4, x1, #3, #21		/* associativity (CCIDX) */
+	b	2f
+1:	ubfx	x4, x1, #3, #10		/* associativity */
+2:	clz	w5, w4			/* bit position of way increment */
+	lsl	w9, w4, w5		/* aligned max way */
+	lsl	w16, w8, w5		/* way decrement */
+	orr	w9, w10, w9		/* combine level and way */
+	cbz	x12, 3f
+	ubfx	x6, x1, #32, #24	/* NumSets (CCIDX) */
+	b	4f
+3:	ubfx	w6, w1, #13, #15	/* NumSets */
+4:	lsl	w17, w8, w2		/* set decrement */
+	dsb	sy
+.Lcache_way:
+	lsl	w7, w6, w2		/* aligned max set */
+.Lcache_set:
+	orr	w11, w9, w7		/* level | way | set */
+	dc	cisw, x11		/* clean & invalidate by set/way */
+	subs	w7, w7, w17
+	b.hs	.Lcache_set
+	subs	x9, x9, x16
+	b.hs	.Lcache_way
+.Lcache_next:
+	add	x10, x10, #2
+	cmp	x3, x10
+	b.hi	.Lcache_level
+	msr	csselr_el1, xzr
+	dsb	sy
+	isb
+.Lcache_ic:
+	ic	iallu
+	dsb	ish
+	isb
+	/* Drop every stale translation too: all stage-1 ASIDs, all stage-2
+	 * VMIDs, and the current VMID's stage-1+2. */
+	tlbi	alle1is
+	tlbi	alle2is
+	tlbi	vmalls12e1is
+	dsb	ish
+	isb
+	ret
+
 	.bss
 	.p2align 4
 	.globl gh_el2_stack
