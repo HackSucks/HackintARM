@@ -19,7 +19,11 @@ The SoC-side reasons (16K granule, PAC, AIC shim, ADT) are in
   4-core target XNU keeps all four cores; idle cost must be indistinguishable
   from an unused core. No core is pinned on any target, including
   heterogeneous SoCs.
-- **One static binary as `/init`.** No init system, shell, or dynamic loader.
+- **One binary as `/init`.** No init system or shell. It is dynamic, not
+  static: a Vulkan ICD (the loader and the target's driver) is `dlopen`ed at
+  run time, which a static musl binary cannot do. The musl loader and the ICD
+  live in the initramfs; the "no dynamic loader" rule gave way to the Vulkan
+  requirement.
 - **One DRM driver and one display path.** Only the target's GPU driver, with
   framebuffer emulation off.
 - **One Vulkan ICD.** Only the target driver (PanVK, Turnip, or V3DV); no
