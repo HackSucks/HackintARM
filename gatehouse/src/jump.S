@@ -45,6 +45,7 @@ gh_jump_to_kernel:
 
 	mov	x19, x0			/* entry */
 	mov	x20, x1			/* boot_args */
+	mov	x21, x2			/* scratch stack, kept for the scheduler */
 	mov	sp, x2			/* scratch stack (physical) */
 
 	/* Flush everything we wrote (kernel image, boot_args, device tree)
@@ -158,6 +159,21 @@ gh_jump_to_kernel:
 	msr	cnthctl_el2, x6
 	msr	cntvoff_el2, xzr
 
+	/*
+	 * HCRX_EL2: let EL1 use the newer features QEMU's -cpu max advertises
+	 * (TCR2_EL1, SCTLR2_EL1, FPMR, ...) instead of trapping them.  Guarded
+	 * by FEAT_HCX; machines without it (Cortex-A76/A55) skip this.  Set
+	 * here because with overcommit the service shares this EL2 world.
+	 */
+	mrs	x6, id_aa64mmfr1_el1
+	ubfx	x6, x6, #40, #4
+	cbz	x6, 5f
+	movz	x6, #0xca00
+	movk	x6, #0x00a2, lsl #16
+	msr	s3_4_c1_c2_2, x6	/* HCRX_EL2 */
+	isb
+5:
+
 	/* Anything that does trap to EL2 lands in Trestle's handler. */
 	adrp	x6, gh_el2_vectors
 	add	x6, x6, :lo12:gh_el2_vectors
@@ -193,11 +209,23 @@ gh_jump_to_kernel:
 	bl	gh_psci_bringup_secondaries
 
 	/*
-	 * Bring the service guest's core(s) up too, while EL1 is still ours
-	 * and an SMC can reach the platform.  Each erets into the Linux Image
-	 * (gh_service_park) rather than parking for XNU.  A no-op when the
-	 * service is disabled (gh_svc_cores == 0).
+	 * Overcommit: the service is not a core.  gh_sched_init fills both
+	 * contexts and gh_sched_start runs the service *first* on this core;
+	 * once it is up the scheduler hands the core to XNU, which then lends
+	 * it back to the service at doorbells.
 	 */
+	adrp	x6, gh_overcommit
+	ldr	w6, [x6, :lo12:gh_overcommit]
+	cbz	w6, .Lno_overcommit
+
+	mov	x0, x19			/* XNU entry */
+	mov	x1, x20			/* XNU boot_args */
+	mov	x2, x21			/* XNU stack */
+	bl	gh_sched_init
+	bl	gh_sched_start		/* never returns */
+
+.Lno_overcommit:
+	/* Dedicated-core path: bring the service up on its own core. */
 	bl	gh_service_bringup
 
 	adr	x6, .Lenter

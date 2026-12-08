@@ -50,12 +50,38 @@ Shelf-only pieces, none of which a real machine needs:
     `gh_el2_trap_c` performs the `PIRE0_EL1`/`PIR_EL1` accesses QEMU still
     traps, so the guest configures its own page permissions exactly as it would
     on the shelf CPU.
-  * **A dedicated service core, for now.**  The service runs on one physical
-    core above XNU's (`gh_svc_core = gh_secondary_count`); Gatehouse starts it
-    the same way it starts XNU's secondaries.  The overcommit scheduler -- one
-    service vCPU time-multiplexed onto a core XNU otherwise owns, switched at
-    `WFI`/doorbell as `lantern-service.md` describes -- is the *next* EL2 piece
-    and is not built yet.
+  * **A dedicated service core (default), and the overcommit scheduler (WIP).**
+    By default the service runs on a core of its own (`gh_svc_core =
+    gh_secondary_count`), started through PSCI like XNU's secondaries.
+
+## Overcommit scheduler (WIP, `overcommit=1`)
+
+The default above is the "pinning" the design rejects; the fix is a real vCPU
+scheduler.  Gatehouse now has one (`gatehouse/src/sched.c`), enabled by
+`overcommit=1` (harness `OCC=1`, which also drops the extra vCPU and builds the
+service tree for `cpu@0`):
+
+  * **A full EL1 context switch** -- GPRs, SP_EL0/SP_EL1, PC/PSTATE, the MMU
+    controls, CPACR/MDSCR, thread pointers, FP/SIMD (q0..q31), the physical
+    timer, PAC keys and VTTBR -- so XNU and the service each keep their own
+    world while sharing core 0.  Switching happens at trap return, never
+    mid-EL2-handler.
+  * **Boot the service first**, alone, so its long boot cannot stall XNU; then
+    hand core 0 to XNU (which then keeps it).
+  * **Round-trips** from XNU's idle WFIs to the service and back.
+
+Status: the context switch is proven correct -- with the XNU-first variant XNU
+boots through the switch to userspace -- and the service boots as `cpu@0`,
+paints KMS and reaches `/init`.  **The service→XNU handover is not yet stable:**
+XNU takes an unexpected IRQ in its early vector and halts.  Both guests share
+the one physical GIC; the service leaves the core's GIC CPU interface and
+redistributor programmed, and quiescing the distributor/redistributor/ICC
+before the handover has not been enough.  Fixing this needs either a full
+per-guest GIC state (GICD/GICR/ICC) save/restore on switch, or real GICv3
+virtualization (`ICH_*`, `HCR_EL2.IMO=1`) so the guests get independent view of
+the interrupt controller -- the genuinely hard part of type-1 overcommit.  The
+default dedicated-core path is unaffected; `overcommit=1` is opt-in until this
+is resolved.
 
 ## Device split (no PCI multiplexer)
 

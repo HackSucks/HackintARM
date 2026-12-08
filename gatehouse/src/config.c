@@ -234,6 +234,8 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 			}
 		} else if (cfg_key_is(key, klen, "service")) {
 			applied += cfg_parse_bool(val, vlen, &c->service);
+		} else if (cfg_key_is(key, klen, "overcommit")) {
+			applied += cfg_parse_bool(val, vlen, &c->overcommit);
 		}
 	}
 	return applied;
@@ -259,6 +261,9 @@ void gh_config_describe(const struct gh_config *c)
 	}
 	if (c->service) {
 		gh_uart_puts(" service=on");
+	}
+	if (c->overcommit) {
+		gh_uart_puts(" overcommit=on");
 	}
 	gh_uart_putc('\n');
 	if (c->bootargs[0]) {

@@ -39,6 +39,11 @@ CPUS=${CPUS:-4}
 # above XNU's CPUS.  SVC=0 is the plain XNU-only boot.  The service files
 # (kernel, initramfs, device tree) are installed onto the ESP for the boot.
 SVC=${SVC:-1}
+# OCC=1 runs the service under the overcommit scheduler (docs/two-guest.md):
+# it is not a core of its own but a vCPU Gatehouse time-shares with XNU on
+# core 0, so the machine needs no extra vCPU and the service's device tree
+# names cpu@0.
+OCC=${OCC:-0}
 # Falling back to an XNU-only boot when the service has not been built keeps a
 # plain macOS boot working; the service is the honest default once it exists.
 if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
@@ -47,7 +52,13 @@ if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/bo
 	echo "service: build it with: make -C service kernel && make -C service" >&2
 	SVC=0
 fi
-TOTAL_CPUS=$((CPUS + SVC))
+if [ "${OCC}" = 1 ] && [ "${SVC}" = 1 ]; then
+	SVC_CPU=0
+	TOTAL_CPUS=$CPUS
+else
+	SVC_CPU=$CPUS
+	TOTAL_CPUS=$((CPUS + SVC))
+fi
 # TCG translation cache, in MiB.  The stock 1 GiB fills and flushes repeatedly
 # during a macOS boot; a larger cache trades host RAM for far fewer flushes.
 TB_SIZE=${TB_SIZE:-2048}
@@ -117,8 +128,9 @@ if [ "${SVC}" = 1 ]; then
 	# `service=1` without editing the user's config file.
 	CFG_IN=${CONFIG:-$ROOT/gatehouse/config.txt}
 	CFG_TMP=$ROOT/build/run/config-service.txt
-	{ grep -viE '^[[:space:]]*service[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
+	{ grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
 	echo "service=1" >> "$CFG_TMP"
+	[ "${OCC}" = 1 ] && echo "overcommit=1" >> "$CFG_TMP"
 	mcopy -o -i "$ROOT/build/esp.img" "$CFG_TMP" ::/gatehouse/config.txt \
 		>/dev/null 2>&1 || { echo "service: ESP too small for the config" >&2; exit 1; }
 	# QEMU's machine tree for this exact machine (-S: dump and stop).
@@ -133,14 +145,14 @@ if [ "${SVC}" = 1 ]; then
 		exit 1
 	fi
 	python3 "$ROOT/gatehouse/dt/build_service_dtb.py" --in "$DUMP" \
-		--out "$ROOT/build/run/service.dtb" --cpu "$CPUS" >/dev/null
+		--out "$ROOT/build/run/service.dtb" --cpu "$SVC_CPU" >/dev/null
 	mcopy -o -i "$ROOT/build/esp.img" "$SK" ::/gatehouse/service-kernel \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-kernel" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$SI" ::/gatehouse/service-initramfs \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-initramfs (enlarge it)" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$ROOT/build/run/service.dtb" ::/gatehouse/service.dtb \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service.dtb" >&2; exit 1; }
-	echo "service: core $CPUS of $TOTAL_CPUS, kernel $(stat -c %s "$SK") bytes, initramfs $(stat -c %s "$SI") bytes"
+	echo "service: $([ "${OCC}" = 1 ] && echo "overcommit on core 0" || echo "core $SVC_CPU"), kernel $(stat -c %s "$SK") bytes, initramfs $(stat -c %s "$SI") bytes"
 fi
 
 QLOG=build/run/qemu-$TAG.log

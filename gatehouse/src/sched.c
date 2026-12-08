@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 HackintARM contributors
+
+/*
+ * gatehouse/src/sched.c - the two-guest vCPU scheduler (overcommit).
+ *
+ * Without overcommit the service runs on a physical core of its own (started
+ * through PSCI, see el2.S).  With it, the service is not a core at all: XNU
+ * and the service share core 0, and Gatehouse switches between them at the
+ * traps both already take to EL2.  That is what a real machine does -- XNU
+ * keeps every core, and the service is an extra vCPU the hypervisor
+ * multiplexes on top.
+ *
+ * A switch has to preserve everything a guest owns at EL1, because both use
+ * the one register bank: the GPRs (already saved in the trap frame), SP_EL0/
+ * SP_EL1, the return PC/PSTATE, the MMU controls (SCTLR/TTBR0/TTBR1/TCR/
+ * MAIR/AMAIR/CONTEXTIDR/VBAR), CPACR/MDSCR, the thread pointers, FP/SIMD
+ * (FPCR/FPSR and q0..q31), the physical timer (CNTP), the PAC keys, and the
+ * stage-2 VTTBR.  The two guests share the stage-2 *tables* but get distinct
+ * VMIDs, so their TLB entries never alias (all XNU cores keep VMID 0).
+ *
+ * Switching happens only at a trap's normal return (both guests are at EL1),
+ * never mid-EL2-handler, so a single per-core EL2 stack suffices.
+ */
+#include "gh.h"
+
+struct gh_vcpu_ctx gh_vc[2];
+int gh_vc_cur = GH_VC_XNU;
+struct gh_vcpu_ctx *gh_switch_next;
+int gh_overcommit;
+int gh_xnu_booted;
+int gh_svc_ready;
+
+/* VMID 0 is XNU everywhere (the secondaries rely on it for broadcast TLBI);
+ * the service, which only ever runs on core 0, gets its own. */
+#define GH_SVC_VMID 1ull
+
+#define SAVE(dst, reg)  __asm__ volatile("mrs %0, " reg : "=r"(c->dst))
+#define LOAD(src, reg)  __asm__ volatile("msr " reg ", %0" :: "r"(c->src))
+
+#define SAVE_FP(dst)							\
+	__asm__ volatile(						\
+	    "stp q0,q1,[%0,#0]\n\tstp q2,q3,[%0,#32]\n\t"		\
+	    "stp q4,q5,[%0,#64]\n\tstp q6,q7,[%0,#96]\n\t"		\
+	    "stp q8,q9,[%0,#128]\n\tstp q10,q11,[%0,#160]\n\t"		\
+	    "stp q12,q13,[%0,#192]\n\tstp q14,q15,[%0,#224]\n\t"		\
+	    "stp q16,q17,[%0,#256]\n\tstp q18,q19,[%0,#288]\n\t"		\
+	    "stp q20,q21,[%0,#320]\n\tstp q22,q23,[%0,#352]\n\t"		\
+	    "stp q24,q25,[%0,#384]\n\tstp q26,q27,[%0,#416]\n\t"		\
+	    "stp q28,q29,[%0,#448]\n\tstp q30,q31,[%0,#480]\n\t"		\
+	    :: "r"(dst) : "memory")
+
+#define LOAD_FP(src)							\
+	__asm__ volatile(						\
+	    "ldp q0,q1,[%0,#0]\n\tldp q2,q3,[%0,#32]\n\t"		\
+	    "ldp q4,q5,[%0,#64]\n\tldp q6,q7,[%0,#96]\n\t"		\
+	    "ldp q8,q9,[%0,#128]\n\tldp q10,q11,[%0,#160]\n\t"		\
+	    "ldp q12,q13,[%0,#192]\n\tldp q14,q15,[%0,#224]\n\t"		\
+	    "ldp q16,q17,[%0,#256]\n\tldp q18,q19,[%0,#288]\n\t"		\
+	    "ldp q20,q21,[%0,#320]\n\tldp q22,q23,[%0,#352]\n\t"		\
+	    "ldp q24,q25,[%0,#384]\n\tldp q26,q27,[%0,#416]\n\t"		\
+	    "ldp q28,q29,[%0,#448]\n\tldp q30,q31,[%0,#480]\n\t"		\
+	    :: "r"(src) : "memory")
+
+static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
+{
+	int i;
+
+	__asm__ volatile("mrs %0, elr_el2" : "=r"(c->elr));
+	__asm__ volatile("mrs %0, spsr_el2" : "=r"(c->spsr));
+	for (i = 0; i < 31; i++)
+		c->x[i] = f[i];
+	__asm__ volatile("mrs %0, sp_el0" : "=r"(c->sp_el0));
+	__asm__ volatile("mrs %0, sp_el1" : "=r"(c->sp_el1));
+	SAVE(sctlr, "sctlr_el1");
+	SAVE(ttbr0, "ttbr0_el1");
+	SAVE(ttbr1, "ttbr1_el1");
+	SAVE(tcr, "tcr_el1");
+	SAVE(mair, "mair_el1");
+	SAVE(amair, "amair_el1");
+	SAVE(contextidr, "contextidr_el1");
+	SAVE(vbar, "vbar_el1");
+	SAVE(cpacr, "cpacr_el1");
+	SAVE(mdscr, "mdscr_el1");
+	SAVE(tpidr_el0, "tpidr_el0");
+	SAVE(tpidr_el1, "tpidr_el1");
+	SAVE(tpidrro_el0, "tpidrro_el0");
+	SAVE(fpcr, "fpcr");
+	SAVE(fpsr, "fpsr");
+	SAVE(cntp_ctl, "cntp_ctl_el0");
+	SAVE(cntp_cval, "cntp_cval_el0");
+	__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(c->pac[0]));
+	__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(c->pac[1]));
+	__asm__ volatile("mrs %0, s3_0_c2_c1_2" : "=r"(c->pac[2]));
+	__asm__ volatile("mrs %0, s3_0_c2_c1_3" : "=r"(c->pac[3]));
+	__asm__ volatile("mrs %0, s3_0_c2_c2_0" : "=r"(c->pac[4]));
+	__asm__ volatile("mrs %0, s3_0_c2_c2_1" : "=r"(c->pac[5]));
+	__asm__ volatile("mrs %0, s3_0_c2_c2_2" : "=r"(c->pac[6]));
+	__asm__ volatile("mrs %0, s3_0_c2_c2_3" : "=r"(c->pac[7]));
+	__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(c->pac[8]));
+	__asm__ volatile("mrs %0, s3_0_c2_c3_1" : "=r"(c->pac[9]));
+	SAVE_FP(c->v);
+}
+
+void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
+{
+	int i;
+
+	for (i = 0; i < 31; i++)
+		f[i] = c->x[i];
+	__asm__ volatile("msr sp_el0, %0" :: "r"(c->sp_el0));
+	__asm__ volatile("msr sp_el1, %0" :: "r"(c->sp_el1));
+	LOAD(sctlr, "sctlr_el1");
+	LOAD(ttbr0, "ttbr0_el1");
+	LOAD(ttbr1, "ttbr1_el1");
+	LOAD(tcr, "tcr_el1");
+	LOAD(mair, "mair_el1");
+	LOAD(amair, "amair_el1");
+	LOAD(contextidr, "contextidr_el1");
+	LOAD(vbar, "vbar_el1");
+	LOAD(cpacr, "cpacr_el1");
+	LOAD(mdscr, "mdscr_el1");
+	LOAD(tpidr_el0, "tpidr_el0");
+	LOAD(tpidr_el1, "tpidr_el1");
+	LOAD(tpidrro_el0, "tpidrro_el0");
+	LOAD(fpcr, "fpcr");
+	LOAD(fpsr, "fpsr");
+	LOAD(cntp_ctl, "cntp_ctl_el0");
+	LOAD(cntp_cval, "cntp_cval_el0");
+	__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
+	__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
+	__asm__ volatile("msr s3_0_c2_c1_2, %0" :: "r"(c->pac[2]));
+	__asm__ volatile("msr s3_0_c2_c1_3, %0" :: "r"(c->pac[3]));
+	__asm__ volatile("msr s3_0_c2_c2_0, %0" :: "r"(c->pac[4]));
+	__asm__ volatile("msr s3_0_c2_c2_1, %0" :: "r"(c->pac[5]));
+	__asm__ volatile("msr s3_0_c2_c2_2, %0" :: "r"(c->pac[6]));
+	__asm__ volatile("msr s3_0_c2_c2_3, %0" :: "r"(c->pac[7]));
+	__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
+	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
+	LOAD_FP(c->v);
+	/*
+	 * Start the incoming guest with no stale translations.  The outgoing
+	 * guest's stage-1 entries share this core, and without distinct VMIDs
+	 * (the implementation may use 16-bit VMIDs, where the 8-bit field is
+	 * RES0) they could alias the incoming guest's addresses.  Switching is
+	 * rare, so a full stage-1+2 flush for the current VMID is fine.
+	 */
+	__asm__ volatile("msr vttbr_el2, %0" :: "r"(c->vttbr));
+	__asm__ volatile("tlbi vmalls12e1is\ndsb ish\nisb" ::: "memory");
+	__asm__ volatile("msr elr_el2, %0" :: "r"(c->elr));
+	__asm__ volatile("msr spsr_el2, %0" :: "r"(c->spsr));
+	__asm__ volatile("isb");
+}
+
+void gh_vcpu_switch(u64 *frame)
+{
+	struct gh_vcpu_ctx *cur, *next;
+
+	if (!gh_switch_next)
+		return;
+	static int dbg;
+	next = gh_switch_next;
+	gh_switch_next = 0;
+	cur = &gh_vc[gh_vc_cur];
+	if (dbg < 3) {
+		dbg++;
+		gh_loghex("sched: switch to ", next == &gh_vc[GH_VC_SVC] ? 1 : 0);
+		gh_loghex("sched:   from     ", gh_vc_cur);
+	}
+	vcpu_save(cur, frame);
+	gh_vcpu_load(next, frame);
+	gh_vc_cur = (next == &gh_vc[GH_VC_SVC]) ? GH_VC_SVC : GH_VC_XNU;
+}
+
+void gh_sched_start_frame(u64 *frame)
+{
+	gh_vcpu_load(&gh_vc[GH_VC_SVC], frame);
+}
+
+/* Boot-first readiness: the service has had the core to itself for long
+ * enough that a WFI now means it has reached /init's idle loop.  CNTPCT is
+ * free-running and readable at EL2, so this is wall-clock time, not guest
+ * time.  (Slice B signals readiness through the mailbox instead.) */
+#define GH_SVC_BOOT_SECONDS 25
+static u64 gh_svc_t0;
+
+static inline u64 sched_cntpct(void)
+{
+	u64 v;
+	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static inline u64 sched_cntfrq(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v ? v : 1000000000ull;
+}
+
+int gh_sched_service_booted(void)
+{
+	return sched_cntpct() - gh_svc_t0 >
+	    GH_SVC_BOOT_SECONDS * sched_cntfrq();
+}
+
+/*
+ * Fill both contexts for the overcommit handover.  The service runs first (so
+ * its long boot never starves XNU, and XNU is not yet relying on core 0); once
+ * it is ready the scheduler switches to XNU, which then owns core 0 and only
+ * lends it to the service at doorbells.
+ */
+void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
+{
+	struct gh_vcpu_ctx *x = &gh_vc[GH_VC_XNU];
+	struct gh_vcpu_ctx *s = &gh_vc[GH_VC_SVC];
+
+	gh_memset(x, 0, sizeof(*x));
+	x->elr = xnu_entry;
+	x->spsr = 0x3c5;		/* EL1h, D|A|I|F */
+	x->x[0] = xnu_bootargs;
+	x->sp_el1 = xnu_stack;
+	x->vttbr = gh_s2_vttbr;		/* VMID 0, as the secondaries use */
+
+	gh_memset(s, 0, sizeof(*s));
+	s->elr = gh_svc_entry;
+	s->spsr = 0x3c5;
+	s->x[0] = gh_svc_dtb;
+	s->vttbr = gh_s2_vttbr | (GH_SVC_VMID << 48);
+
+	gh_vc_cur = GH_VC_SVC;
+	gh_xnu_booted = 0;
+	gh_svc_ready = 0;
+	gh_switch_next = 0;
+	gh_svc_t0 = sched_cntpct();
+	gh_loghex("sched xnu entry : ", xnu_entry);
+	gh_loghex("sched svc entry : ", gh_svc_entry);
+	gh_loghex("sched svc vttbr : ", s->vttbr);
+	/* Load the service's VTTBR at handover; its tables are gh_s2_vttbr's. */
+	__asm__ volatile("msr vttbr_el2, %0\n\tisb" :: "r"(s->vttbr));
+}

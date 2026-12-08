@@ -134,6 +134,18 @@ gh_el2_sync:
 	bl	gh_el2_trap_c
 	msr	elr_el2, x0
 
+	/*
+	 * The scheduler may want another guest instead (overcommit).  If so the
+	 * switch saves this guest's EL1 world and fills the frame, ELR_EL2 and
+	 * SPSR_EL2 with the other's; the restore below then returns into it.
+	 */
+	adrp	x1, gh_switch_next
+	ldr	x1, [x1, :lo12:gh_switch_next]
+	cbz	x1, .Lgh_sync_resume
+	mov	x0, sp
+	bl	gh_vcpu_switch
+
+.Lgh_sync_resume:
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -295,6 +307,37 @@ gh_secondary_park:				/* x0 = CPU index */
 	mov	x4, #0x3c5			/* EL1h, D|A|I|F */
 	msr	spsr_el2, x4
 	isb
+	eret
+
+/*
+ * Overcommit handover: load the first guest's (the service's) saved context --
+ * a fresh EL1 with the device tree in x0 -- and eret into it.  gh_sched_init
+ * filled both contexts; from here the scheduler owns core 0.
+ */
+	.text
+	.globl gh_sched_start
+gh_sched_start:
+	sub	sp, sp, #256
+	mov	x0, sp
+	bl	gh_sched_start_frame
+
+	ldp	x0, x1, [sp, #0]
+	ldp	x2, x3, [sp, #16]
+	ldp	x4, x5, [sp, #32]
+	ldp	x6, x7, [sp, #48]
+	ldp	x8, x9, [sp, #64]
+	ldp	x10, x11, [sp, #80]
+	ldp	x12, x13, [sp, #96]
+	ldp	x14, x15, [sp, #112]
+	ldp	x16, x17, [sp, #128]
+	ldp	x18, x19, [sp, #144]
+	ldp	x20, x21, [sp, #160]
+	ldp	x22, x23, [sp, #176]
+	ldp	x24, x25, [sp, #192]
+	ldp	x26, x27, [sp, #208]
+	ldp	x28, x29, [sp, #224]
+	ldr	x30, [sp, #240]
+	add	sp, sp, #256
 	eret
 
 	.bss

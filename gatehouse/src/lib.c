@@ -1219,6 +1219,39 @@ gh_xart_hvc(u32 op, u64 *regs)
 	}
 }
 
+/*
+ * Put the physical GIC back to a clean state before another guest inherits
+ * this core.  The two guests share one GIC; the one that ran last may have
+ * left an interrupt enabled and pending (its timer PPI, its device SPI), and
+ * the next guest would take it before installing its own handler.  Disable the
+ * distributor and core 0's SGIs/PPIs and clear anything pending; the incoming
+ * guest programmes the GIC itself.  (The redistributor address is the QEMU
+ * `virt` shelf's; a real machine takes it from the machine description.)
+ */
+#define GH_GICR0_BASE 0x080a0000ull
+static void gh_gic_quiesce(void)
+{
+	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
+	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
+
+	if (gicd) {
+		u32 i;
+
+		gicd[0x0000 / 4] = 0;		/* GICD_CTLR: disable */
+		/* Disable and clear every SPI (32 words = 1024 ids).  The
+		 * service's virtio-gpu interrupt is level-asserted and would
+		 * otherwise fire as soon as XNU enables the distributor. */
+		for (i = 0; i < 32; i++) {
+			gicd[(0x0180 / 4) + i] = 0xffffffffu; /* ICENABLERn */
+			gicd[(0x0280 / 4) + i] = 0xffffffffu; /* ICPENDRn */
+		}
+	}
+	gicr[0x0180 / 4] = 0xffffffffu;	/* GICR_ICENABLER0: SGI/PPI off */
+	gicr[0x0280 / 4] = 0xffffffffu;	/* GICR_ICPENDR0: clear pending */
+	gicr[0x0000 / 4] = 0;		/* GICR_CTLR */
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1254,7 +1287,66 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 		if (!logged) {
 			logged = 1;
-			gh_uart_puts("wfi: trapping guest WFI, polling Lantern IRQs\n");
+			gh_uart_puts("wfi: trapping guest WFI\n");
+		}
+		/*
+		 * Overcommit: both guests share core 0, so a WFI is where the
+		 * scheduler decides who runs next.
+		 *
+		 *  - The service runs first, alone, until it has booted (its
+		 *    long boot must never stall XNU).  Its WFIs during boot are
+		 *    simply skipped.  Once it is up, hand core 0 to XNU.
+		 *  - After that the service is idle: any WFI of its own gives
+		 *    the core straight back to XNU.  XNU's idle WFIs lend the
+		 *    core to the service occasionally, which proves the round
+		 *    trip and (in Slice B) is where the doorbell is serviced.
+		 */
+		if (gh_overcommit) {
+			if (gh_vc_cur == GH_VC_SVC) {
+				if (!gh_xnu_booted) {
+					if (gh_sched_service_booted()) {
+						gh_log("sched: service up, core 0 -> XNU\n");
+						/*
+						 * The service reconfigured the
+						 * PL011 for its own console; XNU's
+						 * early polled console needs a
+						 * known-good one.
+						 */
+						gh_uart_init();
+						/*
+						 * And it left its GIC CPU
+						 * interface enabled on this
+						 * core.  Mask interrupts until
+						 * XNU programmes the GIC itself,
+						 * or a pending service interrupt
+						 * lands in XNU's early vector.
+						 */
+						__asm__ volatile(
+						    "msr icc_igrpen0_el1, xzr\n\t"
+						    "msr icc_igrpen1_el1, xzr\n\t"
+						    "msr icc_pmr_el1, xzr\n\t"
+						    "isb" ::: "memory");
+						gh_gic_quiesce();
+						gh_xnu_booted = 1;
+						gh_svc_ready = 1;
+						gh_switch_next =
+						    &gh_vc[GH_VC_XNU];
+					}
+					return elr + 4;
+				}
+				/* XNU is live; the service is idle. */
+				gh_switch_next = &gh_vc[GH_VC_XNU];
+				return elr + 4;
+			}
+			/* XNU idle: Lantern polling, plus a service slice now
+			 * and then. */
+			gh_lantern_deliver_irqs();
+			gh_aes_deliver_irq();
+			if (gh_svc_ready && (((++traps) & 0x3ffu) == 0)) {
+				gh_switch_next = &gh_vc[GH_VC_SVC];
+				gh_log("sched: xnu -> svc slice\n");
+			}
+			return elr + 4;
 		}
 		/*
 		 * Rough rate probe: one line per 16 M WFI traps.  If the guest is

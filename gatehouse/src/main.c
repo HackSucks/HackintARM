@@ -998,6 +998,7 @@ static int load_and_jump(void)
 		}
 		gh_config_describe(&cfg);
 	}
+	gh_overcommit = cfg.overcommit;
 
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
 	if (!kfile) {
@@ -1242,6 +1243,11 @@ static int load_and_jump(void)
 		if (load_service(root, img + alloc_sz) != 0) {
 			gh_log("service: failed to place the service guest\n");
 			return -1;
+		}
+		/* Under overcommit the service is a context on core 0, not a
+		 * PSCI-started core: nothing to bring up separately. */
+		if (cfg.overcommit) {
+			gh_svc_cores = 0;
 		}
 	}
 #ifdef GH_LANTERN_HOST_TRANSPORT

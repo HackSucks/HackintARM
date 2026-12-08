@@ -185,6 +185,54 @@ extern u64 gh_svc_win_size;
 void gh_service_park(void);
 void gh_service_bringup(void);
 
+/*
+ * The vCPU scheduler (docs/two-guest.md).  With `overcommit` the service is
+ * not a separate physical core: Gatehouse time-shares it with XNU on core 0,
+ * switching at the traps both guests already take to EL2 (WFI, and later the
+ * Lantern doorbell).  A switch saves the whole EL1 context of the running
+ * guest and restores the other's, so each guest keeps its own MMU, vectors,
+ * stack, FP/SIMD, PAC keys and physical timer while sharing the core.
+ *
+ * gh_vc[XNU] / gh_vc[SVC] hold the two contexts; gh_vc_cur is whoever runs on
+ * core 0.  The trap path checks gh_switch_next after every trap and, when it
+ * is set, switches instead of returning to the same guest.
+ */
+#ifndef GH_VCPU_CTX_DEFINED
+#define GH_VCPU_CTX_DEFINED
+struct gh_vcpu_ctx {
+	u64 x[31];
+	u64 sp_el0, sp_el1;
+	u64 elr, spsr;		/* the guest's resume PC and PSTATE */
+	u64 sctlr, ttbr0, ttbr1, tcr, mair, amair, contextidr, vbar;
+	u64 cpacr, mdscr, tpidr_el0, tpidr_el1, tpidrro_el0;
+	u64 fpcr, fpsr;
+	u64 cntp_ctl, cntp_cval;
+	u64 vttbr;		/* same tables, but a per-guest VMID */
+	u64 pac[10];		/* APIA/APIB, APDA/APDB, APGA */
+	/* stp/ldp q require 16-byte alignment, and at EL2 with the MMU off
+	 * (Device memory) an unaligned access is an alignment fault. */
+	u64 v[64] __attribute__((aligned(16)));	/* q0..q31 */
+} __attribute__((aligned(16)));
+#endif
+#define GH_VC_XNU 0
+#define GH_VC_SVC 1
+extern struct gh_vcpu_ctx gh_vc[2];
+extern int gh_vc_cur;
+extern struct gh_vcpu_ctx *gh_switch_next;
+extern int gh_overcommit;
+extern int gh_xnu_booted;
+extern int gh_svc_ready;
+
+void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack);
+void gh_sched_start(void) __attribute__((noreturn));
+void gh_sched_start_frame(u64 *frame);
+void gh_vcpu_switch(u64 *frame);
+void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *frame);
+/* Has the service finished booting?  True once it has run long enough that a
+ * WFI means "idle" rather than "mid-boot".  (Slice B replaces this with the
+ * mailbox handshake.) */
+int gh_sched_service_booted(void);
+
 /* fdt.c - overwrite a top-level node's property in a flattened device tree. */
 int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
     const void *val, u32 len);

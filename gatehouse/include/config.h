@@ -58,6 +58,11 @@ struct gh_config {
 	 * service needs one physical core above XNU's own, so QEMU must be
 	 * launched with one more vCPU than the device tree publishes. */
 	int service;
+
+	/* 1 = the service is not a core: Gatehouse time-shares it with XNU on
+	 * core 0 (the vCPU scheduler).  QEMU then needs no extra vCPU, and the
+	 * service's device tree names cpu@0. */
+	int overcommit;
 };
 
 void gh_config_defaults(struct gh_config *c);
