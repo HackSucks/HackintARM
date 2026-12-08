@@ -1229,10 +1229,53 @@ gh_xart_hvc(u32 op, u64 *regs)
  * `virt` shelf's; a real machine takes it from the machine description.)
  */
 #define GH_GICR0_BASE 0x080a0000ull
+
+/* Diagnostic: what did the outgoing guest leave enabled/pending, and what is
+ * the CPU interface doing?  Used around the handover. */
+static void gh_gic_dump(const char *tag)
+{
+	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
+	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
+	u32 igrpen0 = 0, igrpen1 = 0, pmr = 0, ctlr = 0;
+
+	__asm__ volatile("mrs %0, icc_igrpen0_el1" : "=r"(igrpen0));
+	__asm__ volatile("mrs %0, icc_igrpen1_el1" : "=r"(igrpen1));
+	__asm__ volatile("mrs %0, icc_pmr_el1" : "=r"(pmr));
+	__asm__ volatile("mrs %0, icc_ctlr_el1" : "=r"(ctlr));
+	gh_uart_puts(tag);
+	gh_loghex(" gicr isen  ", gicr[0x100 / 4]);
+	gh_loghex(" gicr ispen ", gicr[0x200 / 4]);
+	gh_loghex(" gicd isen0 ", gicd[0x100 / 4]);
+	gh_loghex(" gicd isen1 ", gicd[0x104 / 4]);
+	gh_loghex(" gicd ispen0", gicd[0x200 / 4]);
+	gh_loghex(" icc grp   ", igrpen0 | (igrpen1 << 1));
+	gh_loghex(" icc pmr   ", pmr);
+	gh_loghex(" icc ctlr  ", ctlr);
+	{
+		u64 ctl = 0, cval = 0, vctl = 0, vcval = 0, kctl = 0;
+
+		__asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
+		__asm__ volatile("mrs %0, cntp_cval_el0" : "=r"(cval));
+		__asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(vctl));
+		__asm__ volatile("mrs %0, cntv_cval_el0" : "=r"(vcval));
+		__asm__ volatile("mrs %0, cntkctl_el1" : "=r"(kctl));
+		gh_loghex(" cntp ctl  ", ctl);
+		gh_loghex(" cntp cval ", cval);
+		gh_loghex(" cntv ctl  ", vctl);
+		gh_loghex(" cntv cval ", vcval);
+		gh_loghex(" cntkctl   ", kctl);
+	}
+}
+
 static void gh_gic_quiesce(void)
 {
 	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
 	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
+
+	/* Disarm both EL1 timers so a stale deadline can't fire into XNU. */
+	__asm__ volatile(
+	    "msr cntp_ctl_el0, xzr\n\tmsr cntp_cval_el0, xzr\n\t"
+	    "msr cntv_ctl_el0, xzr\n\tmsr cntv_cval_el0, xzr\n\tisb");
 
 	if (gicd) {
 		u32 i;
@@ -1313,6 +1356,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 						 * known-good one.
 						 */
 						gh_uart_init();
+						gh_gic_dump("gic pre  :");
 						/*
 						 * And it left its GIC CPU
 						 * interface enabled on this
@@ -1327,6 +1371,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 						    "msr icc_pmr_el1, xzr\n\t"
 						    "isb" ::: "memory");
 						gh_gic_quiesce();
+						gh_gic_dump("gic post :");
 						gh_xnu_booted = 1;
 						gh_svc_ready = 1;
 						gh_switch_next =

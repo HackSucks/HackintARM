@@ -194,7 +194,9 @@ fi
 read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
 # Guest-error logging is off by default: it writes one line per guest error and
 # is pure overhead for a CPU-bound TCG boot.  GUEST_ERRORS=1 re-enables it.
-if [ "${GUEST_ERRORS:-0}" = 1 ]; then
+if [ -n "${QDEBUG:-}" ]; then
+	DEBUG_ARGS=(-d "$QDEBUG" -D "build/run/debug-$TAG.log")
+elif [ "${GUEST_ERRORS:-0}" = 1 ]; then
 	DEBUG_ARGS=(-d guest_errors -D "build/run/guest-$TAG.log")
 else
 	DEBUG_ARGS=()
