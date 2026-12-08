@@ -74,3 +74,16 @@ CONFIG_KALLSYMS=n
 CONFIG_DEBUG_INFO=n
 CONFIG_DEBUG_FS=n
 CONFIG_DEBUG_KERNEL=n
+
+# Threads: lavapipe (llvmpipe) and reims's FIFO/dirty threads use futex locks,
+# event/timer notifications and membarrier; tinyconfig leaves these off.
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_TIMERFD=y
+CONFIG_SIGNALFD=y
+CONFIG_MEMBARRIER=y
+# memfd_create backs the LLVM JIT's executable memory (lavapipe); it needs the
+# shared-memory filesystem, which tinyconfig leaves off.
+CONFIG_SHMEM=y
+CONFIG_MEMFD_CREATE=y

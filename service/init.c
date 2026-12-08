@@ -27,8 +27,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#include <signal.h>
+#include <ucontext.h>
 
 #include "counters.h"
+#include <reims_vgpu.h>
 
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
@@ -256,9 +259,8 @@ out:
  * the QEMU shelf.
  */
 static int
-counters_enabled(void)
+cmdline_has(const char *want)
 {
-	static const char want[] = "service_counters=1";
 	char buf[512];
 	int fd, n;
 
@@ -271,6 +273,64 @@ counters_enabled(void)
 		return 0;
 	buf[n] = 0;
 	return strstr(buf, want) != NULL;
+}
+
+static int
+counters_enabled(void)
+{
+	return cmdline_has("service_counters=1");
+}
+
+/*
+ * Probe Lantern's reims-vgpu fork on this target: does its Vulkan platform come
+ * up (lavapipe on the QEMU shelf)?  The rest of the device bring-up is the
+ * guest's own MMIO, which arrives by the Lantern mailbox on a target.
+ */
+static void
+reims_fault(int sig, siginfo_t *si, void *uc)
+{
+	ucontext_t *u = (ucontext_t *)uc;
+
+	fprintf(stderr, "reims: FAULT sig=%d code=%d addr=%p pc=%p sp=%p\n",
+	    sig, si->si_code, si->si_addr,
+	    (void *)(unsigned long)u->uc_mcontext.pc,
+	    (void *)(unsigned long)u->uc_mcontext.sp);
+	_exit(0);
+}
+
+static void
+reims_probe(void)
+{
+	struct sigaction sa;
+	RvgDeviceConfig cfg;
+	RvgDevice *dev = NULL;
+	RvgStatus st;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = reims_fault;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	fprintf(stderr, "reims: probe start\n");
+	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
+	setenv("VK_ICD_FILENAMES",
+	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
+	setenv("VK_LOADER_DEBUG", "all", 1);
+	/* musl's default thread stack is 128 KiB; llvmpipe's rasterizer threads
+	 * overflow it.  Single-threaded proves the stack hypothesis on the shelf
+	 * (a hardware ICD needs none of this). */
+	setenv("LP_NUM_THREADS", "0", 1);
+	fprintf(stderr, "reims: env set; rvg_device_create\n");
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.struct_size = sizeof(cfg);
+	cfg.display_port_count = 1;
+	cfg.feature_level = 0;
+	st = rvg_device_create(&cfg, &dev);
+	fprintf(stderr, "reims: rvg_device_create -> %d (%s) dev=%p\n",
+	    (int)st, rvg_status_message(st), (void *)dev);
+	if (dev)
+		rvg_device_release(dev);
 }
 
 static unsigned int
@@ -365,6 +425,9 @@ main(void)
 	} else if (modeset_pattern() == 0) {
 		fprintf(stderr, "init: display owned; service idle\n");
 	}
+
+	if (cmdline_has("service_reims=1"))
+		reims_probe();
 
 	if (counters_enabled())
 		counters_run();	/* never returns; prints the gate line */

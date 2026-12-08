@@ -19,21 +19,31 @@ SYSROOT    ?= $(BUILD)/musl-aarch64
 KHDR       ?= $(BUILD)/kernel-headers
 TARGET     ?= qemu-virt
 OUT        ?= $(BUILD)/out/$(TARGET)
+# Lantern's reims-vgpu fork, cross-built for the target (lantern/build-reims-aarch64.sh).
+REIMS      ?= $(BUILD)/reims-aarch64
 
 CROSS      ?= aarch64-linux-gnu-
 TRIPLE     ?= aarch64-linux-musl
+# Rust's musl libunwind (self-contained, no glibc's _dl_find_object), which the
+# prebuilt std's unwinding references.
+RUST_TRIPLE ?= aarch64-unknown-linux-musl
+RUST_SELF  := $(shell rustc --print target-libdir --target $(RUST_TRIPLE))/self-contained
 CLANG      ?= clang
 NPROC      := $(shell nproc)
 
 # -I the installed uapi headers ahead of musl's own minimal set: DRM's uapi
 # (drm/*.h) is not in musl, and the kernel tree is its canonical source.
-CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 -static \
+CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 \
            -fno-stack-protector -march=armv8-a \
+           -I$(REIMS)/include \
            -isystem $(KHDR)/include -Wall -Wextra
 # Link with the GNU driver: clang ships no aarch64 compiler-rt here, so libgcc
 # is the only builtins library.  -nostdlib keeps glibc out; musl's crt1/crti/
 # crtn and libc.a are named explicitly.
-LDFLAGS := -static -nostdlib
+# The service is dynamic, not static: reims loads the Vulkan loader and its ICD
+# (libvulkan.so, a Mesa driver .so) with dlopen, which a static musl binary
+# cannot do.  The loader and ICD are packed into the initramfs.
+LDFLAGS := -nostdlib -Wl,-dynamic-linker=/lib/ld-musl-aarch64.so.1
 
 KERNEL_IMAGE := $(KERNEL_SRC)/arch/arm64/boot/Image
 
@@ -61,18 +71,28 @@ $(KHDR)/.stamp:
 $(OUT):
 	mkdir -p $(OUT)
 
-$(OUT)/init: init.c $(KHDR)/.stamp | $(OUT)
+$(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a | $(OUT)
 	$(CLANG) $(CFLAGS) -c init.c -o $(OUT)/init.o
 	$(CROSS)gcc $(LDFLAGS) \
 	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o \
-	    -L$(SYSROOT)/lib -lc -lgcc \
+	    -L$(SYSROOT)/lib -L$(RUST_SELF) \
+	    -Wl,--gc-sections \
+	    -Wl,--start-group $(REIMS)/lib/libreims_vgpu_c.a -lunwind -lc -lgcc -Wl,--end-group \
 	    $(SYSROOT)/lib/crtn.o -o $@
 
 $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	rm -rf $(OUT)/rootfs
 	mkdir -p $(OUT)/rootfs/dev $(OUT)/rootfs/proc $(OUT)/rootfs/sys
 	cp $(OUT)/init $(OUT)/rootfs/init
-	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -9 \
+	# The musl loader + the Vulkan loader/ICD the reims backend dlopens (the
+	# lavapipe closure for qemu-virt, from service/fetch-lavapipe.sh).
+	if [ -d "$(BUILD)/lavapipe-root" ]; then \
+	  cp -a $(BUILD)/lavapipe-root/lib $(OUT)/rootfs/ ; \
+	  mkdir -p $(OUT)/rootfs/usr ; \
+	  cp -a $(BUILD)/lavapipe-root/usr/lib $(OUT)/rootfs/usr/ ; \
+	  cp -a $(BUILD)/lavapipe-root/usr/share $(OUT)/rootfs/usr/ ; \
+	fi
+	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -1 \
 	    > ../initramfs.cpio.gz
 
 # A single on-disk image for the size gates: the initramfs, which is the whole
