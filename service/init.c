@@ -39,6 +39,31 @@
 
 static int g_card = -1;
 
+static int dr_ioctl(unsigned long req, void *arg);
+
+/* The KMS scanout the service owns: the mapped framebuffer, kept so the reims
+ * sink can blit guest frames into it (step 1: consumer + scanout). */
+static struct {
+	uint8_t *mem;
+	unsigned w, h, pitch;
+	struct drm_mode_fb_cmd fbc;
+	int valid;
+} g_kms;
+
+/* Blit a BGRA8 frame (what reims' frame target reads back) into the scanout. */
+static void
+kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
+{
+	unsigned y;
+
+	if (!g_kms.valid || w != g_kms.w || h != g_kms.h)
+		return;
+	for (y = 0; y < h; y++)
+		memcpy(g_kms.mem + (size_t)y * g_kms.pitch,
+		    src + (size_t)y * w * 4, (size_t)w * 4);
+	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &g_kms.fbc);
+}
+
 static int
 dr_ioctl(unsigned long req, void *arg)
 {
@@ -236,6 +261,12 @@ modeset_pattern(void)
 		}
 		// Nudge the display after the first scanout.
 		dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &fbc);
+		g_kms.mem = fb;
+		g_kms.w = dumb.width;
+		g_kms.h = dumb.height;
+		g_kms.pitch = dumb.pitch;
+		g_kms.fbc = fbc;
+		g_kms.valid = 1;
 		fprintf(stderr, "init: scanout up at %ux%u\n",
 		    dumb.width, dumb.height);
 		rc = 0;
@@ -298,6 +329,40 @@ reims_fault(int sig, siginfo_t *si, void *uc)
 	_exit(0);
 }
 
+/* The reims frame sink: on each guest present, encode the display into a frame
+ * target, read it back and blit it to the KMS scanout. */
+struct rvg_sink {
+	RvgDisplay *display;
+	RvgFrameTarget *target;
+	uint32_t w, h;
+	unsigned char *pixels;
+	int ready;
+};
+
+static void
+sink_new_frame(void *ctx)
+{
+	struct rvg_sink *s = ctx;
+	RvgFrame *frame = NULL;
+	RvgStatus st;
+
+	if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE))
+		return;
+	st = rvg_display_encode_frame(s->display, s->target, NULL, &frame);
+	if (st != RVG_OK)
+		return;
+	st = rvg_frame_commit(frame);
+	if (st == RVG_OK)
+		st = rvg_frame_wait(frame);
+	if (st == RVG_OK)
+		st = rvg_frame_target_read_pixels(s->target, s->pixels,
+		    (size_t)s->w * 4, (size_t)s->w * s->h * 4);
+	rvg_frame_release(frame);
+	if (st != RVG_OK)
+		return;
+	kms_present_bgra(s->pixels, s->w, s->h);
+}
+
 static void
 reims_probe(void)
 {
@@ -329,8 +394,51 @@ reims_probe(void)
 	st = rvg_device_create(&cfg, &dev);
 	fprintf(stderr, "reims: rvg_device_create -> %d (%s) dev=%p\n",
 	    (int)st, rvg_status_message(st), (void *)dev);
-	if (dev)
-		rvg_device_release(dev);
+	if (st != RVG_OK || !dev)
+		return;
+	/* A display whose presents render into a frame target we blit to the KMS
+	 * scanout.  The device stays alive for the consumer loop. */
+	{
+		static struct rvg_sink sink;
+		RvgDisplayConfig dcfg = {0};
+		RvgDisplayCallbacks dcb = {0};
+		RvgDisplay *disp = NULL;
+		RvgFrameTargetConfig tcfg = {0};
+
+		dcfg.struct_size = sizeof(dcfg);
+		dcfg.serial_number = 1;
+		dcfg.port = 0;
+		dcfg.name = "lantern-service";
+		dcfg.name_length = 15;
+		dcfg.width_millimeters = 400.0;
+		dcfg.height_millimeters = 300.0;
+		dcb.struct_size = sizeof(dcb);
+		dcb.ctx = &sink;
+		dcb.new_frame = sink_new_frame;
+		dcfg.callbacks = &dcb;
+		st = rvg_display_create(dev, &dcfg, &disp);
+		fprintf(stderr, "reims: display_create -> %d (%s)\n",
+		    (int)st, rvg_status_message(st));
+		if (st != RVG_OK)
+			return;
+		tcfg.struct_size = sizeof(tcfg);
+		tcfg.width = g_kms.valid ? g_kms.w : 1280;
+		tcfg.height = g_kms.valid ? g_kms.h : 720;
+		tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
+		sink.display = disp;
+		sink.w = tcfg.width;
+		sink.h = tcfg.height;
+		sink.pixels = malloc((size_t)sink.w * sink.h * 4);
+		if (!sink.pixels ||
+		    rvg_frame_target_create(dev, &tcfg, &sink.target) != RVG_OK) {
+			fprintf(stderr, "reims: frame target failed\n");
+			return;
+		}
+		__atomic_store_n(&sink.ready, 1, __ATOMIC_RELEASE);
+		fprintf(stderr,
+		    "reims: display + frame target %ux%u, KMS sink ready\n",
+		    sink.w, sink.h);
+	}
 }
 
 static unsigned int

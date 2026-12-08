@@ -71,10 +71,13 @@ $(KHDR)/.stamp:
 $(OUT):
 	mkdir -p $(OUT)
 
-$(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a | $(OUT)
+$(OUT)/sdl_stubs.o: sdl_stubs.c | $(OUT)
+	$(CLANG) $(CFLAGS) -c sdl_stubs.c -o $@
+
+$(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a $(OUT)/sdl_stubs.o | $(OUT)
 	$(CLANG) $(CFLAGS) -c init.c -o $(OUT)/init.o
 	$(CROSS)gcc $(LDFLAGS) \
-	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o \
+	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o $(OUT)/sdl_stubs.o \
 	    -L$(SYSROOT)/lib -L$(RUST_SELF) \
 	    -Wl,--gc-sections \
 	    -Wl,--start-group $(REIMS)/lib/libreims_vgpu_c.a -lunwind -lc -lgcc -Wl,--end-group \
