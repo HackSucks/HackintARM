@@ -44,7 +44,11 @@ with `targets/$TARGET/kernel.fragment`.
 ## Status
 
 - [x] mini Linux boots on QEMU `virt` from the target fragment
-- [x] static musl `/init` owns KMS scanout through virtio-gpu
+- [x] musl `/init` owns KMS scanout through virtio-gpu
+- [x] the service runs as a **second EL1 guest under Gatehouse beside XNU** in
+      one QEMU VM (its own core, a shared stage-2, KMS on the QEMU display);
+      see [`docs/two-guest.md`](../docs/two-guest.md).  The overcommit
+      scheduler and the Lantern mailbox consumer come next.
 - [ ] the Lantern shared-memory mailbox and the reims-vgpu backend in `/init`
 - [ ] the per-target Vulkan ICD (pi5 V3DV, rk3588 PanVK)
 - [x] the service counter page: `struct service_counters` (service/counters.h),

@@ -99,7 +99,9 @@ else
 fi
 
 rm -f build/esp.img
-truncate -s 128M build/esp.img
+# Room for the macOS kernel *and* the co-located service's kernel+initramfs
+# (docs/two-guest.md); boot_lantern.sh copies the service files in at boot.
+truncate -s 512M build/esp.img
 mkfs.vfat -F 32 build/esp.img
 mcopy -s -i build/esp.img build/esp/EFI ::/EFI
 mcopy -s -i build/esp.img build/esp/gatehouse ::/gatehouse

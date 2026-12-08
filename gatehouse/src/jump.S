@@ -65,6 +65,28 @@ gh_jump_to_kernel:
 	b.lo	1b
 	dsb	ish
 
+	/*
+	 * The service guest's RAM window is written by main.c and read by a
+	 * *different* core (the one PSCI starts into gh_service_park), so it
+	 * needs the same clean-to-PoC before that core comes up.  x7/x8 still
+	 * hold the cache line size and mask.
+	 */
+	adrp	x3, gh_svc_win_size
+	ldr	x4, [x3, :lo12:gh_svc_win_size]
+	cbz	x4, 2f
+	adrp	x3, gh_svc_win_base
+	ldr	x3, [x3, :lo12:gh_svc_win_base]
+	bic	x3, x3, x8
+	add	x5, x3, x4
+	add	x5, x5, x8
+	bic	x5, x5, x8
+3:	dc	civac, x3
+	add	x3, x3, x7
+	cmp	x3, x5
+	b.lo	3b
+	dsb	ish
+2:
+
 	/* Drop any stale instruction cache lines for the code we loaded. */
 	ic	iallu
 	dsb	ish
@@ -169,6 +191,14 @@ gh_jump_to_kernel:
 	 * released later, when XNU calls CPU_ON.
 	 */
 	bl	gh_psci_bringup_secondaries
+
+	/*
+	 * Bring the service guest's core(s) up too, while EL1 is still ours
+	 * and an SMC can reach the platform.  Each erets into the Linux Image
+	 * (gh_service_park) rather than parking for XNU.  A no-op when the
+	 * service is disabled (gh_svc_cores == 0).
+	 */
+	bl	gh_service_bringup
 
 	adr	x6, .Lenter
 	msr	elr_el2, x6

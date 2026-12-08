@@ -51,6 +51,24 @@ const char *gh_version_string(char *buf)
 	return buf;
 }
 
+/*
+ * Clean [base, base+len) to the point of coherency.  Used while UEFI's caches
+ * are still on, before the handover, for data a *different* core will read with
+ * its caches off (the service guest's RAM window and its handoff globals).
+ */
+void gh_flush_range(u64 base, u64 len)
+{
+	u64 ctr, line, dline, start, end;
+
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	dline = 4ull << ((ctr >> 16) & 0xf);
+	start = base & ~(dline - 1);
+	end = (base + len + dline - 1) & ~(dline - 1);
+	for (line = start; line < end; line += dline)
+		__asm__ volatile("dc civac, %0" :: "r"(line) : "memory");
+	__asm__ volatile("dsb ish" ::: "memory");
+}
+
 void *gh_memset(void *d, int c, u64 n)
 {
 	u8 *p = (u8 *)d;
@@ -152,6 +170,7 @@ void gh_el2_unexpected_c(u64 esr, u64 far, u64 elr, u64 spsr, u64 cel, u64 hcr)
 #define ESR_EC_WFI_WFE	0x01u
 #define ESR_EC_HVC64	0x16u
 #define ESR_EC_SMC64	0x17u
+#define ESR_EC_SYSREG	0x18u	/* trapped MSR/MRS of a system register */
 #define ESR_EC_DABT_LOW	0x24u
 
 /*
@@ -704,6 +723,33 @@ void gh_psci_bringup_secondaries(void)
 }
 
 /*
+ * Start the service guest's core(s).  Same mechanism as the XNU secondaries
+ * above -- gh_el1_smc runs the platform's PSCI CPU_ON, which starts the core
+ * at EL2 -- but the entry is gh_service_park, which erets into the Linux Image
+ * instead of parking for XNU.  Called from gh_jump_to_kernel right after the
+ * XNU secondaries, still before the eret to XNU, and a no-op when the service
+ * is disabled (gh_svc_cores == 0).
+ */
+void gh_service_bringup(void)
+{
+	u32 i;
+
+	for (i = 0; i < gh_svc_cores; i++) {
+		u64 core = gh_svc_core + i;
+		u64 ret;
+
+		if (core >= GH_MAX_CPUS) {
+			gh_loghex("psci: service core past GH_MAX_CPUS ", core);
+			break;
+		}
+		ret = gh_el1_smc(0xc4000003ull, core,
+		    (u64)gh_service_park, core);
+		gh_loghex("psci: service up  ", core);
+		gh_loghex("psci: service ret ", ret);
+	}
+}
+
+/*
  * The AES/XART windows (gh.h).  AppleVirtualPlatformXART (on behalf of
  * AppleVPKeyStore) configures the engine, pushes a command into its FIFO and
  * then sleeps until the completion interrupt.  This models enough of the
@@ -1240,6 +1286,53 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 		regs[0] = (u64)ret;
 		return elr;
+	}
+
+	/*
+	 * A trapped system-register access (MSR/MRS).  QEMU's -cpu max reports
+	 * FEAT_S1PIE (permission indirection) in ID_AA64MMFR3_EL1, so the
+	 * service's Linux configures PIRE0_EL1/PIR_EL1 in __cpu_setup -- but
+	 * with an EL2 present QEMU traps those EL1 writes here.  They only
+	 * describe the guest's own page permissions, so perform the access at
+	 * EL2 and resume.  The real Cortex-A76/A55 targets have neither the
+	 * feature nor the trap, so this keeps the QEMU shelf faithful to them.
+	 * PIRE0_EL1 = S3_0_C10_C2_2, PIR_EL1 = S3_0_C10_C2_3.
+	 */
+	if (ec == ESR_EC_SYSREG) {
+		u32 iss = (u32)(esr & 0x1ffffffu);
+		u32 op0 = (iss >> 20) & 3u;
+		u32 op2 = (iss >> 17) & 7u;
+		u32 op1 = (iss >> 14) & 7u;
+		u32 crn = (iss >> 10) & 0xfu;
+		u32 rt = (iss >> 5) & 0x1fu;
+		u32 crm = (iss >> 1) & 0xfu;
+		int is_read = (int)(iss & 1u);	/* 0: MSR, 1: MRS */
+
+		if (op0 == 3u && op1 == 0u && crn == 10u && crm == 2u &&
+		    (op2 == 2u || op2 == 3u)) {
+			u64 v = 0;
+
+			if (is_read) {
+				if (op2 == 2u)
+					__asm__ volatile("mrs %0, s3_0_c10_c2_2"
+					    : "=r"(v));
+				else
+					__asm__ volatile("mrs %0, s3_0_c10_c2_3"
+					    : "=r"(v));
+				if (rt != 31u)
+					regs[rt] = v;
+			} else {
+				v = (rt == 31u) ? 0 : regs[rt];
+				if (op2 == 2u)
+					__asm__ volatile("msr s3_0_c10_c2_2, %0"
+					    :: "r"(v));
+				else
+					__asm__ volatile("msr s3_0_c10_c2_3, %0"
+					    :: "r"(v));
+			}
+			__asm__ volatile("isb");
+			return elr + 4;
+		}
 	}
 
 	if (ec == ESR_EC_DABT_LOW) {

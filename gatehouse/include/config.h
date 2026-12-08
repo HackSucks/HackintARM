@@ -53,6 +53,11 @@ struct gh_config {
 	 * to match QEMU's -smp. */
 	int cpus_set;
 	u32 cpus;
+
+	/* 1 = boot the co-located service beside XNU (docs/two-guest.md).  The
+	 * service needs one physical core above XNU's own, so QEMU must be
+	 * launched with one more vCPU than the device tree publishes. */
+	int service;
 };
 
 void gh_config_defaults(struct gh_config *c);

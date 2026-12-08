@@ -34,6 +34,20 @@ MEM=${MEM:-6G}
 # bring-up, not so many that the single-threaded OOBE render contends.  The
 # ADT is regenerated to match, so any count up to 8 works.
 CPUS=${CPUS:-4}
+# Co-located service guest (docs/two-guest.md).  SVC=1 boots the mini-Linux
+# service as a second EL1 guest under Gatehouse, on one extra physical core
+# above XNU's CPUS.  SVC=0 is the plain XNU-only boot.  The service files
+# (kernel, initramfs, device tree) are installed onto the ESP for the boot.
+SVC=${SVC:-1}
+# Falling back to an XNU-only boot when the service has not been built keeps a
+# plain macOS boot working; the service is the honest default once it exists.
+if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
+                         [ ! -s "$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz" ]; }; then
+	echo "service: not built; booting XNU only" >&2
+	echo "service: build it with: make -C service kernel && make -C service" >&2
+	SVC=0
+fi
+TOTAL_CPUS=$((CPUS + SVC))
 # TCG translation cache, in MiB.  The stock 1 GiB fills and flushes repeatedly
 # during a macOS boot; a larger cache trades host RAM for far fewer flushes.
 TB_SIZE=${TB_SIZE:-2048}
@@ -41,6 +55,10 @@ MON=${MON:-/tmp/qmon.sock}
 # QMP socket for input injection (lantern-host forwards the window's pointer
 # and keys into the guest's USB tablet/keyboard).
 QMP=${QMP:-/tmp/qmp.sock}
+# QEMU display backend.  SDL, not GTK: GTK has input problems on the dev host.
+# `none` runs headless and still drives the service's virtio-gpu scanout (grab
+# it with QMP screendump), which is what an automated check uses.
+DISPLAY_MODE=${DISPLAY_MODE:-sdl}
 TAG=${TAG:-$(date +%Y%m%d-%H%M%S)}
 
 # Keep the device tree's CPU count in step with -smp.  /cpus and the GIC
@@ -84,6 +102,47 @@ if [ -n "${CONFIG:-}" ] && [ -f "$CONFIG" ] && [ -f "$ROOT/build/esp.img" ]; the
 fi
 
 mkdir -p build/run
+
+# Co-located service guest: install its kernel, initramfs and device tree onto
+# the ESP, and turn it on in the boot config.  The device tree is QEMU's own
+# machine tree narrowed to the service's core (see
+# gatehouse/dt/build_service_dtb.py); the loader patches its RAM window.
+if [ "${SVC}" = 1 ]; then
+	SK=$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image
+	SI=$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz
+	if [ ! -s "$SK" ] || [ ! -s "$SI" ]; then
+		echo "service: $SK or $SI missing; run: make -C service kernel && make -C service" >&2
+		exit 1
+	fi
+	# `service=1` without editing the user's config file.
+	CFG_IN=${CONFIG:-$ROOT/gatehouse/config.txt}
+	CFG_TMP=$ROOT/build/run/config-service.txt
+	{ grep -viE '^[[:space:]]*service[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
+	echo "service=1" >> "$CFG_TMP"
+	mcopy -o -i "$ROOT/build/esp.img" "$CFG_TMP" ::/gatehouse/config.txt \
+		>/dev/null 2>&1 || { echo "service: ESP too small for the config" >&2; exit 1; }
+	# QEMU's machine tree for this exact machine (-S: dump and stop).
+	DUMP=$ROOT/build/run/machine.dtb
+	rm -f "$DUMP"
+	timeout 10 qemu-system-aarch64 \
+		-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m,dumpdtb=$DUMP" \
+		-accel tcg -cpu "max,sve=off,sme=off,pauth-impdef=on" -m "$MEM" \
+		-smp "$TOTAL_CPUS" -display none -S >/dev/null 2>&1 || true
+	if [ ! -s "$DUMP" ]; then
+		echo "service: could not dump QEMU's machine tree" >&2
+		exit 1
+	fi
+	python3 "$ROOT/gatehouse/dt/build_service_dtb.py" --in "$DUMP" \
+		--out "$ROOT/build/run/service.dtb" --cpu "$CPUS" >/dev/null
+	mcopy -o -i "$ROOT/build/esp.img" "$SK" ::/gatehouse/service-kernel \
+		>/dev/null 2>&1 || { echo "service: ESP too small for service-kernel" >&2; exit 1; }
+	mcopy -o -i "$ROOT/build/esp.img" "$SI" ::/gatehouse/service-initramfs \
+		>/dev/null 2>&1 || { echo "service: ESP too small for service-initramfs (enlarge it)" >&2; exit 1; }
+	mcopy -o -i "$ROOT/build/esp.img" "$ROOT/build/run/service.dtb" ::/gatehouse/service.dtb \
+		>/dev/null 2>&1 || { echo "service: ESP too small for service.dtb" >&2; exit 1; }
+	echo "service: core $CPUS of $TOTAL_CPUS, kernel $(stat -c %s "$SK") bytes, initramfs $(stat -c %s "$SI") bytes"
+fi
+
 QLOG=build/run/qemu-$TAG.log
 LLOG=build/run/lantern-$TAG.log
 SLOG=build/run/serial-$TAG.log
@@ -187,18 +246,34 @@ case "${NIC:-user}" in
 	*)    NIC_ARGS=(-netdev "user,id=net0"
 			-device "virtio-net-pci,netdev=net0,addr=0x2") ;;
 esac
+# The service guest's display path: QEMU's virtio-gpu over virtio-mmio (the
+# virtio_mmio@a000000.. slots QEMU's own device tree describes), which the
+# service's kernel drives through KMS.  MMIO, not PCI: the PCIe bus and its
+# 64-bit BAR window belong to XNU, and a host that enumerated it would both
+# reach outside the shared stage-2 and reassign XNU's BARs.  XNU never sees a
+# virtio-mmio device, so the split stays clean.
+# QEMU's virtio-mmio defaults to the *legacy* (version 1) transport, which a
+# kernel without CONFIG_VIRTIO_MMIO_LEGACY silently rejects (-ENODEV).  Force
+# the modern (version 2) transport, which the service kernel always supports.
+if [ "${SVC}" = 1 ]; then
+	SVC_ARGS=(-global virtio-mmio.force-legacy=false
+	          -device "virtio-gpu-device,xres=1280,yres=720")
+else
+	SVC_ARGS=()
+fi
 qemu-system-aarch64 \
 	-accel "tcg,thread=multi,tb-size=$TB_SIZE" \
 	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m,memory-backend=lantern_ram" \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
 	-m "$MEM" \
-	-smp "$CPUS" \
+	-smp "$TOTAL_CPUS" \
 	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
 	"${DISK_ARGS[@]}" \
 	"${INPUT_ARGS[@]}" \
 	"${NIC_ARGS[@]}" \
-	-display none \
+	"${SVC_ARGS[@]}" \
+	-display "$DISPLAY_MODE" \
 	"${SERIAL_ARGS[@]}" \
 	"${DEBUG_ARGS[@]}" \
 	-monitor "unix:$MON,server,nowait" \

@@ -9,6 +9,54 @@ and not a host process.  This page is the implementation plan for that (2.a).
 Everything below is the last real backend piece; after it, a new machine is a
 handful of files (see `baremetal.md`), not a new backend.
 
+## Status: Slice A implemented and verified
+
+With the service enabled (`service=1`; `boot_lantern.sh`'s `SVC=1` installs the
+service files and turns it on), Gatehouse:
+
+  * loads the service's Linux `Image`, initramfs and device tree into a 1 GiB
+    window at the top of DRAM below the GPU carveout, and trims XNU's
+    `dram-size`/`boot_args.memSize` to end where that window begins
+    (`main.c: load_service`);
+  * starts the service's core through the platform's PSCI into
+    `gh_service_park` (`el2.S`), which installs the EL2 world and erets into
+    Linux with x0 = the device tree;
+  * **shares the existing stage-2 tables** with the service -- same identity
+    map, all DRAM Normal, everything else Device, the Lantern/AES windows
+    absent -- so nothing about XNU's map changes.  (The service's RAM window is
+    inside DRAM, so it is already Normal.)
+
+The service then owns KMS scanout on QEMU's virtio-gpu; `/init` paints its test
+pattern and it appears on the QEMU display (`docs/service-two-guest.png`), while
+XNU boots on its own cores and drives the Lantern PVG.  That is one QEMU VM,
+Gatehouse at EL2, two EL1 guests -- the hardware shape.
+
+Shelf-only pieces, none of which a real machine needs:
+
+  * **The display is virtio-mmio, not PCI.**  QEMU's virtio-gpu is attached on
+    the virtio-mmio bus (the 32 `virtio_mmio@a000000..` nodes QEMU's own device
+    tree describes), and the service's device tree is narrowed so it has *no*
+    PCIe host bridge.  That keeps the service off XNU's PCI bus entirely: the
+    bus's devices live in the 64-bit MMIO window at 512 GiB (outside the 39-bit
+    stage-2 the guests share), and a host that enumerated it would reassign the
+    BARs of XNU's virtio devices.  QEMU's virtio-mmio also defaults to the
+    *legacy* transport, which a kernel without `CONFIG_VIRTIO_MMIO_LEGACY`
+    silently rejects, so the harness forces the modern transport
+    (`-global virtio-mmio.force-legacy=false`).
+  * **FEAT_S1PIE and FEAT_TCR2.**  QEMU's `-cpu max` advertises ARMv9 features
+    (permission indirection, `TCR2_EL1`, ...) that the real Cortex-A76/A55
+    targets lack, and that a hypervisor must opt into.  `gh_service_park` sets
+    the `HCRX_EL2` enable bits (guarded by `ID_AA64MMFR1_EL1.HCX`), and
+    `gh_el2_trap_c` performs the `PIRE0_EL1`/`PIR_EL1` accesses QEMU still
+    traps, so the guest configures its own page permissions exactly as it would
+    on the shelf CPU.
+  * **A dedicated service core, for now.**  The service runs on one physical
+    core above XNU's (`gh_svc_core = gh_secondary_count`); Gatehouse starts it
+    the same way it starts XNU's secondaries.  The overcommit scheduler -- one
+    service vCPU time-multiplexed onto a core XNU otherwise owns, switched at
+    `WFI`/doorbell as `lantern-service.md` describes -- is the *next* EL2 piece
+    and is not built yet.
+
 ## Device split (no PCI multiplexer)
 
 The two guests see the same PCI bus but drive disjoint device sets:
@@ -78,14 +126,21 @@ into its initramfs.
 
 ## Files
 
-| File | Change |
+| File | Change (as built) |
 |---|---|
-| `gatehouse/src/el2.S` | per-guest vCPU context and the scheduler switch; secondaries enter the scheduler, not directly XNU |
-| `gatehouse/src/jump.S` | first vCPU of each guest; boot both, not just XNU |
-| `gatehouse/src/stage2.c` | per-guest stage-2 tables (`VTTBR_EL2` per guest), the shared XNU-RAM alias, per-guest device windows |
-| `gatehouse/src/main.c` | reserve the service RAM window; load the service Image+initramfs; build its DTB |
-| `gatehouse/src/lantern.c` | unchanged shape; the mailbox now connects two guests |
-| `service/` | the consumer loop attaches to the mailbox + shared RAM (step 1 already created the reims device, headless display, frame target and KMS sink) |
+| `gatehouse/src/main.c` | `load_service()`: window, Image/initramfs/DTB load, in-place DTB patch, XNU memory trim, `gh_svc_*` globals; `service=` config key |
+| `gatehouse/src/el2.S` | `gh_service_park`: the service core's EL2 world + `HCRX_EL2` + eret into Linux |
+| `gatehouse/src/lib.c` | `gh_service_bringup()` (PSCI), `gh_flush_range()`, the S1PIE system-register trap |
+| `gatehouse/src/jump.S` | flush the service window; start the service core at the handover |
+| `gatehouse/src/fdt.c` | overwrite a property of a named top-level node in the service's FDT |
+| `gatehouse/dt/build_service_dtb.py` | narrow QEMU's machine tree to the service's view |
+| `boot_lantern.sh` | `SVC=1`: install the service files, generate the DTB, add the vCPU + virtio-mmio GPU, `service=1` |
+| `tools/bnr/assemble.sh` | 512 MiB ESP (room for the service kernel+initramfs) |
+| `service/` | still the same `/init`; the mailbox consumer attaches in Slice B |
+
+Still to come: per-guest stage-2 tables, the shared-XNU-RAM alias, the
+overcommit scheduler, and the mailbox consumer (Slice B).  `stage2.c` and
+`lantern.c` are unchanged so far -- the service shares XNU's map.
 
 ## Verification order
 

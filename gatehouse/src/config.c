@@ -232,6 +232,8 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 				c->cpus_set = 1;
 				applied++;
 			}
+		} else if (cfg_key_is(key, klen, "service")) {
+			applied += cfg_parse_bool(val, vlen, &c->service);
 		}
 	}
 	return applied;
@@ -254,6 +256,9 @@ void gh_config_describe(const struct gh_config *c)
 	if (c->cpus_set) {
 		gh_uart_puts(" cpus=");
 		gh_uart_putdec((u64)c->cpus);
+	}
+	if (c->service) {
+		gh_uart_puts(" service=on");
 	}
 	gh_uart_putc('\n');
 	if (c->bootargs[0]) {

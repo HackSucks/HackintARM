@@ -307,4 +307,104 @@ gh_el2_stack:
 	.p2align 4
 	.globl gh_el2_stacks
 gh_el2_stacks:
-	.space	8 * 16 * 1024
+	.space	16 * 16 * 1024
+
+/*
+ * The service guest's PSCI CPU_ON entry, at EL2.  The platform starts the
+ * service's core here exactly as it starts XNU's secondaries (x0 = the core
+ * index).  Build the same EL2 world and eret straight into the Linux Image;
+ * unlike XNU's park loop nothing releases this core later -- it *is* the
+ * service, so it enters Linux immediately with x0 = the device tree.
+ *
+ * Differences from gh_secondary_park, both deliberate:
+ *
+ *   - HCR_EL2.TWI is *not* set.  XNU's WFI traps so the front-end can poll
+ *     Lantern's interrupts; the service has no Lantern registers and should
+ *     really sleep, so its WFI is left to halt the core until an interrupt.
+ *   - The stage-2 tables are the ones gh_stage2_init already published
+ *     (gh_s2_vttbr/gh_s2_vtcr), shared with XNU: same identity map, same
+ *     Normal DRAM and Device elsewhere, so the service's virtio-gpu BARs and
+ *     the shared XNU RAM are already reachable.  No per-guest tables yet.
+ *   - PAC is enabled (API/APK) so the service's core can execute PAC freely;
+ *     its keys are that core's reset keys, which is self-consistent.
+ */
+	.text
+	.globl gh_service_park
+gh_service_park:				/* x0 = core index */
+	mov	x19, x0
+
+	/* Per-CPU EL2 stack, indexed by MPIDR_EL1.Aff0. */
+	mrs	x1, mpidr_el1
+	and	x1, x1, #0xff
+	adrp	x2, gh_el2_stacks
+	add	x2, x2, :lo12:gh_el2_stacks
+	mov	x3, #(16 * 1024)
+	madd	x2, x1, x3, x2
+	add	x2, x2, x3
+	msr	spsel, #1
+	mov	sp, x2
+
+	/* HCR_EL2: RW | API/APK | VM.  No TWI (WFI may halt), no IMO/FMO
+	 * (physical IRQs go straight to the service at EL1). */
+	mov	x4, #1
+	lsl	x4, x4, #31
+	mov	x5, #3
+	lsl	x5, x5, #40
+	orr	x4, x4, x5
+	orr	x4, x4, #(1 << 0)
+	msr	hcr_el2, x4
+	isb
+	msr	cptr_el2, xzr
+	msr	hstr_el2, xzr
+	mov	x4, #3
+	msr	cnthctl_el2, x4
+	msr	cntvoff_el2, xzr
+
+	/*
+	 * HCRX_EL2: enable the newer EL1 features QEMU's -cpu max advertises
+	 * but gates behind FEAT_HCX (TCR2_EL1, SCTLR2_EL1, FPMR, ...).  With
+	 * the enable bits clear, an EL1 write to those traps to EL2 -- which
+	 * is exactly what the service's Linux does in __cpu_setup.  Guarded by
+	 * ID_AA64MMFR1_EL1.HCX so a machine without FEAT_HCX (the Cortex-A76
+	 * and A55 targets, ARMv8.2) is left untouched -- there the features do
+	 * not exist and the guest never touches them.  This is the same set
+	 * Linux's own el2_setup.h programs for its EL1 (nightly) guests.
+	 */
+	mrs	x4, id_aa64mmfr1_el1
+	ubfx	x4, x4, #40, #4		/* ID_AA64MMFR1_EL1.HCX */
+	cbz	x4, 4f
+	movz	x4, #0xca00		/* CMOW|MSCEn|TCR2En|SCTLR2En */
+	movk	x4, #0x00a2, lsl #16	/* D128En|EnIDCP128|EnFPM */
+	msr	s3_4_c1_c2_2, x4	/* HCRX_EL2 */
+	isb
+4:
+
+	adrp	x4, gh_el2_vectors
+	add	x4, x4, :lo12:gh_el2_vectors
+	msr	vbar_el2, x4
+
+	adrp	x4, gh_s2_vttbr
+	ldr	x4, [x4, :lo12:gh_s2_vttbr]
+	msr	vttbr_el2, x4
+	adrp	x4, gh_s2_vtcr
+	ldr	x4, [x4, :lo12:gh_s2_vtcr]
+	msr	vtcr_el2, x4
+	isb
+	tlbi	vmalls12e1is
+	dsb	ish
+	isb
+
+	/* Linux arm64 boot protocol: x0 = device tree, x1..x3 = 0, MMU and
+	 * D-cache off, and the preferred return address is the Image entry. */
+	adrp	x4, gh_svc_entry
+	ldr	x4, [x4, :lo12:gh_svc_entry]
+	msr	elr_el2, x4
+	adrp	x4, gh_svc_dtb
+	ldr	x0, [x4, :lo12:gh_svc_dtb]
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, #0x3c5			/* EL1h, D|A|I|F */
+	msr	spsr_el2, x4
+	isb
+	eret

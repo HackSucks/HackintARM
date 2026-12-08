@@ -521,6 +521,15 @@ static u64 rd64le(const u8 *p)
 	return (u64)rd32le(p) | ((u64)rd32le(p + 4) << 32);
 }
 
+/* Big-endian store, for flattened-device-tree property cells. */
+static void wr32be(u8 *p, u32 v)
+{
+	p[0] = (u8)(v >> 24);
+	p[1] = (u8)(v >> 16);
+	p[2] = (u8)(v >> 8);
+	p[3] = (u8)v;
+}
+
 static void wr64le(u8 *p, u64 v)
 {
 	wr32le(p, (u32)v);
@@ -765,6 +774,175 @@ static u64 read_ramdisk(EFI_FILE_PROTOCOL *root, const u8 **payload)
 		return 0;
 	}
 	return plen;
+}
+
+/* The service guest (gh.h).  Zero unless load_service() placed one. */
+u32 gh_svc_core;
+u32 gh_svc_cores;
+u64 gh_svc_entry;
+u64 gh_svc_dtb;
+u64 gh_svc_win_base;
+u64 gh_svc_win_size;
+
+/* Where XNU's memory must stop so its allocator never reissues the service's
+ * window.  0 means no service (XNU keeps everything up to the VRAM carveout). */
+static u64 gh_svc_ram_top;
+
+/*
+ * Place the co-located service guest (docs/two-guest.md).  Its Linux Image,
+ * initramfs and device tree come from the ESP and land in one RAM window at
+ * the top of DRAM, just below the GPU carveout; XNU's window is then trimmed
+ * to end where the service's begins.  The device tree is a template built by
+ * gatehouse/dt/build_service_dtb.py from QEMU's own machine tree; only the
+ * values a loader alone knows (RAM base/size, initramfs placement) are patched
+ * here, in place.
+ *
+ * Returns 0 with the gh_svc_* globals set, or -1 (and nothing placed) so the
+ * caller can abort the boot rather than run the service half-initialised.
+ */
+static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
+{
+	void *kfile = 0, *ifile = 0, *dfile = 0;
+	u64 ksize = 0, isize = 0, dsize = 0;
+	EFI_PHYSICAL_ADDRESS pa;
+	EFI_STATUS s;
+	u64 top, base, cand;
+	int found = 0;
+	u8 *dt;
+	u8 dtreg[16];
+	u64 istart, iend;
+
+	if (!gh_memory_base() || gh_memory_top() <= gh_memory_base()) {
+		gh_log("service: no RAM window to place it in\n");
+		return -1;
+	}
+	if (GH_SVC_SIZE + GH_VRAM_SIZE >= gh_memory_size()) {
+		gh_log("service: RAM too small for the service window\n");
+		return -1;
+	}
+
+	kfile = read_file_opt(root, L"\\gatehouse\\service-kernel", &ksize, 1);
+	if (!kfile || !ksize) {
+		gh_log("service: no \\gatehouse\\service-kernel\n");
+		return -1;
+	}
+	ifile = read_file_opt(root, L"\\gatehouse\\service-initramfs", &isize, 1);
+	if (!ifile || !isize) {
+		gh_log("service: no \\gatehouse\\service-initramfs\n");
+		BS->FreePool(kfile);
+		return -1;
+	}
+	dfile = read_file_opt(root, L"\\gatehouse\\service.dtb", &dsize, 1);
+	if (!dfile || !dsize) {
+		gh_log("service: no \\gatehouse\\service.dtb\n");
+		BS->FreePool(kfile);
+		BS->FreePool(ifile);
+		return -1;
+	}
+	if (ksize > GH_SVC_DTB_OFF ||
+	    dsize > (GH_SVC_INITRD_OFF - GH_SVC_DTB_OFF) ||
+	    isize > (GH_SVC_SIZE - GH_SVC_INITRD_OFF)) {
+		gh_log("service: image, dtb or initramfs does not fit\n");
+		BS->FreePool(kfile);
+		BS->FreePool(ifile);
+		BS->FreePool(dfile);
+		return -1;
+	}
+
+	/*
+	 * Place the window as high as free memory allows, 2 MiB aligned (the
+	 * Linux Image requirement).  The merged run reaches the top of DRAM,
+	 * but the firmware reserves its last pages (ACPI tables, runtime
+	 * services) and AllocatePages will not hand those out, so walk the
+	 * window down a page at a time until it lands in genuinely free memory.
+	 * The window never goes below `floor`, the end of XNU's own window.
+	 */
+	top = gh_memory_top() - GH_VRAM_SIZE;
+	base = (top - GH_SVC_SIZE) & ~(0x200000ull - 1);
+	floor = (floor + 0x200000ull - 1) & ~(0x200000ull - 1);
+	if (base < floor) {
+		gh_log("service: no room above XNU for the service window\n");
+		BS->FreePool(kfile);
+		BS->FreePool(ifile);
+		BS->FreePool(dfile);
+		return -1;
+	}
+	for (cand = base; cand >= floor; cand -= 0x200000ull) {
+		pa = cand;
+		s = BS->AllocatePages(2 /* AllocateAddress */,
+		    1 /* EfiLoaderCode */, GH_SVC_SIZE / GH_EFI_PAGE, &pa);
+		if (!EFI_ERROR(s)) {
+			base = cand;
+			found = 1;
+			break;
+		}
+		if (cand < 0x200000ull) {
+			break;
+		}
+	}
+	if (!found) {
+		gh_loghex("service: no free RAM for the window below ", base);
+		BS->FreePool(kfile);
+		BS->FreePool(ifile);
+		BS->FreePool(dfile);
+		return -1;
+	}
+	make_range_executable(base, GH_SVC_SIZE);
+
+	gh_memcpy((void *)base, kfile, ksize);
+	gh_memcpy((void *)(base + GH_SVC_INITRD_OFF), ifile, isize);
+	gh_memcpy((void *)(base + GH_SVC_DTB_OFF), dfile, dsize);
+
+	/* FDT properties are big-endian; `reg` is two 64-bit cells (base, size)
+	 * and the initrd properties one each, so each is two BE words. */
+	dt = (u8 *)(base + GH_SVC_DTB_OFF);
+	wr32be(dtreg + 0, (u32)(base >> 32));
+	wr32be(dtreg + 4, (u32)base);
+	wr32be(dtreg + 8, (u32)(GH_SVC_SIZE >> 32));
+	wr32be(dtreg + 12, (u32)GH_SVC_SIZE);
+	if (gh_fdt_setprop(dt, "memory", "reg", dtreg, sizeof(dtreg)) != 0)
+		gh_log("service: could not set /memory/reg\n");
+	istart = base + GH_SVC_INITRD_OFF;
+	iend = istart + isize;
+	wr32be(dtreg, (u32)(istart >> 32));
+	wr32be(dtreg + 4, (u32)istart);
+	if (gh_fdt_setprop(dt, "chosen", "linux,initrd-start",
+	    dtreg, 8) != 0)
+		gh_log("service: could not set linux,initrd-start\n");
+	wr32be(dtreg, (u32)(iend >> 32));
+	wr32be(dtreg + 4, (u32)iend);
+	if (gh_fdt_setprop(dt, "chosen", "linux,initrd-end", dtreg, 8) != 0)
+		gh_log("service: could not set linux,initrd-end\n");
+
+	gh_svc_entry = base;
+	gh_svc_dtb = base + GH_SVC_DTB_OFF;
+	gh_svc_win_base = base;
+	gh_svc_win_size = GH_SVC_SIZE;
+	gh_svc_cores = 1;
+	gh_svc_ram_top = base;
+	/* gh_svc_core is set beside gh_secondary_count, once the tree's CPU
+	 * count is known: the service runs on the first core above XNU's. */
+
+	gh_loghex("service window  : ", base);
+	gh_loghex("service kernel  : ", ksize);
+	gh_loghex("service initrd  : ", isize);
+	gh_loghex("service dtb     : ", gh_svc_dtb);
+
+	/* The service core comes up with its caches off and reads the window
+	 * and these globals straight from DRAM; clean the boot CPU's dirty
+	 * lines so it cannot see stale bytes.  (gh_svc_core is set later,
+	 * beside gh_secondary_count, and cleaned there.) */
+	gh_flush_range(gh_svc_win_base, gh_svc_win_size);
+	gh_flush_range((u64)&gh_svc_entry, sizeof(gh_svc_entry));
+	gh_flush_range((u64)&gh_svc_dtb, sizeof(gh_svc_dtb));
+	gh_flush_range((u64)&gh_svc_win_base, sizeof(gh_svc_win_base));
+	gh_flush_range((u64)&gh_svc_win_size, sizeof(gh_svc_win_size));
+	gh_flush_range((u64)&gh_svc_cores, sizeof(gh_svc_cores));
+
+	BS->FreePool(kfile);
+	BS->FreePool(ifile);
+	BS->FreePool(dfile);
+	return 0;
 }
 
 static int load_and_jump(void)
@@ -1053,6 +1231,19 @@ static int load_and_jump(void)
 		return -1;
 	}
 	gh_loghex("top of kernel   : ", top_of_kernel);
+
+	/*
+	 * Place the service guest, if asked for.  Doing it here fixes the
+	 * service window address before the device tree's dram-size and the
+	 * boot_args memSize are computed further down, so XNU is told about
+	 * exactly the memory the service does not own.
+	 */
+	if (cfg.service) {
+		if (load_service(root, img + alloc_sz) != 0) {
+			gh_log("service: failed to place the service guest\n");
+			return -1;
+		}
+	}
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	if (gh_lantern_mailbox_init(img + mb_off) != 0)
 		return -1;
@@ -1365,9 +1556,15 @@ static int load_and_jump(void)
 		/*
 		 * The top GH_VRAM_SIZE of DRAM is the GPU's carveout, not
 		 * memory XNU may allocate.  The Lantern mailbox still publishes
-		 * the full window, so the host maps the carveout too.
+		 * the full window, so the host maps the carveout too.  When the
+		 * service guest is present its window sits just below the
+		 * carveout and XNU's window ends where the service's begins.
 		 */
-		dram[1] = gh_memory_size() - GH_VRAM_SIZE;
+		if (gh_svc_ram_top) {
+			dram[1] = gh_svc_ram_top - gh_memory_base();
+		} else {
+			dram[1] = gh_memory_size() - GH_VRAM_SIZE;
+		}
 		pram[0] = img + panic_off;
 		pram[1] = GH_PANIC_SIZE;
 		vram[0] = gh_memory_top() - GH_VRAM_SIZE;
@@ -1574,6 +1771,15 @@ static int load_and_jump(void)
 				ncpu = 1;
 			}
 			gh_secondary_count = (u32)ncpu;
+			/* The service runs on the first physical core above
+			 * XNU's own; the caller must launch QEMU with at
+			 * least one more vCPU than the tree publishes. */
+			if (cfg.service) {
+				gh_svc_core = (u32)ncpu;
+				gh_loghex("service core    : ", gh_svc_core);
+				gh_flush_range((u64)&gh_svc_core,
+				    sizeof(gh_svc_core));
+			}
 			cmd_add(cmdline, sizeof(cmdline), &cn, " cpus=");
 			cmd_add_dec(cmdline, sizeof(cmdline), &cn, ncpu);
 		}
@@ -1610,8 +1816,9 @@ static int load_and_jump(void)
 		gh_loghex("device tree VA  : ", dt_va);
 
 		sz = gh_bootargs_build((void *)ba_phys, win_virt, win_base,
-		    gh_memory_top() - win_base - GH_VRAM_SIZE, top_of_boot, dt_va,
-		    (u32)dtsize, cmdline, &video);
+		    (gh_svc_ram_top ? gh_svc_ram_top :
+		     gh_memory_top() - GH_VRAM_SIZE) - win_base, top_of_boot,
+		    dt_va, (u32)dtsize, cmdline, &video);
 		gh_uart_puts("boot_args size  : ");
 		gh_uart_putdec((u64)sz);
 		nl();

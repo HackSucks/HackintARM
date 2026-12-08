@@ -139,7 +139,7 @@ void gh_stage2_init(void);
  * CPU's key set, sampled when XNU asks for a secondary so the secondary can
  * authenticate what the boot CPU signed before XNU reprograms it.
  */
-#define GH_MAX_CPUS             8
+#define GH_MAX_CPUS             16
 struct gh_secondary_arg {
 	u64 entry;
 	u64 context;
@@ -154,6 +154,45 @@ extern u64 gh_smc_resume;		/* EL1-SMC trampoline return address */
 void gh_secondary_park(void);
 u64  gh_el1_smc(u64 fn, u64 a0, u64 a1, u64 a2);
 void gh_psci_bringup_secondaries(void);
+
+/*
+ * The service guest (the co-located GPU service, docs/two-guest.md).
+ *
+ * The second EL1 guest is the mini Linux service.  It has its own RAM window
+ * near the top of DRAM, its own device tree (a real FDT, built by
+ * gatehouse/dt/build_service_dtb.py) and its own physical core, started by
+ * Gatehouse through the platform's PSCI the same way XNU's secondaries are.
+ * It shares XNU's stage-2 tables: both guests see the same identity map, all
+ * DRAM Normal and the rest Device, so the service's virtio-gpu BARs and the
+ * shared XNU RAM are already reachable.  The device split needs no PCI
+ * multiplexer -- XNU has no virtio-gpu driver and never touches the device.
+ *
+ * gh_service_bringup() runs on the boot CPU at the handover, after the
+ * stage-2 tables exist and before the eret to XNU; it starts gh_svc_cores
+ * service cores at gh_service_park (el2.S), which installs the EL2 world and
+ * erets into the Linux Image with x0 = the device tree.
+ */
+#define GH_SVC_SIZE             0x40000000ull   /* 1 GiB service RAM window */
+#define GH_SVC_DTB_OFF          0x00800000ull   /* 8 MiB into the window */
+#define GH_SVC_INITRD_OFF       0x01000000ull   /* 16 MiB into the window */
+
+extern u32 gh_svc_core;         /* first physical core the service runs on */
+extern u32 gh_svc_cores;        /* service vCPUs (1 for the first slice) */
+extern u64 gh_svc_entry;        /* Linux Image entry, physical */
+extern u64 gh_svc_dtb;          /* service device tree, physical */
+extern u64 gh_svc_win_base;     /* service RAM window, for the handover flush */
+extern u64 gh_svc_win_size;
+void gh_service_park(void);
+void gh_service_bringup(void);
+
+/* fdt.c - overwrite a top-level node's property in a flattened device tree. */
+int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
+    const void *val, u32 len);
+
+/* lib.c - clean a range to the point of coherency.  The service core starts
+ * with its caches off and reads gh_svc_* straight from DRAM, so the boot CPU
+ * must not leave them dirty. */
+void gh_flush_range(u64 base, u64 len);
 
 /* lantern.c */
 /* The device windows, interrupt ids and GIC distributor address.  Gatehouse
