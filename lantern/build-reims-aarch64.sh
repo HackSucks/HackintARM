@@ -35,6 +35,10 @@ rustup target add "$TARGET" >/dev/null 2>&1 || true
 # compactly (the .a is only an intermediate).
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=clang
 export CARGO_PROFILE_RELEASE_DEBUG=false
+# No unwinder: the service links with musl, which has no libgcc_eh (and the
+# glibc one needs _dl_find_object).  A Rust panic aborts, which is what a
+# firmware-class service wants anyway.
+export CARGO_PROFILE_RELEASE_PANIC=abort
 export RUSTFLAGS="-C link-arg=--target=$TARGET -C link-arg=--sysroot=$SYSROOT -C link-arg=-static"
 
 echo "building reims-vgpu (Lantern fork) for $TARGET"
