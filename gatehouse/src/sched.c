@@ -178,31 +178,19 @@ void gh_sched_start_frame(u64 *frame)
 	gh_vcpu_load(&gh_vc[gh_vc_cur], frame);
 }
 
-/* Boot-first readiness: the service has had the core to itself for long
- * enough that a WFI now means it has reached /init's idle loop.  CNTPCT is
- * free-running and readable at EL2, so this is wall-clock time, not guest
- * time.  (Slice B signals readiness through the mailbox instead.) */
-#define GH_SVC_BOOT_SECONDS 25
-static u64 gh_svc_t0;
-
-static inline u64 sched_cntpct(void)
-{
-	u64 v;
-	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v));
-	return v;
-}
-
-static inline u64 sched_cntfrq(void)
-{
-	u64 v;
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
-	return v ? v : 1000000000ull;
-}
+/*
+ * Boot-first readiness: the service runs alone until it reaches /init's idle
+ * loop.  Count its idle WFIs rather than sitting on wall-clock: the service
+ * boots with few WFIs and then idle-loops, so crossing a high count means the
+ * long boot is done.  A count is also robust under a debugger, where the
+ * virtual clock can stall.  (Slice B signals readiness through the mailbox.)
+ */
+#define GH_SVC_BOOT_WFIS 200000
+static u64 gh_svc_wfis;
 
 int gh_sched_service_booted(void)
 {
-	return sched_cntpct() - gh_svc_t0 >
-	    GH_SVC_BOOT_SECONDS * sched_cntfrq();
+	return ++gh_svc_wfis > GH_SVC_BOOT_WFIS;
 }
 
 /*
@@ -233,7 +221,7 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	gh_xnu_booted = gh_xnu_first ? 1 : 0;
 	gh_svc_ready = 0;
 	gh_switch_next = 0;
-	gh_svc_t0 = sched_cntpct();
+	gh_svc_wfis = 0;
 	/* Trap WFE too (HCR_EL2.TWE) so a halted guest's MMU state can be
 	 * inspected from EL2 by the diagnostic below. */
 	{
