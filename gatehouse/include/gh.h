@@ -315,6 +315,10 @@ int  gh_lantern_configure_adt(const u8 *dt, u64 size);
 u64  gh_lantern_mmio_read(u64 ipa, u32 size, u64 pc);
 void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc);
 int gh_lantern_mailbox_init(u64 phys);
+/* Set by a Lantern MMIO access that needs the co-located service to run
+ * before it can complete; the trap handler then lends core 0 to the service
+ * and re-executes the access (the doorbell). */
+extern int gh_lantern_need_yield;
 void gh_lantern_deliver_irqs(void);
 
 /*

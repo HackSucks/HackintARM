@@ -1362,6 +1362,11 @@ static int gh_sched_is_core0(void)
 	return (mpidr & 0xffu) == 0;
 }
 
+/* Lend core 0 to the service only after XNU has taken this many consecutive
+ * idle WFIs -- i.e. once XNU's own boot (and its SMP rendezvous) is done, so
+ * the service never competes with it. */
+#define GH_SVC_START_WFIS 2000000ull
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1394,6 +1399,14 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	if (ec == ESR_EC_WFI_WFE) {
 		static int logged;
 		static u64 traps;
+		/*
+		 * Count consecutive XNU idle WFIs: XNU's idle loop re-enters here
+		 * many times without other traps, so a sustained run means XNU is
+		 * genuinely idle (its boot rendezvous done) rather than briefly
+		 * waiting inside a driver.  The service is only lent core 0 after
+		 * that, so it never competes with XNU's own boot.
+		 */
+		static u64 xnu_idle_wfis;
 
 		if (!logged) {
 			logged = 1;
@@ -1471,12 +1484,12 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			gh_lantern_deliver_irqs();
 			gh_aes_deliver_irq();
-			if (gh_svc_ready) {
+			if (gh_svc_ready && ++xnu_idle_wfis >= GH_SVC_START_WFIS) {
 				static int started;
 				gh_switch_next = &gh_vc[GH_VC_SVC];
 				if (!started) {
 					started = 1;
-					gh_log("sched: XNU idle, starting service\n");
+					gh_log("sched: XNU established, starting service\n");
 				}
 			}
 			return elr + 4;
@@ -1599,6 +1612,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 
 		if ((iss & (1u << 24)) && gh_lantern_owns(ipa)) {
+			gh_lantern_need_yield = 0;
 			if (is_write) {
 				u64 value = (srt == 31) ? 0 : regs[srt];
 
@@ -1618,6 +1632,16 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				}
 				if (srt != 31)
 					regs[srt] = value;
+			}
+			if (gh_lantern_need_yield) {
+				/*
+				 * Doorbell: only the co-located service can
+				 * answer, so lend it core 0 and re-execute this
+				 * access (leave ELR) -- we return here once its
+				 * answer is in the mailbox.
+				 */
+				gh_switch_next = &gh_vc[GH_VC_SVC];
+				return elr;
 			}
 			gh_lantern_deliver_irqs();
 			return elr + 4;

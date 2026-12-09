@@ -95,6 +95,8 @@ u64 gh_gicd_base(void)
 	return lantern_gicd;
 }
 
+int gh_lantern_need_yield;
+
 int gh_lantern_owns(u64 ipa)
 {
 	return (ipa >= gh_lantern_window_base(GH_LANTERN_GFX) &&
@@ -442,6 +444,45 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		lantern_host_dead = 1;
 		gh_log("lantern: no host mailbox, using the register file\n");
 		return -1;
+	}
+	if (gh_overcommit) {
+		/*
+		 * Doorbell.  The co-located service owns the mailbox, and
+		 * Gatehouse must never spin at EL2 waiting for it -- that would
+		 * stop the very guest that answers.  Take one step per call and
+		 * ask the caller to lend core 0 to the service; it re-executes the
+		 * access until the answer is in.
+		 */
+		static int inflight;
+
+		if (!inflight) {
+			if (!mailbox->host_ready ||
+			    mailbox->state != LANTERN_REQ_EMPTY) {
+				gh_lantern_need_yield = 1;
+				return -1;
+			}
+			mailbox->device = device;
+			mailbox->write = write;
+			mailbox->reg_size = size;
+			mailbox->offset = offset;
+			mailbox->value = value;
+			__asm__ volatile("dmb sy" ::: "memory");
+			__atomic_store_n(&mailbox->state, LANTERN_REQ_READY,
+			    __ATOMIC_RELEASE);
+			inflight = 1;
+			gh_lantern_need_yield = 1;
+			return -1;
+		}
+		if (mailbox->state != LANTERN_REQ_DONE) {
+			gh_lantern_need_yield = 1;
+			return -1;
+		}
+		__asm__ volatile("dmb sy" ::: "memory");
+		*out = mailbox->result;
+		__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY,
+		    __ATOMIC_RELEASE);
+		inflight = 0;
+		return 0;
 	}
 	if (!mailbox->host_ready &&
 	    lantern_wait(&mailbox->host_ready, 1, LANTERN_WAIT_FIRST_NS) != 0) {
