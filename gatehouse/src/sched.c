@@ -602,10 +602,20 @@ u64 gh_el2_irq_c(u64 *frame)
 			volatile u8 *g = (volatile u8 *)(u64)(p >= 32u ?
 			    gh_gicd_base() : GH_GICR0_BASE);
 			u64 prio = g[0x400 + p] & 0xffu;
+			u64 grp;
 
-			/* state=pending, HW, group 1, physical == virtual INTID */
+			/* Match the interrupt's configured group, or the guest
+			 * takes it in the wrong exception handler. */
+			if (p >= 32u)
+				grp = (((volatile u32 *)(u64)gh_gicd_base())
+				    [(0x080 / 4) + p / 32u] >> (p % 32u)) & 1u;
+			else
+				grp = (((volatile u32 *)(u64)GH_GICR0_BASE)
+				    [0x080 / 4] >> p) & 1u;
+
+			/* state=pending, HW, group, phys==virt INTID */
 			ich_set_lr(n, (u64)p | ((u64)p << 32) |
-			    (prio << 48) | (1ull << 60) | (1ull << 61) |
+			    (prio << 48) | (grp << 60) | (1ull << 61) |
 			    (1ull << 62));
 			__asm__ volatile("isb");
 		} else {
