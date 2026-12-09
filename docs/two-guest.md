@@ -70,18 +70,34 @@ service tree for `cpu@0`):
     hand core 0 to XNU (which then keeps it).
   * **Round-trips** from XNU's idle WFIs to the service and back.
 
-Status: the context switch is proven correct -- with the XNU-first variant XNU
-boots through the switch to userspace -- and the service boots as `cpu@0`,
-paints KMS and reaches `/init`.  **The service→XNU handover is not yet stable:**
-XNU takes an unexpected IRQ in its early vector and halts.  Both guests share
-the one physical GIC; the service leaves the core's GIC CPU interface and
-redistributor programmed, and quiescing the distributor/redistributor/ICC
-before the handover has not been enough.  Fixing this needs either a full
-per-guest GIC state (GICD/GICR/ICC) save/restore on switch, or real GICv3
-virtualization (`ICH_*`, `HCR_EL2.IMO=1`) so the guests get independent view of
-the interrupt controller -- the genuinely hard part of type-1 overcommit.  The
-default dedicated-core path is unaffected; `overcommit=1` is opt-in until this
-is resolved.
+Status.  The context switch now carries the full per-guest state, including
+the pieces that were silently missing:
+
+  * **FEAT_S1PIE / FEAT_TCR2** (`PIRE0_EL1`, `PIR_EL1`, `TCR2_EL1`,
+    `SCTLR2_EL1`).  With permission indirection on, a PTE's AP field *indexes*
+    `PIR_EL1` rather than naming the permission.  Leaving the service's
+    indirection table in force made a writable XNU kernel-stack page look
+    read-only, so XNU took a permission fault saving an exception frame (the
+    "sync exception on a read-only stack page" halt).  Preserving these
+    registers removed that halt.
+  * **The shared GIC** per guest: CPU interface (ICC_*), this core's
+    redistributor (GICR) and the distributor (GICD), plus the timer.
+
+The scheduler is a bounded quantum: while the service runs, physical IRQs are
+routed to EL2 (`HCR_EL2.IMO=1`) and the EL2 physical timer (CNTHP, PPI 26 on
+QEMU) ends the slice.  The service's own interrupts are moved into the GICv3
+**virtual CPU interface** (`ICH_HCR_EL2.En=1` + `ICH_LR<n>` list registers,
+with `HW=1` so the guest's EOI deactivates the physical interrupt) -- needed
+because `HCR_EL2.VI` alone re-fires a level-triggered interrupt that a masked
+guest cannot take.  XNU's SGIs (IPIs to core 0) hand the core straight back to
+XNU with the SGI left pending, which its SMP rendezvous needs.
+
+Remaining blocker: XNU does not finish its boot with core 0 time-shared.  It
+stalls at `dlil_init: Waiting for all the create dlil kernel threads to get
+scheduled at least once` -- a system rendezvous that, in a plain boot,
+completes on the next line.  With core 0 shared it never does, so the service
+gets only a sliver and never boots.  The default dedicated-core path is
+unaffected; `overcommit=1` stays opt-in until this is resolved.
 
 ## Device split (no PCI multiplexer)
 
