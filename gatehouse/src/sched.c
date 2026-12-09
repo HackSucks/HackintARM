@@ -514,6 +514,34 @@ static void cntp_disarm(void)
  * service's own masks are, open the CPU interface, route physical IRQs to EL2
  * and arm the quantum.
  */
+/*
+ * Re-arm the preempt PPI.  It lives in the shared redistributor, so a guest's
+ * GIC init can disable it; re-enabling it on every trap to EL2 keeps the
+ * quantum from dying.  Cheap (three MMIO stores).
+ */
+void gh_quantum_rearm(void)
+{
+	volatile u8 *rg;
+	volatile u32 *g32;
+	u64 cval, now;
+
+	if (gh_quantum_ms <= 0)
+		return;
+	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
+	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+	rg[0x0400 + GH_CNTHP_PPI] = 0;
+	g32[0x0080 / 4] |= (1u << GH_CNTHP_PPI);
+	g32[0x0100 / 4] = (1u << GH_CNTHP_PPI);
+	/*
+	 * If the timer already passed (its pending may have been cleared along
+	 * with the enable), re-arm it so this guest's slice ends soon.
+	 */
+	__asm__ volatile("mrs %0, cnthp_cval_el2" : "=r"(cval));
+	now = gh_rd_cntpct();
+	if (cval == 0 || now >= cval)
+		cntp_arm((u32)gh_quantum_ms);
+}
+
 void gh_sched_quantum_enter(void)
 {
 	volatile u8 *rg;

@@ -1367,6 +1367,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
 	u32 ec = (u32)(esr >> 26) & 0x3fu;
 
+	/* The guest's GIC init may have disabled the shared preempt PPI. */
+	if (gh_overcommit)
+		gh_quantum_rearm();
+
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 

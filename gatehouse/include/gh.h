@@ -282,6 +282,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *frame);
  * where the EL2 physical timer preempts the service, and the EL2 IRQ body. */
 void gh_sched_quantum_enter(void);
 void gh_sched_quantum_leave(void);
+void gh_quantum_rearm(void);
 u64  gh_el2_irq_c(u64 *frame);
 extern int gh_quantum_ms;
 /* Has the service finished booting?  True once it has run long enough that a
