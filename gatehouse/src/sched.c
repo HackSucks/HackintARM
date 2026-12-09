@@ -314,7 +314,18 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 void gh_vcpu_switch(u64 *frame)
 {
 	struct gh_vcpu_ctx *cur, *next;
+	u64 mpidr;
 
+	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+	if ((mpidr & 0xffull) != 0) {
+		/*
+		 * The whole scheduler assumes only core 0 ever switches guests
+		 * (el2.S gates the sync trap on Aff0 == 0).  A secondary getting
+		 * here would run the single service context on a second core and
+		 * corrupt XNU; make it loud if that ever happens.
+		 */
+		gh_loghex("sched: SECONDARY SWITCH aff0=", mpidr & 0xffull);
+	}
 	if (!gh_switch_next)
 		return;
 	static int dbg;
@@ -325,6 +336,7 @@ void gh_vcpu_switch(u64 *frame)
 		dbg++;
 		gh_loghex("sched: switch to ", next == &gh_vc[GH_VC_SVC] ? 1 : 0);
 		gh_loghex("sched:   from     ", gh_vc_cur);
+		gh_loghex("sched:   core     ", mpidr & 0xffull);
 		gh_loghex("sched:   resume   ", next->elr);
 	}
 	vcpu_save(cur, frame);

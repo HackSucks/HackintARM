@@ -1612,15 +1612,30 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 								 (u32)size, elr) &
 					     mask;
 
-				if (!(iss & (1u << 15)))	/* SF */
-					value &= 0xffffffffull;
-				if (iss & (1u << 21)) {		/* SSE */
-					u32 sh = 64 - (u32)(size * 8);
+				/*
+				 * Write the destination register ONLY when the
+				 * read has completed.  If it has not, the
+				 * instruction is about to be re-executed
+				 * (return elr, below), and its base register
+				 * must still hold what the guest put there --
+				 * e.g. `ldr x8,[x8,#off]` re-executed after
+				 * x8 was overwritten with a shadow value takes
+				 * the fault address from the shadow, not the
+				 * real base.
+				 */
+				if (!gh_lantern_need_yield) {
+					if (!(iss & (1u << 15)))	/* SF */
+						value &= 0xffffffffull;
+					if (iss & (1u << 21)) {	/* SSE */
+						u32 sh = 64 -
+						    (u32)(size * 8);
 
-					value = (u64)((i64)(value << sh) >> sh);
+						value = (u64)((i64)(value << sh)
+						    >> sh);
+					}
+					if (srt != 31)
+						regs[srt] = value;
 				}
-				if (srt != 31)
-					regs[srt] = value;
 			}
 			if (gh_lantern_need_yield) {
 				/*
