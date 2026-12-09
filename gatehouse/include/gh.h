@@ -112,6 +112,10 @@ void gh_stage2_init(void);
  * GICD; the authentic VMApple machine places it at 0x10000000.  Machine
  * description, like the windows above. */
 #define GH_GICD_BASE            0x08000000ull
+/* GICv3 redistributor region; CPU 0's RD is the first 0x20000-byte frame.
+ * The overcommit scheduler only time-shares core 0, so this is the one whose
+ * per-core state has to move with the resident guest. */
+#define GH_GICR0_BASE           0x080a0000ull
 #define GH_LANTERN_IRQ_GFX      0x31u
 
 /*
@@ -207,8 +211,37 @@ struct gh_vcpu_ctx {
 	u64 cpacr, mdscr, tpidr_el0, tpidr_el1, tpidrro_el0;
 	u64 fpcr, fpsr;
 	u64 cntp_ctl, cntp_cval;
+	u64 cntv_ctl, cntv_cval;	/* the virtual timer the service uses */
+	u64 elr_el1, spsr_el1;		/* live if a guest traps from an EL1 handler */
 	u64 vttbr;		/* same tables, but a per-guest VMID */
 	u64 pac[10];		/* APIA/APIB, APDA/APDB, APGA */
+	/*
+	 * Per-core GIC state.  Both guests share one physical GIC, so on a
+	 * switch each must see its own CPU interface (ICC_*) and its own
+	 * redistributor (GICR: SGIs/PPIs).  Without this a guest resumes with
+	 * the other's interrupt enables, priority mask and pending bits -- an
+	 * interrupt it never asked for fires straight into its vectors.
+	 */
+	u64 icc_sre, icc_pmr, icc_bpr1, icc_igrpen0, icc_igrpen1, icc_ctlr;
+	u64 icc_ap0r[4], icc_ap1r[4];
+	u64 gicr_ctlr, gicr_igroupr0;
+	u64 gicr_isen0, gicr_ispend0, gicr_isact0;
+	u64 gicr_ipri[8];
+	u64 gicr_icfgr[2];
+	/*
+	 * The distributor (system-wide SPIs).  It is shared, and the service's
+	 * Linux resets it at boot -- which otherwise disables XNU's device
+	 * interrupts (xHCI/USB, ...).  Carrying it with the resident guest
+	 * keeps each guest's SPIs enabled.  256 SPIs covers QEMU's GICv3 on
+	 * this shelf; unimplemented words read as zero and ignore writes.
+	 */
+	u32 gicd_ctlr;
+	u32 gicd_igroupr[8];
+	u32 gicd_isen[8];
+	u32 gicd_ispend[8];
+	u32 gicd_isact[8];
+	u32 gicd_ipri[64];
+	u32 gicd_icfgr[16];
 	/* stp/ldp q require 16-byte alignment, and at EL2 with the MMU off
 	 * (Device memory) an unaligned access is an alignment fault. */
 	u64 v[64] __attribute__((aligned(16)));	/* q0..q31 */

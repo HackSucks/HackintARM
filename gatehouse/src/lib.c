@@ -1348,6 +1348,20 @@ static void gh_gic_quiesce(void)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+/*
+ * The overcommit scheduler owns exactly one core: the one the service shares
+ * (core 0, the boot CPU).  XNU's secondaries take WFI traps here too, so
+ * without this gate they would race on the scheduler's globals and hijack the
+ * service onto a second core -- two cores running one guest's context.  Those
+ * cores take the ordinary polling path instead.
+ */
+static int gh_sched_is_core0(void)
+{
+	u64 mpidr;
+	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+	return (mpidr & 0xffu) == 0;
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1397,53 +1411,52 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 *    core to the service occasionally, which proves the round
 		 *    trip and (in Slice B) is where the doorbell is serviced.
 		 */
-		if (gh_overcommit) {
+		if (gh_overcommit && gh_sched_is_core0()) {
 			if (gh_vc_cur == GH_VC_SVC) {
-				if (!gh_xnu_booted) {
+				static int svc_booted;
+				/*
+				 * "XNU first, then service": once XNU is up it
+				 * lends the core at its idle WFIs, and the service
+				 * boots in one continuous slice -- its own boot
+				 * WFIs are skipped so it is not bounced back after
+				 * a single instruction.  XNU keeps running on its
+				 * other cores meanwhile.  After the service reaches
+				 * its idle loop, each of its WFIs yields the core
+				 * back to XNU.
+				 */
+				if (!svc_booted) {
 					if (gh_sched_service_booted()) {
-						gh_log("sched: service up, core 0 -> XNU\n");
-						/*
-						 * The service reconfigured the
-						 * PL011 for its own console; XNU's
-						 * early polled console needs a
-						 * known-good one.
-						 */
-						gh_uart_init();
-						gh_gic_dump("gic pre  :");
-						/*
-						 * And it left its GIC CPU
-						 * interface enabled on this
-						 * core.  Mask interrupts until
-						 * XNU programmes the GIC itself,
-						 * or a pending service interrupt
-						 * lands in XNU's early vector.
-						 */
-						__asm__ volatile(
-						    "msr icc_igrpen0_el1, xzr\n\t"
-						    "msr icc_igrpen1_el1, xzr\n\t"
-						    "msr icc_pmr_el1, xzr\n\t"
-						    "isb" ::: "memory");
-						gh_gic_quiesce();
-						gh_gic_dump("gic post :");
-						/*
-						 * Drop every cache line and
-						 * translation the service left
-						 * behind, so XNU starts from a
-						 * genuinely cold CPU and its
-						 * own page tables/TLB walks
-						 * are not shadowed by the
-						 * other guest's state.
-						 */
-						gh_cache_cold_reset();
-						gh_log("sched: caches+TLB purged for XNU\n");
-						gh_xnu_booted = 1;
-						gh_svc_ready = 1;
-						gh_switch_next =
-						    &gh_vc[GH_VC_XNU];
+						svc_booted = 1;
+						gh_log("sched: service booted\n");
+						if (!gh_xnu_first) {
+							/*
+							 * Service-first: the service
+							 * reconfigured the PL011 and
+							 * left this core's GIC
+							 * programmed; restore XNU's
+							 * console and quiesce the GIC
+							 * before it starts.
+							 */
+							gh_uart_init();
+							gh_gic_dump("gic pre  :");
+							__asm__ volatile(
+							    "msr icc_igrpen0_el1, xzr\n\t"
+							    "msr icc_igrpen1_el1, xzr\n\t"
+							    "msr icc_pmr_el1, xzr\n\t"
+							    "isb" ::: "memory");
+							gh_gic_quiesce();
+							gh_gic_dump("gic post :");
+							gh_cache_cold_reset();
+							gh_log("sched: caches+TLB purged for XNU\n");
+							gh_xnu_booted = 1;
+							gh_svc_ready = 1;
+							gh_switch_next =
+							    &gh_vc[GH_VC_XNU];
+						}
 					}
 					return elr + 4;
 				}
-				/* XNU is live; the service is idle. */
+				/* Booted and idle: give core 0 back to XNU. */
 				gh_switch_next = &gh_vc[GH_VC_XNU];
 				return elr + 4;
 			}

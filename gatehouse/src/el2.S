@@ -135,6 +135,16 @@ gh_el2_sync:
 	msr	elr_el2, x0
 
 	/*
+	 * Only the scheduler core (core 0) may switch guests.  gh_switch_next
+	 * is global, and every core's traps arrive here, so without this gate a
+	 * secondary core would consume the switch core 0 queued and hijack the
+	 * service onto itself.  Every other core resumes its own guest.
+	 */
+	mrs	x2, mpidr_el1
+	and	x2, x2, #0xff
+	cbnz	x2, .Lgh_sync_resume
+
+	/*
 	 * The scheduler may want another guest instead (overcommit).  If so the
 	 * switch saves this guest's EL1 world and fills the frame, ELR_EL2 and
 	 * SPSR_EL2 with the other's; the restore below then returns into it.

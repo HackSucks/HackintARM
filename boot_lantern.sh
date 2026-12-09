@@ -301,10 +301,14 @@ echo "QEMU pid $QPID, lantern-host pid $LANTERN_PID"
 echo "$QPID" > build/run/qemu.pid
 echo "$LANTERN_PID" > build/run/lantern.pid
 
-# Pin each TCG vCPU thread to a distinct core.  A busy host otherwise migrates
-# the vCPUs across cores and they fight over the translation cache.  On hosts
-# whose first $CPUS logical CPUs are distinct physical cores this gives each
-# vCPU its own core; PIN=0 disables it, PIN_OFFSET shifts the first core.
+# Place the TCG vCPU threads on physical cores.  With the service enabled
+# there are CPUS+1 vCPUs (XNU's CPUS plus the service's one); each vCPU N runs
+# on core off + (N mod CPUS), so the service vCPU (index CPUS) shares core 0
+# with XNU's vCPU 0.  That is the overcommit model the design names -- an extra
+# vCPU multiplexed onto a core XNU owns, the scheduler standing in for
+# Trestle's (the same way KVM and Xen do it).  When the service vCPU is idle
+# (WFI) its thread blocks and the core runs XNU.  PIN=0 disables pinning,
+# PIN_OFFSET shifts the first core.
 if [ "${PIN:-1}" = 1 ]; then
 	off=${PIN_OFFSET:-0}
 	i=0
@@ -315,17 +319,22 @@ if [ "${PIN:-1}" = 1 ]; then
 			comm=$(cat "$t/comm" 2>/dev/null)
 			case "$comm" in
 				"CPU "*)
+					n=${comm#CPU }
+					case "$n" in ''|*[!0-9]*) continue ;; esac
 					tid=$(basename "$t")
 					case " $pinned " in *" $tid "*) continue ;; esac
-					if taskset -pc "$((off + i))" "$tid" >/dev/null 2>&1; then
+					if taskset -pc "$((off + n % (CPUS + SVC)))" "$tid" >/dev/null 2>&1; then
 						pinned="$pinned $tid"; i=$((i + 1))
 					fi ;;
 			esac
 		done
-		[ "$i" -ge "$CPUS" ] && break
+		[ "$i" -ge "$TOTAL_CPUS" ] && break
 		sleep 0.25
 	done
-	[ "$i" -gt 0 ] && echo "pinned $i vCPU thread(s) to cores $off..$((off + i - 1))"
+	if [ "$i" -gt 0 ]; then
+		mode="distinct cores"; [ "${SVC}" = 1 ] && mode="service shares a core (overcommit)"
+		echo "pinned $i vCPU(s) onto $((CPUS + SVC)) cores: $mode"
+	fi
 fi
 
 wait $QPID

@@ -63,6 +63,93 @@ int gh_xnu_first;
 	    "ldp q28,q29,[%0,#448]\n\tldp q30,q31,[%0,#480]\n\t"		\
 	    :: "r"(src) : "memory")
 
+static void gic_save_core(struct gh_vcpu_ctx *c)
+{
+	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+	int i;
+
+	SAVE(icc_sre, "s3_0_c12_c12_5");
+	SAVE(icc_pmr, "s3_0_c4_c6_0");
+	SAVE(icc_bpr1, "s3_0_c12_c12_3");
+	SAVE(icc_igrpen0, "s3_0_c12_c12_6");
+	SAVE(icc_igrpen1, "s3_0_c12_c12_7");
+	SAVE(icc_ctlr, "s3_0_c12_c12_4");
+	/*
+	 * ICC_AP0R1..3 / ICC_AP1R1..3 are not accessible from EL2 on this CPU
+	 * (they belong to EL3), and the active-priority registers are only
+	 * non-zero inside an interrupt handler -- a switch point is a WFI in an
+	 * idle loop, so they are zero and need not be carried.
+	 */
+	c->gicr_ctlr = g[0x0000 / 4];
+	c->gicr_igroupr0 = g[0x0080 / 4];
+	c->gicr_isen0 = g[0x0100 / 4];
+	c->gicr_ispend0 = g[0x0200 / 4];
+	c->gicr_isact0 = g[0x0300 / 4];
+	for (i = 0; i < 8; i++)
+		c->gicr_ipri[i] = g[(0x0400 + 4 * i) / 4];
+	c->gicr_icfgr[0] = g[0x0c00 / 4];
+	c->gicr_icfgr[1] = g[0x0c04 / 4];
+	{
+		volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
+		c->gicd_ctlr = d[0x0000 / 4];
+		for (i = 0; i < 8; i++) {
+			c->gicd_igroupr[i] = d[(0x0080 + 4 * i) / 4];
+			c->gicd_isen[i] = d[(0x0100 + 4 * i) / 4];
+			c->gicd_ispend[i] = d[(0x0200 + 4 * i) / 4];
+			c->gicd_isact[i] = d[(0x0300 + 4 * i) / 4];
+		}
+		for (i = 0; i < 64; i++)
+			c->gicd_ipri[i] = d[(0x0400 + 4 * i) / 4];
+		for (i = 0; i < 16; i++)
+			c->gicd_icfgr[i] = d[(0x0c00 + 4 * i) / 4];
+	}
+}
+
+static void gic_load_core(struct gh_vcpu_ctx *c)
+{
+	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+	int i;
+
+	LOAD(icc_sre, "s3_0_c12_c12_5");
+	LOAD(icc_pmr, "s3_0_c4_c6_0");
+	LOAD(icc_bpr1, "s3_0_c12_c12_3");
+	LOAD(icc_ctlr, "s3_0_c12_c12_4");
+	g[0x0080 / 4] = (u32)c->gicr_igroupr0;
+	for (i = 0; i < 8; i++)
+		g[(0x0400 + 4 * i) / 4] = (u32)c->gicr_ipri[i];
+	g[0x0c00 / 4] = (u32)c->gicr_icfgr[0];
+	g[0x0c04 / 4] = (u32)c->gicr_icfgr[1];
+	g[0x0100 / 4] = (u32)c->gicr_isen0;
+	g[0x0180 / 4] = ~(u32)c->gicr_isen0;
+	g[0x0200 / 4] = (u32)c->gicr_ispend0;
+	g[0x0280 / 4] = ~(u32)c->gicr_ispend0;
+	g[0x0300 / 4] = (u32)c->gicr_isact0;
+	g[0x0380 / 4] = ~(u32)c->gicr_isact0;
+	g[0x0000 / 4] = (u32)c->gicr_ctlr;
+	__asm__ volatile("dsb sy" ::: "memory");
+	{
+		volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
+		for (i = 0; i < 8; i++) {
+			d[(0x0080 + 4 * i) / 4] = c->gicd_igroupr[i];
+			d[(0x0100 + 4 * i) / 4] = c->gicd_isen[i];
+			d[(0x0180 + 4 * i) / 4] = ~c->gicd_isen[i];
+			d[(0x0200 + 4 * i) / 4] = c->gicd_ispend[i];
+			d[(0x0280 + 4 * i) / 4] = ~c->gicd_ispend[i];
+			d[(0x0300 + 4 * i) / 4] = c->gicd_isact[i];
+			d[(0x0380 + 4 * i) / 4] = ~c->gicd_isact[i];
+		}
+		for (i = 0; i < 64; i++)
+			d[(0x0400 + 4 * i) / 4] = c->gicd_ipri[i];
+		for (i = 0; i < 16; i++)
+			d[(0x0c00 + 4 * i) / 4] = c->gicd_icfgr[i];
+		__asm__ volatile("dsb sy" ::: "memory");
+		d[0x0000 / 4] = c->gicd_ctlr;
+	}
+	LOAD(icc_igrpen0, "s3_0_c12_c12_6");
+	LOAD(icc_igrpen1, "s3_0_c12_c12_7");
+	__asm__ volatile("isb");
+}
+
 static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 {
 	int i;
@@ -90,6 +177,11 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(fpsr, "fpsr");
 	SAVE(cntp_ctl, "cntp_ctl_el0");
 	SAVE(cntp_cval, "cntp_cval_el0");
+	SAVE(cntv_ctl, "cntv_ctl_el0");
+	SAVE(cntv_cval, "cntv_cval_el0");
+	__asm__ volatile("mrs %0, elr_el1" : "=r"(c->elr_el1));
+	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
+	gic_save_core(c);
 	__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(c->pac[0]));
 	__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(c->pac[1]));
 	__asm__ volatile("mrs %0, s3_0_c2_c1_2" : "=r"(c->pac[2]));
@@ -128,6 +220,10 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	LOAD(fpsr, "fpsr");
 	LOAD(cntp_ctl, "cntp_ctl_el0");
 	LOAD(cntp_cval, "cntp_cval_el0");
+	LOAD(cntv_ctl, "cntv_ctl_el0");
+	LOAD(cntv_cval, "cntv_cval_el0");
+	__asm__ volatile("msr elr_el1, %0" :: "r"(c->elr_el1));
+	__asm__ volatile("msr spsr_el1, %0" :: "r"(c->spsr_el1));
 	__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
 	__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
 	__asm__ volatile("msr s3_0_c2_c1_2, %0" :: "r"(c->pac[2]));
@@ -139,6 +235,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
 	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
 	LOAD_FP(c->v);
+	gic_load_core(c);
 	/*
 	 * Start the incoming guest with no stale translations.  The outgoing
 	 * guest's stage-1 entries share this core, and without distinct VMIDs
@@ -163,7 +260,7 @@ void gh_vcpu_switch(u64 *frame)
 	next = gh_switch_next;
 	gh_switch_next = 0;
 	cur = &gh_vc[gh_vc_cur];
-	if (dbg < 3) {
+	if (dbg < 8) {
 		dbg++;
 		gh_loghex("sched: switch to ", next == &gh_vc[GH_VC_SVC] ? 1 : 0);
 		gh_loghex("sched:   from     ", gh_vc_cur);
@@ -210,6 +307,13 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	x->x[0] = xnu_bootargs;
 	x->sp_el1 = xnu_stack;
 	x->vttbr = gh_s2_vttbr;		/* VMID 0, as the secondaries use */
+	/*
+	 * XNU keeps this core, so capture the GIC per-core state it inherits
+	 * from the boot: the first switch back then restores exactly what the
+	 * guest already had.  The service's copy stays cleared and its Linux
+	 * programmes its own.
+	 */
+	gic_save_core(x);
 
 	gh_memset(s, 0, sizeof(*s));
 	s->elr = gh_svc_entry;
@@ -219,15 +323,25 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 
 	gh_vc_cur = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
 	gh_xnu_booted = gh_xnu_first ? 1 : 0;
-	gh_svc_ready = 0;
+	/* XNU-first: XNU owns core 0 from the start and the service is
+	 * scheduled onto it at XNU's idle WFIs.  Service-first: the service
+	 * runs alone until it is up, then hands the core to XNU. */
+	gh_svc_ready = gh_xnu_first ? 1 : 0;
 	gh_switch_next = 0;
 	gh_svc_wfis = 0;
-	/* Trap WFE too (HCR_EL2.TWE) so a halted guest's MMU state can be
-	 * inspected from EL2 by the diagnostic below. */
+	/*
+	 * Trap only EL1 WFI (HCR_EL2.TWI): that is XNU's idle loop, the one
+	 * safe point to lend core 0 to the service.  Do NOT set TWE -- XNU's
+	 * spinlocks wait with WFE, and preempting the guest inside a lock
+	 * critical section (while its other cores wait on that lock) corrupts
+	 * it.  With WFE untrapped those waits run natively and only a genuine
+	 * idle reaches the scheduler.
+	 */
 	{
 		u64 hcr;
 		__asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
-		hcr |= 1ull << 14;	/* TWE */
+		hcr |= 1ull << 13;	/* TWI */
+		hcr &= ~(1ull << 14);	/* not TWE */
 		__asm__ volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr));
 	}
 	gh_loghex("sched xnu entry : ", xnu_entry);
