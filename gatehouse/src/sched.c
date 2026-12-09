@@ -361,7 +361,7 @@ static u64 gh_rd_cntfrq(void)
 #define HCR_IMO         (1ull << 4)
 #define HCR_VI          (1ull << 7)
 #define GH_CNTHP_PPI    26u             /* EL2 physical timer (QEMU virt PPI) */
-int gh_quantum_ms = 5;                  /* 0 disables the quantum */
+int gh_quantum_ms = 0;                  /* 0 disables the quantum (IMO stays 0) */
 
 static inline u32 icc_hppir1(void)
 {
@@ -419,8 +419,13 @@ static void cntp_disarm(void)
  */
 void gh_sched_quantum_enter(void)
 {
-	volatile u8 *rg = (volatile u8 *)(u64)GH_GICR0_BASE;
-	volatile u32 *g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+	volatile u8 *rg;
+	volatile u32 *g32;
+
+	if (gh_quantum_ms <= 0)
+		return;
+	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
+	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
 
 	rg[0x0400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
 	g32[0x0080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
@@ -436,6 +441,8 @@ void gh_sched_quantum_enter(void)
 /* Leave the service slice: stop the timer, take physical IRQs back to EL1. */
 void gh_sched_quantum_leave(void)
 {
+	if (gh_quantum_ms <= 0)
+		return;
 	cntp_disarm();
 	hcr_and(HCR_IMO | HCR_VI);
 }
