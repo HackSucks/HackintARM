@@ -220,7 +220,15 @@ struct gh_vcpu_ctx {
 	 * guest's indirection table is in force and a writable page looks
 	 * read-only.  Zero when the machine lacks the feature.
 	 */
-	u64 pir_el1, pire0_el1, tcr2_el1, sctlr2_el1;		/* live if a guest traps from an EL1 handler */
+	u64 pir_el1, pire0_el1, tcr2_el1, sctlr2_el1;
+	/*
+	 * Per-guest GICv3 virtual CPU interface: ICH_VMCR (the guest's virtual
+	 * PMR/control) and the 16 ICH_LR list registers.  Both guests run under
+	 * the same timer with physical IRQs at EL2, so each needs its own set or
+	 * one guest would see the other's pending virtual interrupts.
+	 */
+	u64 ich_vmcr;
+	u64 ich_lr[16];		/* live if a guest traps from an EL1 handler */
 	u64 vttbr;		/* same tables, but a per-guest VMID */
 	u64 pac[10];		/* APIA/APIB, APDA/APDB, APGA */
 	/*

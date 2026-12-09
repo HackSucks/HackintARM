@@ -67,6 +67,7 @@ int gh_xnu_first;
  * these registers are UNDEFINED, so their access is guarded (the same guard
  * the service's HCRX_EL2 setup uses). */
 static int gh_have_tcr2;
+static int gh_lr_count = 16;		/* implemented ICH_LR<n> registers */
 
 static inline u64 rd_pir_el1(void)
 { u64 v; __asm__ volatile("mrs %0, s3_0_c10_c2_3" : "=r"(v)); return v; }
@@ -84,6 +85,15 @@ static inline u64 rd_sctlr2_el1(void)
 { u64 v; __asm__ volatile("mrs %0, s3_0_c1_c0_3" : "=r"(v)); return v; }
 static inline void wr_sctlr2_el1(u64 v)
 { __asm__ volatile("msr s3_0_c1_c0_3, %0" :: "r"(v)); }
+
+/* The GICv3 virtual-interface helpers are defined below with the quantum
+ * code; declared here because the context save/restore above needs them. */
+static inline void ich_set_hcr(u64 v);
+static inline void ich_set_vmcr(u64 v);
+static inline u64 ich_elrsr(void);
+static void ich_set_lr(int n, u64 v);
+static inline u64 ich_get_vmcr(void);
+static u64 ich_get_lr(int n);
 
 static void gic_save_core(struct gh_vcpu_ctx *c)
 {
@@ -125,6 +135,13 @@ static void gic_save_core(struct gh_vcpu_ctx *c)
 		for (i = 0; i < 16; i++)
 			c->gicd_icfgr[i] = d[(0x0c00 + 4 * i) / 4];
 	}
+	/*
+	 * The guest's virtual CPU interface: its PMR/group control and any
+	 * list-register interrupts still pending for it.
+	 */
+	c->ich_vmcr = ich_get_vmcr();
+	for (i = 0; i < gh_lr_count; i++)
+		c->ich_lr[i] = ich_get_lr(i);
 }
 
 static void gic_load_core(struct gh_vcpu_ctx *c)
@@ -167,6 +184,10 @@ static void gic_load_core(struct gh_vcpu_ctx *c)
 		__asm__ volatile("dsb sy" ::: "memory");
 		d[0x0000 / 4] = c->gicd_ctlr;
 	}
+	ich_set_vmcr(c->ich_vmcr);
+	for (i = 0; i < gh_lr_count; i++)
+		ich_set_lr(i, c->ich_lr[i]);
+	__asm__ volatile("isb");
 	LOAD(icc_igrpen0, "s3_0_c12_c12_6");
 	LOAD(icc_igrpen1, "s3_0_c12_c12_7");
 	__asm__ volatile("isb");
@@ -301,16 +322,14 @@ void gh_vcpu_switch(u64 *frame)
 	}
 	vcpu_save(cur, frame);
 	gh_vcpu_load(next, frame);
-	if (next == &gh_vc[GH_VC_SVC])
-		gh_sched_quantum_enter();
-	else
-		gh_sched_quantum_leave();
+	gh_sched_quantum_enter();
 	gh_vc_cur = (next == &gh_vc[GH_VC_SVC]) ? GH_VC_SVC : GH_VC_XNU;
 }
 
 void gh_sched_start_frame(u64 *frame)
 {
 	gh_vcpu_load(&gh_vc[gh_vc_cur], frame);
+	gh_sched_quantum_enter();
 }
 
 /*
@@ -428,6 +447,38 @@ static void ich_set_lr(int n, u64 v)
 	}
 }
 
+static inline u64 ich_get_vmcr(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_4_c12_c11_7" : "=r"(v));
+	return v;
+}
+
+static u64 ich_get_lr(int n)
+{
+	u64 v = 0;
+
+	switch (n) {
+	case 0:  __asm__ volatile("mrs %0, s3_4_c12_c12_0" : "=r"(v)); break;
+	case 1:  __asm__ volatile("mrs %0, s3_4_c12_c12_1" : "=r"(v)); break;
+	case 2:  __asm__ volatile("mrs %0, s3_4_c12_c12_2" : "=r"(v)); break;
+	case 3:  __asm__ volatile("mrs %0, s3_4_c12_c12_3" : "=r"(v)); break;
+	case 4:  __asm__ volatile("mrs %0, s3_4_c12_c12_4" : "=r"(v)); break;
+	case 5:  __asm__ volatile("mrs %0, s3_4_c12_c12_5" : "=r"(v)); break;
+	case 6:  __asm__ volatile("mrs %0, s3_4_c12_c12_6" : "=r"(v)); break;
+	case 7:  __asm__ volatile("mrs %0, s3_4_c12_c12_7" : "=r"(v)); break;
+	case 8:  __asm__ volatile("mrs %0, s3_4_c12_c13_0" : "=r"(v)); break;
+	case 9:  __asm__ volatile("mrs %0, s3_4_c12_c13_1" : "=r"(v)); break;
+	case 10: __asm__ volatile("mrs %0, s3_4_c12_c13_2" : "=r"(v)); break;
+	case 11: __asm__ volatile("mrs %0, s3_4_c12_c13_3" : "=r"(v)); break;
+	case 12: __asm__ volatile("mrs %0, s3_4_c12_c13_4" : "=r"(v)); break;
+	case 13: __asm__ volatile("mrs %0, s3_4_c12_c13_5" : "=r"(v)); break;
+	case 14: __asm__ volatile("mrs %0, s3_4_c12_c13_6" : "=r"(v)); break;
+	case 15: __asm__ volatile("mrs %0, s3_4_c12_c13_7" : "=r"(v)); break;
+	}
+	return v;
+}
+
 static void hcr_or(u64 bits)
 {
 	u64 h;
@@ -484,8 +535,7 @@ void gh_sched_quantum_enter(void)
 	 * 0/1 enabled, acknowledge-on-EOI mode so the guest's ICV_EOIR
 	 * deactivates the LR and (HW bit) the physical interrupt.
 	 */
-	ich_set_vmcr((0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0));
-	ich_set_hcr(1ull);		/* En */
+	ich_set_hcr(1ull);		/* En: the guest's ICC_* become virtual */
 	__asm__ volatile("isb");
 	hcr_or(HCR_IMO);
 	if (gh_quantum_ms > 0)
@@ -514,28 +564,31 @@ u64 gh_el2_irq_c(u64 *frame)
 	u32 intid = icc_hppir1();
 
 	if (intid == GH_CNTHP_PPI) {
+		/* Time slice over: run the other guest. */
 		icc_eoir1(icc_iar1());
 		cntp_disarm();
+		gh_switch_next = (gh_vc_cur == GH_VC_SVC) ?
+		    &gh_vc[GH_VC_XNU] : &gh_vc[GH_VC_SVC];
+		gh_vcpu_switch(frame);
+		return 1;
 	}
-	/*
-	 * The quantum expired, or XNU is signalling this core (an SGI -- its
-	 * IPIs go to core 0).  Hand the core straight back to XNU either way:
-	 * the SGI is left pending (not acknowledged) so XNU takes it on resume,
-	 * which its SMP rendezvous depends on.
-	 */
-	if (intid == GH_CNTHP_PPI || intid < 16u) {
-		gh_sched_quantum_leave();
+	if (intid < 16u && gh_vc_cur != GH_VC_XNU) {
+		/*
+		 * An SGI is XNU signalling this core (its IPIs go to core 0);
+		 * only XNU may handle it, so run XNU.
+		 */
+		cntp_disarm();
 		gh_switch_next = &gh_vc[GH_VC_XNU];
 		gh_vcpu_switch(frame);
 		return 1;
 	}
 	if (intid < 1020u) {
 		/*
-		 * The service's own interrupt: move the physical interrupt into a
-		 * list register.  The virtual CPU interface asserts it for the
-		 * guest only when its priority mask allows, the physical line stays
-		 * held (so it does not re-fire at EL2), and the guest's EOI
-		 * deactivates it through the HW bit.
+		 * A guest interrupt: move the physical interrupt into a list
+		 * register.  The current guest sees only its own, because its
+		 * GICD/GICR are restored on switch; the virtual CPU interface
+		 * asserts it when the guest's priority mask allows, the physical
+		 * line stays held, and the guest's EOI deactivates it (HW bit).
 		 */
 		u64 elrsr = ich_elrsr();
 		u32 p = icc_iar1();
@@ -543,9 +596,9 @@ u64 gh_el2_irq_c(u64 *frame)
 
 		if (p >= 1020u)
 			return 0;
-		for (n = 0; n < 16 && !(elrsr & (1ull << n)); n++)
+		for (n = 0; n < gh_lr_count && !(elrsr & (1ull << n)); n++)
 			;
-		if (n < 16) {
+		if (n < gh_lr_count) {
 			volatile u8 *g = (volatile u8 *)(u64)(p >= 32u ?
 			    gh_gicd_base() : GH_GICR0_BASE);
 			u64 prio = g[0x400 + p] & 0xffu;
@@ -567,6 +620,25 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	struct gh_vcpu_ctx *x = &gh_vc[GH_VC_XNU];
 	struct gh_vcpu_ctx *s = &gh_vc[GH_VC_SVC];
 
+	/*
+	 * Both guests share one GICv3 virtual CPU interface and physical IRQs
+	 * are routed to EL2 while either runs, so enable it (and IMO) before we
+	 * snapshot either guest: ICH_VMCR/ICH_LR are undefined until
+	 * ICH_HCR_EL2.En is set.
+	 */
+	ich_set_hcr(1ull);
+	hcr_or(HCR_IMO);
+	__asm__ volatile("isb");
+	{
+		u64 vtr;
+
+		__asm__ volatile("mrs %0, s3_4_c12_c11_1" : "=r"(vtr));
+		gh_lr_count = (int)((vtr & 0x1f) + 1);
+		if (gh_lr_count < 1 || gh_lr_count > 16)
+			gh_lr_count = 16;
+		gh_loghex("ich listregs  : ", (u64)(vtr & 0x1f));
+	}
+
 	gh_memset(x, 0, sizeof(*x));
 	x->elr = xnu_entry;
 	x->spsr = 0x3c5;		/* EL1h, D|A|I|F */
@@ -580,12 +652,15 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	 * programmes its own.
 	 */
 	gic_save_core(x);
+	/* Open virtual PMR, groups 0/1, acknowledge-on-EOI. */
+	x->ich_vmcr = (0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0);
 
 	gh_memset(s, 0, sizeof(*s));
 	s->elr = gh_svc_entry;
 	s->spsr = 0x3c5;
 	s->x[0] = gh_svc_dtb;
 	s->vttbr = gh_s2_vttbr | (GH_SVC_VMID << 48);
+	s->ich_vmcr = (0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0);
 
 	gh_vc_cur = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
 	gh_xnu_booted = gh_xnu_first ? 1 : 0;
