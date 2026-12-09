@@ -30,3 +30,4 @@ __pycache__/
 # Go build output
 tools/mkcombined/mkcombined
 tools/mkisc/mkisc
+tools/apfsuuid/apfsuuid

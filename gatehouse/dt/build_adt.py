@@ -87,6 +87,7 @@ Usage: build_adt.py [-o out.adt]   (default: build/gatehouse.adt)
 import argparse
 import os
 import struct
+import subprocess
 import sys
 
 # ---------------------------------------------------------------------------
@@ -699,7 +700,7 @@ def detect_host_cpu():
 
 
 def build(lantern=False, gsrp="syscfg", cpus=1, model="HackintARM",
-          soc_name=None, serial=None):
+          soc_name=None, serial=None, boot_uuid=None):
     if cpus < 1:
         raise SystemExit("cpus must be at least 1")
 
@@ -1082,7 +1083,7 @@ def build(lantern=False, gsrp="syscfg", cpus=1, model="HackintARM",
         # not carry it because the firmware adds it at boot, so this is one of
         # the machine-specific values.  It is the APFS *volume* UUID in the
         # bring-up root volume's superblock (vmapple-rootfs), 36 characters.
-        ("boot-uuid", s("20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A")),
+        ("boot-uuid", s(boot_uuid or DEFAULT_BOOT_UUID)),
         # arm_init() panics unless both are present; u64, little-endian.
         ("dram-base", u64(RAM_BASE)),
         ("dram-size", u64(RAM_SIZE)),
@@ -1384,6 +1385,41 @@ def build(lantern=False, gsrp="syscfg", cpus=1, model="HackintARM",
     return root
 
 
+DEFAULT_BOOT_UUID = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+
+
+def read_boot_uuid(image):
+    """The APFS system volume's UUID, read via tools/apfsuuid (go-apfs), which
+    is the value XNU matches an IOMedia against for /chosen boot-uuid.  Returns
+    None on any failure so the caller keeps the default."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    tools = os.path.join(here, "..", "..", "tools", "apfsuuid")
+    exe = os.path.join(tools, "apfsuuid")
+    if not os.path.exists(exe):
+        try:
+            subprocess.run(["go", "build", "-o", exe, "."], cwd=tools,
+                           check=True, timeout=300,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print("build_adt: cannot build apfsuuid (%s); default boot-uuid"
+                  % e, file=sys.stderr)
+            return None
+    try:
+        out = subprocess.run([exe, image], capture_output=True, text=True,
+                             timeout=120)
+    except Exception as e:
+        print("build_adt: apfsuuid failed (%s); default boot-uuid" % e,
+              file=sys.stderr)
+        return None
+    u = out.stdout.strip()
+    if out.returncode == 0 and len(u) == 36:
+        print("build_adt: boot-uuid auto-matched to %s" % u, file=sys.stderr)
+        return u
+    print("build_adt: apfsuuid returned %r; default boot-uuid" % u,
+          file=sys.stderr)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--output", default=None)
@@ -1409,13 +1445,21 @@ def main():
                          "in config.txt")
     ap.add_argument("--serial", default=os.environ.get("SERIAL"),
                     help="serial number (default HACKINTARM0001)")
+    ap.add_argument("--root", default=os.environ.get("ROOTIMG"),
+                    help="root disk image; its APFS system-volume UUID becomes "
+                         "/chosen boot-uuid so a new volume auto-matches")
+    ap.add_argument("--boot-uuid", default=None,
+                    help="explicit /chosen boot-uuid (overrides --root detection)")
     args = ap.parse_args()
 
     if not args.soc_name:
         args.soc_name = detect_host_cpu()
+    boot_uuid = args.boot_uuid
+    if not boot_uuid and args.root:
+        boot_uuid = read_boot_uuid(args.root)
     root = build(lantern=args.lantern, gsrp=args.gsrp, cpus=args.cpus,
                  model=args.model, soc_name=args.soc_name,
-                 serial=args.serial)
+                 serial=args.serial, boot_uuid=boot_uuid)
     blob = emit(root)
 
     out = args.output

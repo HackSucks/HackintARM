@@ -98,7 +98,7 @@ if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; the
 	fi
 	python3 "$ROOT/gatehouse/dt/build_adt.py" \
 		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
-		--cpus "$CPUS" --lantern --gsrp syscfg \
+		--cpus "$CPUS" --lantern --gsrp syscfg --root "$ROOTIMG" \
 		${ADT_MODEL:+--model "$ADT_MODEL"} \
 		${ADT_CHIP:+--soc-name "$ADT_CHIP"} \
 		${ADT_SERIAL:+--serial "$ADT_SERIAL"} >/dev/null
@@ -177,6 +177,14 @@ sleep 1
 SHM_FILE=${RAMFILE:-/tmp/lantern.shm}
 rm -f "$SHM_FILE"
 truncate -s "$MEM" "$SHM_FILE"
+
+# The xART seed is the guest keystore's persistent blob -- losing it means the
+# root volume cannot be unlocked until the guest mints a new one (which it can
+# only do on a boot that reaches the save).  Keep it OFF tmpfs: a reboot must
+# not wipe it.  Override with XART_STATE=...; the default lives in build/.
+XART_STATE=${XART_STATE:-$ROOT/build/xart.state}
+mkdir -p "$(dirname "$XART_STATE")"
+export LANTERN_XART_STATE="$XART_STATE"
 
 echo "Starting lantern-host (log: $LLOG)"
 # HOST=0 leaves the Lantern mailbox to the co-located service (Slice B): the
