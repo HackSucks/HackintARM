@@ -628,7 +628,9 @@ u64 gh_el2_irq_c(u64 *frame)
 		if (n < gh_lr_count) {
 			volatile u8 *g = (volatile u8 *)(u64)(p >= 32u ?
 			    gh_gicd_base() : GH_GICR0_BASE);
-			u64 prio = g[0x400 + p] & 0xffu;
+			/* GICD IPRIORITYR at 0x400; GICR's at SGI_base 0x10400. */
+			u64 prio = g[(p >= 32u ? 0x400u : 0x10400u) + p]
+			    & 0xffu;
 			u64 grp;
 
 			/* Match the interrupt's configured group, or the guest
@@ -638,7 +640,7 @@ u64 gh_el2_irq_c(u64 *frame)
 				    [(0x080 / 4) + p / 32u] >> (p % 32u)) & 1u;
 			else
 				grp = (((volatile u32 *)(u64)GH_GICR0_BASE)
-				    [0x080 / 4] >> p) & 1u;
+				    [0x10080 / 4] >> p) & 1u;
 
 			/* state=pending, HW, group, phys==virt INTID */
 			ich_set_lr(n, (u64)p | ((u64)p << 32) |
