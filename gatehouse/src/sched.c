@@ -136,12 +136,16 @@ static void gic_save_core(struct gh_vcpu_ctx *c)
 			c->gicd_icfgr[i] = d[(0x0c00 + 4 * i) / 4];
 	}
 	/*
-	 * The guest's virtual CPU interface: its PMR/group control and any
-	 * list-register interrupts still pending for it.
+	 * The guest's virtual CPU interface is only meaningful with the
+	 * symmetric slice.  Cooperative mode keeps it off entirely.
 	 */
-	c->ich_vmcr = ich_get_vmcr();
-	for (i = 0; i < gh_lr_count; i++)
-		c->ich_lr[i] = ich_get_lr(i);
+	if (gh_quantum_ms > 0) {
+		c->ich_vmcr = ich_get_vmcr();
+		for (i = 0; i < gh_lr_count; i++)
+			c->ich_lr[i] = ich_get_lr(i);
+	} else {
+		c->ich_vmcr = 0;
+	}
 }
 
 static void gic_load_core(struct gh_vcpu_ctx *c)
@@ -184,9 +188,11 @@ static void gic_load_core(struct gh_vcpu_ctx *c)
 		__asm__ volatile("dsb sy" ::: "memory");
 		d[0x0000 / 4] = c->gicd_ctlr;
 	}
-	ich_set_vmcr(c->ich_vmcr);
-	for (i = 0; i < gh_lr_count; i++)
-		ich_set_lr(i, c->ich_lr[i]);
+	if (gh_quantum_ms > 0) {
+		ich_set_vmcr(c->ich_vmcr);
+		for (i = 0; i < gh_lr_count; i++)
+			ich_set_lr(i, c->ich_lr[i]);
+	}
 	__asm__ volatile("isb");
 	LOAD(icc_igrpen0, "s3_0_c12_c12_6");
 	LOAD(icc_igrpen1, "s3_0_c12_c12_7");
@@ -315,10 +321,11 @@ void gh_vcpu_switch(u64 *frame)
 	next = gh_switch_next;
 	gh_switch_next = 0;
 	cur = &gh_vc[gh_vc_cur];
-	if (dbg < 8) {
+	if (dbg < 24) {
 		dbg++;
 		gh_loghex("sched: switch to ", next == &gh_vc[GH_VC_SVC] ? 1 : 0);
 		gh_loghex("sched:   from     ", gh_vc_cur);
+		gh_loghex("sched:   resume   ", next->elr);
 	}
 	vcpu_save(cur, frame);
 	gh_vcpu_load(next, frame);
@@ -379,7 +386,18 @@ static u64 gh_rd_cntfrq(void)
  */
 #define HCR_IMO         (1ull << 4)
 #define HCR_VI          (1ull << 7)
-int gh_quantum_ms = 5;                  /* bounded service slice; 0 disables */
+/*
+ * The symmetric time slice is PARKED.  Driving one core with a CNTHP preempt
+ * that can land anywhere inside XNU made XNU's early-boot S1PIE/stack state
+ * inconsistent (it panicked once the service ran concurrently).  The adopted
+ * model is cooperative: the service runs only when XNU lends it the core -- at
+ * a Lantern doorbell or an idle WFI -- and yields back when the service parks.
+ * With this 0, Gatehouse never enables IMO, the GICv3 virtual interface or the
+ * CNTHP arming; physical IRQs go straight to whichever guest is at EL1, which
+ * is exactly the native (non-overcommit) path for XNU.  Kept behind a knob so
+ * the old slice can be re-tested in isolation.
+ */
+int gh_quantum_ms = 0;                  /* symmetric preempt: parked */
 
 static inline u32 icc_hppir1(void)
 {
@@ -660,22 +678,25 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	struct gh_vcpu_ctx *s = &gh_vc[GH_VC_SVC];
 
 	/*
-	 * Both guests share one GICv3 virtual CPU interface and physical IRQs
-	 * are routed to EL2 while either runs, so enable it (and IMO) before we
-	 * snapshot either guest: ICH_VMCR/ICH_LR are undefined until
-	 * ICH_HCR_EL2.En is set.
+	 * The GICv3 virtual CPU interface belongs to the symmetric slice only.
+	 * With the cooperative model (gh_quantum_ms == 0) it stays disabled:
+	 * physical IRQs go to whichever guest is at EL1, so the guest's own
+	 * ICC_* accesses need no virtualization and ICH_VMCR/ICH_LR must not be
+	 * snapshotted (they are undefined until ICH_HCR_EL2.En is set).
 	 */
-	ich_set_hcr(1ull);
-	hcr_or(HCR_IMO);
-	__asm__ volatile("isb");
-	{
+	if (gh_quantum_ms > 0) {
 		u64 vtr;
 
+		ich_set_hcr(1ull);
+		hcr_or(HCR_IMO);
+		__asm__ volatile("isb");
 		__asm__ volatile("mrs %0, s3_4_c12_c11_1" : "=r"(vtr));
 		gh_lr_count = (int)((vtr & 0x1f) + 1);
 		if (gh_lr_count < 1 || gh_lr_count > 16)
 			gh_lr_count = 16;
 		gh_loghex("ich listregs  : ", (u64)(vtr & 0x1f));
+	} else {
+		gh_lr_count = 0;
 	}
 
 	gh_memset(x, 0, sizeof(*x));

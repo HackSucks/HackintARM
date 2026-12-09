@@ -452,15 +452,45 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		 * stop the very guest that answers.  Take one step per call and
 		 * ask the caller to lend core 0 to the service; it re-executes the
 		 * access until the answer is in.
+		 *
+		 * The mailbox is one slot shared by every vCPU, so only one core
+		 * may own a transaction at a time: two cores posting at once would
+		 * interleave the request fields and hand the service (and then the
+		 * guest) a corrupt answer.  `owner` is an atomic claim (0 free,
+		 * else CPU id + 1); a core that is not the owner just asks to yield
+		 * again and re-executes, so the owner's transaction completes
+		 * first.
 		 */
-		static int inflight;
+		static int owner;
+		u64 mpidr;
+		int me, o;
 
-		if (!inflight) {
-			if (!mailbox->host_ready ||
-			    mailbox->state != LANTERN_REQ_EMPTY) {
-				gh_lantern_need_yield = 1;
+		__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+		me = (int)((mpidr & 0xffu) + 1);
+
+		o = __atomic_load_n(&owner, __ATOMIC_ACQUIRE);
+		if (o == 0) {
+			int expect = 0;
+
+			if (!__atomic_compare_exchange_n(&owner, &expect, me,
+			    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				gh_lantern_need_yield = 1;	/* lost the race */
 				return -1;
 			}
+			o = me;
+		}
+		if (o != me) {
+			/* Another core owns the slot: wait for it. */
+			gh_lantern_need_yield = 1;
+			return -1;
+		}
+		if (!mailbox->host_ready) {
+			__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
+			gh_lantern_need_yield = 1;
+			return -1;
+		}
+		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
+		    LANTERN_REQ_EMPTY) {
 			mailbox->device = device;
 			mailbox->write = write;
 			mailbox->reg_size = size;
@@ -469,11 +499,11 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			__asm__ volatile("dmb sy" ::: "memory");
 			__atomic_store_n(&mailbox->state, LANTERN_REQ_READY,
 			    __ATOMIC_RELEASE);
-			inflight = 1;
 			gh_lantern_need_yield = 1;
 			return -1;
 		}
-		if (mailbox->state != LANTERN_REQ_DONE) {
+		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) !=
+		    LANTERN_REQ_DONE) {
 			gh_lantern_need_yield = 1;
 			return -1;
 		}
@@ -481,7 +511,7 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		*out = mailbox->result;
 		__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY,
 		    __ATOMIC_RELEASE);
-		inflight = 0;
+		__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
 		return 0;
 	}
 	if (!mailbox->host_ready &&

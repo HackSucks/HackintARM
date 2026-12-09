@@ -479,7 +479,8 @@ chosen_u64(const char *name, uint64_t *out)
 	uint64_t v = 0;
 	int fd, n, i;
 
-	snprintf(path, sizeof(path), "/proc/device-tree/chosen/%s", name);
+	snprintf(path, sizeof(path),
+	    "/sys/firmware/devicetree/base/chosen/%s", name);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
@@ -561,7 +562,16 @@ lantern_consumer_run(void)
 
 	range = (RvgMemoryRange){ ram_base, ram_size, ram };
 	map = (RvgMemoryMap){ &range, 1 };
-	rfile = (RvgMemoryRangeFile){ memfd, 0, 0 };
+	/*
+	 * The service maps the guest's RAM through /dev/mem, so the range's
+	 * backing is our MAP_SHARED mapping, not a regular file.  reims fstat()s
+	 * a range's file and refuses one shorter than the range -- and a
+	 * character device (/dev/mem) has st_size 0 -- so advertise the range as
+	 * having no file (fd -1, the header's "no file" value): the library then
+	 * reaches the memory through host_address above, which is the mapped
+	 * /dev/mem window.
+	 */
+	rfile = (RvgMemoryRangeFile){ -1, 0, 0 };
 
 	ios_cb.struct_size = sizeof(ios_cb);
 	ios_cb.ctx = &ios_irq;
@@ -743,6 +753,13 @@ main(void)
 	// runtime-gate counters read.
 	mkdir("/proc", 0755);
 	mount("proc", "/proc", "proc", 0, "");
+
+	// /sys exposes the device tree at /sys/firmware/devicetree/base, which is
+	// where the mailbox Gatehouse publishes lives.  /proc/device-tree is only
+	// a symlink into it, so that symlink dangles unless sysfs is mounted --
+	// the reason the consumer used to report "no mailbox published".
+	mkdir("/sys", 0755);
+	mount("sysfs", "/sys", "sysfs", 0, "");
 
 	g_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	if (g_card < 0) {

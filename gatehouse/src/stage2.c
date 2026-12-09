@@ -123,12 +123,11 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 	if (lo < GH_AES1_BASE + GH_AES_WINDOW_SIZE && hi > GH_AES1_BASE)
 		return 1;
 	/*
-	 * Core 0's GIC redistributor.  It holds the EL2 preempt PPI (the
-	 * quantum timer); trapping it lets Trestle keep that PPI enabled
-	 * whatever the guest's GIC init does.
+	 * Core 0's redistributor is NOT trapped.  It was only trapped to protect
+	 * the EL2 preempt PPI, and the cooperative scheduler has no such PPI:
+	 * the service runs only when XNU lends it the core, so no timer has to
+	 * survive a guest's GIC init.
 	 */
-	if (lo < GH_GICR0_BASE + GH_GICR_SIZE && hi > GH_GICR0_BASE)
-		return 1;
 	return 0;
 }
 

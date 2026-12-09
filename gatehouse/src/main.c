@@ -1107,7 +1107,6 @@ static int load_and_jump(void)
 	 */
 	mb_off = top_off;
 	top_off += GH_PAGE;
-	gh_svc_mb_pa = img + mb_off;
 #endif
 	/*
 	 * The xART host-state window (see gh.h): the persisted keystore seeds.
@@ -1252,6 +1251,17 @@ static int load_and_jump(void)
 		}
 	}
 	gh_loghex("image phys      : ", img);
+
+	/*
+	 * Now that the image base is final, publish the mailbox address the
+	 * service will map.  It rides at img + mb_off, and the service DTB patch
+	 * (load_service) needs the real value -- computing it earlier, before
+	 * img was allocated, published a wrong address and the service rejected
+	 * the mailbox as outside its RAM window.
+	 */
+#ifdef GH_LANTERN_HOST_TRANSPORT
+	gh_svc_mb_pa = img + mb_off;
+#endif
 
 	if (gh_macho_load_flat(&m, img, &top_of_kernel) != 0) {
 		gh_log("flat load failed\n");

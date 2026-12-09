@@ -129,6 +129,14 @@ def main():
     fdt.setprop(chosen, "bootargs", args.bootargs.encode() + b"\0")
     fdt.setprop(chosen, "linux,initrd-start", bytes(8))
     fdt.setprop(chosen, "linux,initrd-end", bytes(8))
+    # Placeholders for the Lantern window Gatehouse publishes: the mailbox's
+    # physical address and the DRAM base/size the service maps to drive the
+    # PVG itself (Slice B).  gh_fdt_setprop only overwrites existing
+    # properties, so they must exist in the template with the final 8-byte
+    # width or the loader cannot fill them and the service finds no mailbox.
+    fdt.setprop(chosen, "lantern,mailbox", bytes(8))
+    fdt.setprop(chosen, "lantern,ram-base", bytes(8))
+    fdt.setprop(chosen, "lantern,ram-size", bytes(8))
     # A deterministic service: no KASLR seed, so the Image's placement is the
     # one Gatehouse chose.
     for prop in ("kaslr-seed", "rng-seed"):

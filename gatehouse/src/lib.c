@@ -1367,10 +1367,6 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
 	u32 ec = (u32)(esr >> 26) & 0x3fu;
 
-	/* The guest's GIC init may have disabled the shared preempt PPI. */
-	if (gh_overcommit)
-		gh_quantum_rearm();
-
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 
@@ -1434,22 +1430,21 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 						gh_log("sched: service booted\n");
 						if (!gh_xnu_first) {
 							/*
-							 * Service-first: the service
-							 * reconfigured the PL011 and
-							 * left this core's GIC
-							 * programmed; restore XNU's
-							 * console and quiesce the GIC
-							 * before it starts.
+							 * Service-first: hand core 0 to
+							 * XNU.  Restore its console, and
+							 * purge the service's caches/TLB so
+							 * XNU starts cold.  Do NOT quiesce
+							 * the GIC here: gh_vcpu_load(XNU)
+							 * installs XNU's own GIC snapshot,
+							 * and quiescing first only zeroes
+							 * the state that vcpu_save then
+							 * records for the SERVICE, leaving
+							 * every later lend to run it with
+							 * all interrupts disabled -- its
+							 * idle timer never wakes it to
+							 * answer a mailbox request.
 							 */
 							gh_uart_init();
-							gh_gic_dump("gic pre  :");
-							__asm__ volatile(
-							    "msr icc_igrpen0_el1, xzr\n\t"
-							    "msr icc_igrpen1_el1, xzr\n\t"
-							    "msr icc_pmr_el1, xzr\n\t"
-							    "isb" ::: "memory");
-							gh_gic_quiesce();
-							gh_gic_dump("gic post :");
 							gh_cache_cold_reset();
 							gh_log("sched: caches+TLB purged for XNU\n");
 							gh_xnu_booted = 1;
@@ -1600,50 +1595,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 
 		/*
-		 * Core 0's GIC redistributor is trapped (absent from stage 2)
-		 * so the guest's GIC init cannot disable EL2's preempt PPI.
-		 * Pass the access through to the real redistributor, then force
-		 * that PPI back on (group 1, priority 0) after any write.
+		 * Core 0's GIC redistributor is no longer trapped (see
+		 * stage2.c): the cooperative scheduler has no EL2 preempt PPI to
+		 * keep alive, so the guest's GIC accesses go straight through.
 		 */
-		if (gh_overcommit && ipa >= GH_GICR0_BASE &&
-		    ipa < GH_GICR0_BASE + GH_GICR_SIZE) {
-			volatile u8 *gr = (volatile u8 *)(u64)GH_GICR0_BASE;
-			u32 off = (u32)(ipa - GH_GICR0_BASE);
-
-			if (is_write) {
-				u64 value = (srt == 31) ? 0 : regs[srt];
-
-				switch (size) {
-				case 1: gr[off] = (u8)value; break;
-				case 2: *(volatile u16 *)(gr + off) =
-					    (u16)value; break;
-				case 4: *(volatile u32 *)(gr + off) =
-					    (u32)value; break;
-				case 8: *(volatile u64 *)(gr + off) = value; break;
-				default: break;
-				}
-				((volatile u32 *)gr)[0x10080 / 4] |=
-				    (1u << GH_CNTHP_PPI);
-				gr[0x10400 + GH_CNTHP_PPI] = 0;
-				((volatile u32 *)gr)[0x10100 / 4] =
-				    (1u << GH_CNTHP_PPI);
-			} else {
-				u64 v = 0;
-
-				switch (size) {
-				case 1: v = gr[off]; break;
-				case 2: v = *(volatile u16 *)(gr + off); break;
-				case 4: v = *(volatile u32 *)(gr + off); break;
-				case 8: v = *(volatile u64 *)(gr + off); break;
-				default: break;
-				}
-				if (!(iss & (1u << 15)))	/* SF */
-					v &= 0xffffffffull;
-				if (srt != 31)
-					regs[srt] = v;
-			}
-			return elr + 4;
-		}
 
 		if ((iss & (1u << 24)) && gh_lantern_owns(ipa)) {
 			gh_lantern_need_yield = 0;
