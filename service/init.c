@@ -563,15 +563,14 @@ lantern_consumer_run(void)
 	range = (RvgMemoryRange){ ram_base, ram_size, ram };
 	map = (RvgMemoryMap){ &range, 1 };
 	/*
-	 * The service maps the guest's RAM through /dev/mem, so the range's
-	 * backing is our MAP_SHARED mapping, not a regular file.  reims fstat()s
-	 * a range's file and refuses one shorter than the range -- and a
-	 * character device (/dev/mem) has st_size 0 -- so advertise the range as
-	 * having no file (fd -1, the header's "no file" value): the library then
-	 * reaches the memory through host_address above, which is the mapped
-	 * /dev/mem window.
+	 * The range's bytes are the guest's physical RAM, reached through
+	 * /dev/mem: byte `offset` of that "file" is physical address `offset`,
+	 * so the range at ram_base is file offset ram_base.  Pass the /dev/mem
+	 * fd and that offset so reims can build its views of guest pages (it
+	 * maps the fd with MAP_SHARED at the offset); the Lantern fork treats
+	 * a character device's st_size as meaningless rather than refusing it.
 	 */
-	rfile = (RvgMemoryRangeFile){ -1, 0, 0 };
+	rfile = (RvgMemoryRangeFile){ memfd, 0, ram_base };
 
 	ios_cb.struct_size = sizeof(ios_cb);
 	ios_cb.ctx = &ios_irq;

@@ -1362,6 +1362,11 @@ static int gh_sched_is_core0(void)
 	return (mpidr & 0xffu) == 0;
 }
 
+/* The service has reached its /init idle loop: from then on it is a
+ * cooperatively scheduled context, lent the core at a doorbell and at XNU's
+ * idle WFIs. */
+static int gh_svc_up;
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1413,20 +1418,15 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 */
 		if (gh_overcommit && gh_sched_is_core0()) {
 			if (gh_vc_cur == GH_VC_SVC) {
-				static int svc_booted;
 				/*
-				 * "XNU first, then service": once XNU is up it
-				 * lends the core at its idle WFIs, and the service
-				 * boots in one continuous slice -- its own boot
-				 * WFIs are skipped so it is not bounced back after
-				 * a single instruction.  XNU keeps running on its
-				 * other cores meanwhile.  After the service reaches
-				 * its idle loop, each of its WFIs yields the core
-				 * back to XNU.
+				 * Service-first: the service boots in one
+				 * continuous slice (its own boot WFIs are
+				 * skipped), then hands core 0 to XNU and is
+				 * lent back at doorbells and idle WFIs.
 				 */
-				if (!svc_booted) {
+				if (!gh_svc_up) {
 					if (gh_sched_service_booted()) {
-						svc_booted = 1;
+						gh_svc_up = 1;
 						gh_log("sched: service booted\n");
 						if (!gh_xnu_first) {
 							/*
@@ -1471,10 +1471,16 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			gh_lantern_deliver_irqs();
 			gh_aes_deliver_irq();
 			/*
-			 * The two guests are time-sliced by the CNTHP quantum
-			 * (gh_el2_irq_c), not by XNU's idle -- a busy guest must
-			 * still yield, and both must keep running.
+			 * Idle-time borrowing: XNU has nothing to run, so lend
+			 * the core to the service.  This is what lets the
+			 * service's asynchronous GPU work -- the isolated-task
+			 * threads the guest's arm64 driver waits on -- make
+			 * progress; a doorbell alone only covers the synchronous
+			 * MMIO.  The service hands the core straight back at its
+			 * next park if it has nothing to do.
 			 */
+			if (gh_svc_up)
+				gh_switch_next = &gh_vc[GH_VC_SVC];
 			return elr + 4;
 		}
 		/*

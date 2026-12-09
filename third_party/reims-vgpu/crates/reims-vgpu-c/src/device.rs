@@ -499,18 +499,33 @@ fn file_refusal(r: &RvgMemoryRange, f: &RvgMemoryRangeFile, page: NonZeroU64) ->
     if f.fd == -1 {
         return None;
     }
-    let size = match file_size(f.fd) {
-        Ok(size) => size,
+    let is_chr = match file_is_character_device(f.fd) {
+        Ok(v) => v,
         Err(e) => return Some(format!("has fd {}, which fstat cannot read: {e}", f.fd)),
     };
-    if f.offset
-        .checked_add(r.physical_length)
-        .is_none_or(|end| size < end)
-    {
-        return Some(format!(
-            "holds {size:#x} bytes, fewer than its offset {:#x} and the range's {:#x}",
-            f.offset, r.physical_length
-        ));
+    /*
+     * A character device (e.g. /dev/mem, which a guest uses to map its own
+     * RAM) has no meaningful st_size: the range's length is the only
+     * statement of how much it covers, and the library maps it with the
+     * range's offset and width.  Only a regular file must actually hold
+     * offset + length bytes.
+     */
+    if !is_chr {
+        let size = match file_size(f.fd) {
+            Ok(size) => size,
+            Err(e) => {
+                return Some(format!("has fd {}, which fstat cannot read: {e}", f.fd))
+            }
+        };
+        if f.offset
+            .checked_add(r.physical_length)
+            .is_none_or(|end| size < end)
+        {
+            return Some(format!(
+                "holds {size:#x} bytes, fewer than its offset {:#x} and the range's {:#x}",
+                f.offset, r.physical_length
+            ));
+        }
     }
     if f.offset % page != 0 {
         return Some(format!(
@@ -543,6 +558,20 @@ fn file_size(fd: i32) -> std::io::Result<u64> {
     // SAFETY: `fstat` succeeded, so it filled `st`; it was zeroed before.
     let st = unsafe { st.assume_init() };
     Ok(u64::try_from(st.st_size).unwrap_or(0))
+}
+
+/// Whether `fd` names a character device, whose `st_size` says nothing about how many bytes of
+/// it can be mapped (a guest's `/dev/mem` reports 0).
+fn file_is_character_device(fd: i32) -> std::io::Result<bool> {
+    let mut st = MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `st` is a writable `struct stat`; an `fd` that names no open file is an error the
+    // call returns.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded, so it filled `st`; it was zeroed before.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFCHR)
 }
 
 /// A duplicate of `fd`, close-on-exec (`fcntl(F_DUPFD_CLOEXEC)`), which the map holds.
