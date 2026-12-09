@@ -784,6 +784,11 @@ u64 gh_svc_dtb;
 u64 gh_svc_win_base;
 u64 gh_svc_win_size;
 
+/* Physical address of Lantern's host mailbox (in XNU's reserved boot-data
+ * window).  Published in the service's /chosen so the co-located service can
+ * map it via /dev/mem instead of scanning all of RAM for the magic. */
+static u64 gh_svc_mb_pa;
+
 /* Where XNU's memory must stop so its allocator never reissues the service's
  * window.  0 means no service (XNU keeps everything up to the VRAM carveout). */
 static u64 gh_svc_ram_top;
@@ -913,6 +918,25 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	wr32be(dtreg + 4, (u32)iend);
 	if (gh_fdt_setprop(dt, "chosen", "linux,initrd-end", dtreg, 8) != 0)
 		gh_log("service: could not set linux,initrd-end\n");
+	/*
+	 * Tell the service where Lantern's mailbox and the DRAM window are, so
+	 * its consumer can map them via /dev/mem and drive the PVG directly
+	 * (Slice B: the service owns the mailbox instead of the host process).
+	 */
+	{
+		const char *names[3] = { "lantern,mailbox", "lantern,ram-base",
+					 "lantern,ram-size" };
+		u64 vals[3] = { gh_svc_mb_pa, gh_memory_base(),
+				gh_memory_size() };
+		int k;
+
+		for (k = 0; k < 3; k++) {
+			wr32be(dtreg + 0, (u32)(vals[k] >> 32));
+			wr32be(dtreg + 4, (u32)vals[k]);
+			if (gh_fdt_setprop(dt, "chosen", names[k], dtreg, 8) != 0)
+				gh_log("service: could not set lantern chosen\n");
+		}
+	}
 
 	gh_svc_entry = base;
 	gh_svc_dtb = base + GH_SVC_DTB_OFF;
@@ -1083,6 +1107,7 @@ static int load_and_jump(void)
 	 */
 	mb_off = top_off;
 	top_off += GH_PAGE;
+	gh_svc_mb_pa = img + mb_off;
 #endif
 	/*
 	 * The xART host-state window (see gh.h): the persisted keystore seeds.

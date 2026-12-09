@@ -56,6 +56,14 @@ CONFIG_TMPFS=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 
+# Physical memory access: the co-located service reads Lantern's mailbox and
+# the guest RAM that reims follows straight from physical memory (the mailbox
+# and the xART window ride in XNU's reserved boot-data region, outside the
+# service's own /memory window).  STRICT_DEVMEM would refuse to map RAM.
+CONFIG_DEVMEM=y
+# CONFIG_STRICT_DEVMEM is not set
+# CONFIG_IO_STRICT_DEVMEM is not set
+
 # Scheduling / power: the service must sleep in WFI when idle.
 CONFIG_NO_HZ_IDLE=y
 CONFIG_HZ_250=y

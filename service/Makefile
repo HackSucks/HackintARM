@@ -36,6 +36,7 @@ NPROC      := $(shell nproc)
 CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 \
            -fno-stack-protector -march=armv8-a \
            -I$(REIMS)/include \
+           -I$(ROOT)/lantern/include \
            -isystem $(KHDR)/include -Wall -Wextra
 # Link with the GNU driver: clang ships no aarch64 compiler-rt here, so libgcc
 # is the only builtins library.  -nostdlib keeps glibc out; musl's crt1/crti/

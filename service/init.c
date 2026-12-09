@@ -32,6 +32,8 @@
 
 #include "counters.h"
 #include <reims_vgpu.h>
+#include <stdbool.h>
+#include "transport.h"
 
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
@@ -441,6 +443,230 @@ reims_probe(void)
 	}
 }
 
+/* ---- Lantern mailbox consumer (Slice B) -------------------------------- */
+/*
+ * The co-located service owns the display path: Gatehouse traps XNU's Lantern
+ * MMIO into a request in the shared mailbox, and the service answers it by
+ * driving the same reims-vgpu model the host process used to.  The mailbox
+ * and the guest RAM reims follows live in XNU's memory, outside the service's
+ * own /memory window, so both are mapped through /dev/mem; Gatehouse
+ * publishes their physical addresses under /chosen.
+ */
+static volatile struct lantern_mailbox *g_mailbox;
+
+struct lantern_irq_ctx {
+	uint32_t device;
+};
+
+static void
+lantern_raise_irq(void *ctx, uint32_t vector)
+{
+	struct lantern_irq_ctx *irq = ctx;
+
+	(void)vector;
+	if (!g_mailbox)
+		return;
+	__atomic_fetch_or(&g_mailbox->irq_pending,
+	    irq->device == LANTERN_DEVICE_IOSFC ? LANTERN_IRQ_IOSFC :
+	    LANTERN_IRQ_GFX, __ATOMIC_RELEASE);
+}
+
+static int
+chosen_u64(const char *name, uint64_t *out)
+{
+	char path[256];
+	uint8_t b[8];
+	uint64_t v = 0;
+	int fd, n, i;
+
+	snprintf(path, sizeof(path), "/proc/device-tree/chosen/%s", name);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	n = read(fd, b, sizeof(b));
+	close(fd);
+	if (n != 8)
+		return -1;
+	for (i = 0; i < 8; i++)
+		v = (v << 8) | b[i];	/* device-tree cells are big-endian */
+	*out = v;
+	return 0;
+}
+
+static int
+lantern_consumer_run(void)
+{
+	uint64_t mb_pa = 0, ram_base = 0, ram_size = 0;
+	RvgIOSurfaceDevice *iosfc = NULL;
+	RvgDevice *gfx = NULL;
+	RvgDisplay *disp = NULL;
+	struct lantern_irq_ctx gfx_irq = { LANTERN_DEVICE_GFX };
+	struct lantern_irq_ctx ios_irq = { LANTERN_DEVICE_IOSFC };
+	RvgIOSurfaceCallbacks ios_cb = { 0 };
+	RvgIOSurfaceDeviceConfig ios_cfg = { 0 };
+	RvgHostCallbacks gfx_cb = { 0 };
+	RvgDeviceConfig gfx_cfg = { 0 };
+	RvgMemoryRange range;
+	RvgMemoryMap map;
+	RvgMemoryRangeFile rfile;
+	struct sigaction sa;
+	RvgStatus st;
+	void *ram;
+	int memfd;
+
+	if (chosen_u64("lantern,mailbox", &mb_pa) ||
+	    chosen_u64("lantern,ram-base", &ram_base) ||
+	    chosen_u64("lantern,ram-size", &ram_size) ||
+	    !mb_pa || !ram_size) {
+		fprintf(stderr, "lantern: no mailbox published\n");
+		return -1;
+	}
+	fprintf(stderr, "lantern: mailbox=0x%llx ram=0x%llx+0x%llx\n",
+	    (unsigned long long)mb_pa, (unsigned long long)ram_base,
+	    (unsigned long long)ram_size);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = reims_fault;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
+	setenv("VK_ICD_FILENAMES",
+	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
+	setenv("LP_NUM_THREADS", "0", 1);
+
+	memfd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (memfd < 0) {
+		perror("lantern: open /dev/mem");
+		return -1;
+	}
+	ram = mmap(NULL, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+	    memfd, (off_t)ram_base);
+	if (ram == MAP_FAILED) {
+		perror("lantern: mmap guest RAM");
+		return -1;
+	}
+	if (mb_pa < ram_base || mb_pa >= ram_base + ram_size) {
+		fprintf(stderr, "lantern: mailbox outside RAM\n");
+		return -1;
+	}
+	g_mailbox = (volatile struct lantern_mailbox *)
+	    ((uint8_t *)ram + (mb_pa - ram_base));
+	if (g_mailbox->magic != LANTERN_MAILBOX_MAGIC) {
+		fprintf(stderr, "lantern: bad magic 0x%llx\n",
+		    (unsigned long long)g_mailbox->magic);
+		return -1;
+	}
+
+	range = (RvgMemoryRange){ ram_base, ram_size, ram };
+	map = (RvgMemoryMap){ &range, 1 };
+	rfile = (RvgMemoryRangeFile){ memfd, 0, 0 };
+
+	ios_cb.struct_size = sizeof(ios_cb);
+	ios_cb.ctx = &ios_irq;
+	ios_cb.raise_interrupt = lantern_raise_irq;
+	ios_cfg.struct_size = sizeof(ios_cfg);
+	ios_cfg.memory_map = &map;
+	ios_cfg.callbacks = &ios_cb;
+	st = rvg_iosurface_device_create(&ios_cfg, &iosfc);
+	fprintf(stderr, "lantern: iosfc create -> %d (%s)\n", (int)st,
+	    rvg_status_message(st));
+	if (st != RVG_OK)
+		return -1;
+
+	gfx_cb.struct_size = sizeof(gfx_cb);
+	gfx_cb.ctx = &gfx_irq;
+	gfx_cb.raise_interrupt = lantern_raise_irq;
+	gfx_cfg.struct_size = sizeof(gfx_cfg);
+	gfx_cfg.display_port_count = 1;
+	gfx_cfg.feature_level = 0;
+	gfx_cfg.use_iosurface_mapper = true;
+	gfx_cfg.process_isolation = true;
+	gfx_cfg.process_isolation_follows_guest = true;
+	gfx_cfg.memory_map = &map;
+	gfx_cfg.memory_files = &rfile;
+	gfx_cfg.callbacks = &gfx_cb;
+	st = rvg_device_create(&gfx_cfg, &gfx);
+	fprintf(stderr, "lantern: gfx create -> %d (%s) dev=%p\n", (int)st,
+	    rvg_status_message(st), (void *)gfx);
+	if (st != RVG_OK)
+		return -1;
+
+	{
+		static struct rvg_sink sink;
+		RvgDisplayConfig dcfg = { 0 };
+		RvgDisplayCallbacks dcb = { 0 };
+		RvgFrameTargetConfig tcfg = { 0 };
+
+		dcfg.struct_size = sizeof(dcfg);
+		dcfg.serial_number = 1;
+		dcfg.port = 0;
+		dcfg.name = "lantern-service";
+		dcfg.name_length = 15;
+		dcfg.width_millimeters = 400.0;
+		dcfg.height_millimeters = 300.0;
+		dcb.struct_size = sizeof(dcb);
+		dcb.ctx = &sink;
+		dcb.new_frame = sink_new_frame;
+		dcfg.callbacks = &dcb;
+		st = rvg_display_create(gfx, &dcfg, &disp);
+		fprintf(stderr, "lantern: display create -> %d (%s)\n", (int)st,
+		    rvg_status_message(st));
+		if (st == RVG_OK) {
+			tcfg.struct_size = sizeof(tcfg);
+			tcfg.width = g_kms.valid ? g_kms.w : 1280;
+			tcfg.height = g_kms.valid ? g_kms.h : 720;
+			tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
+			sink.display = disp;
+			sink.w = tcfg.width;
+			sink.h = tcfg.height;
+			sink.pixels = malloc((size_t)sink.w * sink.h * 4);
+			if (sink.pixels && rvg_frame_target_create(gfx, &tcfg,
+			    &sink.target) == RVG_OK)
+				__atomic_store_n(&sink.ready, 1,
+				    __ATOMIC_RELEASE);
+		}
+	}
+
+	__atomic_store_n(&g_mailbox->host_ready, 1, __ATOMIC_RELEASE);
+	fprintf(stderr, "lantern: consumer ready; host_ready=1, mailbox live\n");
+
+	for (;;) {
+		if (__atomic_load_n(&g_mailbox->state, __ATOMIC_ACQUIRE) ==
+		    LANTERN_REQ_READY) {
+			uint64_t value = g_mailbox->value;
+			uint64_t off = g_mailbox->offset;
+			uint64_t result = 0;
+			uint32_t dev = g_mailbox->device;
+
+			if (dev == LANTERN_DEVICE_GFX) {
+				if (g_mailbox->write)
+					rvg_device_mmio_write(gfx, off,
+					    (uint32_t)value);
+				else
+					result = rvg_device_mmio_read(gfx, off);
+			} else if (dev == LANTERN_DEVICE_IOSFC) {
+				if (g_mailbox->write)
+					rvg_iosurface_device_mmio_write(iosfc,
+					    off, value);
+				else
+					result =
+					    rvg_iosurface_device_mmio_read(iosfc,
+					    off);
+			}
+			g_mailbox->result = result;
+			__atomic_store_n(&g_mailbox->state, LANTERN_REQ_DONE,
+			    __ATOMIC_RELEASE);
+		} else {
+			struct timespec ts = { 0, 200000 };
+
+			nanosleep(&ts, NULL);
+		}
+	}
+	return 0;
+}
+
 static unsigned int
 rss_kib(void)
 {
@@ -540,8 +766,17 @@ main(void)
 	if (counters_enabled())
 		counters_run();	/* never returns; prints the gate line */
 
-	// The service has no work yet: park.  On real metal this loop becomes the
-	// doorbell wait (WFI) that Trestle wakes on a frame submit.
+	/*
+	 * Slice B: when Gatehouse published Lantern's mailbox in /chosen and
+	 * the host consumer is disabled, the service answers XNU's Lantern
+	 * MMIO itself and presents the guest's frames through KMS.  Runs
+	 * forever while the mailbox is live.
+	 */
+	if (cmdline_has("lantern_mailbox=1"))
+		(void)lantern_consumer_run();
+
+	// The service has no other work: park.  On real metal this loop becomes
+	// the doorbell wait (WFI) that Trestle wakes on a frame submit.
 	for (;;)
 		pause();
 	return 0;

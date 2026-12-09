@@ -1471,9 +1471,13 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			gh_lantern_deliver_irqs();
 			gh_aes_deliver_irq();
-			if (gh_svc_ready && (((++traps) & 0x3ffu) == 0)) {
+			if (gh_svc_ready) {
+				static int started;
 				gh_switch_next = &gh_vc[GH_VC_SVC];
-				gh_log("sched: xnu -> svc slice\n");
+				if (!started) {
+					started = 1;
+					gh_log("sched: XNU idle, starting service\n");
+				}
 			}
 			return elr + 4;
 		}

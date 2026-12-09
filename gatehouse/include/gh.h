@@ -212,7 +212,15 @@ struct gh_vcpu_ctx {
 	u64 fpcr, fpsr;
 	u64 cntp_ctl, cntp_cval;
 	u64 cntv_ctl, cntv_cval;	/* the virtual timer the service uses */
-	u64 elr_el1, spsr_el1;		/* live if a guest traps from an EL1 handler */
+	u64 elr_el1, spsr_el1;
+	/*
+	 * FEAT_S1PIE / FEAT_TCR2.  With permission indirection on (TCR2_EL1),
+	 * a PTE's AP field indexes PIR_EL1/PIRE0_EL1 rather than naming the
+	 * permission, so these MUST move with the guest -- otherwise the other
+	 * guest's indirection table is in force and a writable page looks
+	 * read-only.  Zero when the machine lacks the feature.
+	 */
+	u64 pir_el1, pire0_el1, tcr2_el1, sctlr2_el1;		/* live if a guest traps from an EL1 handler */
 	u64 vttbr;		/* same tables, but a per-guest VMID */
 	u64 pac[10];		/* APIA/APIB, APDA/APDB, APGA */
 	/*
@@ -262,6 +270,12 @@ void gh_sched_start(void) __attribute__((noreturn));
 void gh_sched_start_frame(u64 *frame);
 void gh_vcpu_switch(u64 *frame);
 void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *frame);
+/* el2.S: the boundary of the guest's bounded slice -- enters/leaves the state
+ * where the EL2 physical timer preempts the service, and the EL2 IRQ body. */
+void gh_sched_quantum_enter(void);
+void gh_sched_quantum_leave(void);
+u64  gh_el2_irq_c(u64 *frame);
+extern int gh_quantum_ms;
 /* Has the service finished booting?  True once it has run long enough that a
  * WFI means "idle" rather than "mid-boot".  (Slice B replaces this with the
  * mailbox handshake.) */

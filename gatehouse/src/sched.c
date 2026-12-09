@@ -63,6 +63,28 @@ int gh_xnu_first;
 	    "ldp q28,q29,[%0,#448]\n\tldp q30,q31,[%0,#480]\n\t"		\
 	    :: "r"(src) : "memory")
 
+/* FEAT_TCR2 / FEAT_S1PIE slots.  Read once: when the machine lacks FEAT_HCX
+ * these registers are UNDEFINED, so their access is guarded (the same guard
+ * the service's HCRX_EL2 setup uses). */
+static int gh_have_tcr2;
+
+static inline u64 rd_pir_el1(void)
+{ u64 v; __asm__ volatile("mrs %0, s3_0_c10_c2_3" : "=r"(v)); return v; }
+static inline void wr_pir_el1(u64 v)
+{ __asm__ volatile("msr s3_0_c10_c2_3, %0" :: "r"(v)); }
+static inline u64 rd_pire0_el1(void)
+{ u64 v; __asm__ volatile("mrs %0, s3_0_c10_c2_2" : "=r"(v)); return v; }
+static inline void wr_pire0_el1(u64 v)
+{ __asm__ volatile("msr s3_0_c10_c2_2, %0" :: "r"(v)); }
+static inline u64 rd_tcr2_el1(void)
+{ u64 v; __asm__ volatile("mrs %0, s3_0_c2_c0_3" : "=r"(v)); return v; }
+static inline void wr_tcr2_el1(u64 v)
+{ __asm__ volatile("msr s3_0_c2_c0_3, %0" :: "r"(v)); }
+static inline u64 rd_sctlr2_el1(void)
+{ u64 v; __asm__ volatile("mrs %0, s3_0_c1_c0_3" : "=r"(v)); return v; }
+static inline void wr_sctlr2_el1(u64 v)
+{ __asm__ volatile("msr s3_0_c1_c0_3, %0" :: "r"(v)); }
+
 static void gic_save_core(struct gh_vcpu_ctx *c)
 {
 	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
@@ -182,6 +204,12 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("mrs %0, elr_el1" : "=r"(c->elr_el1));
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
 	gic_save_core(c);
+	if (gh_have_tcr2) {
+		c->pir_el1 = rd_pir_el1();
+		c->pire0_el1 = rd_pire0_el1();
+		c->tcr2_el1 = rd_tcr2_el1();
+		c->sctlr2_el1 = rd_sctlr2_el1();
+	}
 	__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(c->pac[0]));
 	__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(c->pac[1]));
 	__asm__ volatile("mrs %0, s3_0_c2_c1_2" : "=r"(c->pac[2]));
@@ -236,6 +264,12 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
 	LOAD_FP(c->v);
 	gic_load_core(c);
+	if (gh_have_tcr2) {
+		wr_pir_el1(c->pir_el1);
+		wr_pire0_el1(c->pire0_el1);
+		wr_tcr2_el1(c->tcr2_el1);
+		wr_sctlr2_el1(c->sctlr2_el1);
+	}
 	/*
 	 * Start the incoming guest with no stale translations.  The outgoing
 	 * guest's stage-1 entries share this core, and without distinct VMIDs
@@ -267,6 +301,10 @@ void gh_vcpu_switch(u64 *frame)
 	}
 	vcpu_save(cur, frame);
 	gh_vcpu_load(next, frame);
+	if (next == &gh_vc[GH_VC_SVC])
+		gh_sched_quantum_enter();
+	else
+		gh_sched_quantum_leave();
 	gh_vc_cur = (next == &gh_vc[GH_VC_SVC]) ? GH_VC_SVC : GH_VC_XNU;
 }
 
@@ -296,6 +334,145 @@ int gh_sched_service_booted(void)
  * it is ready the scheduler switches to XNU, which then owns core 0 and only
  * lends it to the service at doorbells.
  */
+static u64 gh_rd_cntpct(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static u64 gh_rd_cntfrq(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+/*
+ * The overcommit quantum.  The service must never hold core 0 so long that
+ * XNU's state drifts (a long slice resumes into a stack-guard fault, and it
+ * starves XNU's other cores).  Arm the EL2 physical timer (CNTHP) and route
+ * physical interrupts to EL2 while the service runs; the timer ends the slice
+ * and hands the core back to XNU.  The service's own interrupts still arrive
+ * (at EL2 now) and are forwarded as virtual IRQs, so it keeps working.  This
+ * is the guest-side analogue of a hypervisor time slice -- machine-independent,
+ * unlike a wall-clock delay.
+ */
+#define HCR_IMO         (1ull << 4)
+#define HCR_VI          (1ull << 7)
+#define GH_CNTHP_PPI    26u             /* EL2 physical timer (QEMU virt PPI) */
+int gh_quantum_ms = 5;                  /* 0 disables the quantum */
+
+static inline u32 icc_hppir1(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_0_c12_c12_2" : "=r"(v));
+	return (u32)v;
+}
+
+static inline u32 icc_iar1(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_0_c12_c12_0" : "=r"(v));
+	return (u32)v;
+}
+
+static inline void icc_eoir1(u32 v)
+{
+	__asm__ volatile("msr s3_0_c12_c12_1, %0" :: "r"((u64)v));
+}
+
+static void hcr_or(u64 bits)
+{
+	u64 h;
+	__asm__ volatile("mrs %0, hcr_el2" : "=r"(h));
+	h |= bits;
+	__asm__ volatile("msr hcr_el2, %0\n\tisb" :: "r"(h));
+}
+
+static void hcr_and(u64 bits)
+{
+	u64 h;
+	__asm__ volatile("mrs %0, hcr_el2" : "=r"(h));
+	h &= ~bits;
+	__asm__ volatile("msr hcr_el2, %0\n\tisb" :: "r"(h));
+}
+
+static void cntp_arm(u32 ms)
+{
+	u64 cval = gh_rd_cntpct() + (gh_rd_cntfrq() / 1000ull) * (u64)ms;
+
+	__asm__ volatile("msr cnthp_cval_el2, %0" :: "r"(cval));
+	__asm__ volatile("msr cnthp_ctl_el2, %0" :: "r"(1ull));   /* ENABLE */
+	__asm__ volatile("isb");
+}
+
+static void cntp_disarm(void)
+{
+	__asm__ volatile("msr cnthp_ctl_el2, xzr\n\tmsr cnthp_cval_el2, xzr\n\tisb");
+}
+
+/*
+ * Enter the service slice: make CNTHP (PPI 26) deliverable whatever the
+ * service's own masks are, open the CPU interface, route physical IRQs to EL2
+ * and arm the quantum.
+ */
+void gh_sched_quantum_enter(void)
+{
+	volatile u8 *rg = (volatile u8 *)(u64)GH_GICR0_BASE;
+	volatile u32 *g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+
+	rg[0x0400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
+	g32[0x0080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
+	g32[0x0100 / 4] = (1u << GH_CNTHP_PPI);		/* enable */
+	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
+	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
+	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+	hcr_or(HCR_IMO);
+	if (gh_quantum_ms > 0)
+		cntp_arm((u32)gh_quantum_ms);
+}
+
+/* Leave the service slice: stop the timer, take physical IRQs back to EL1. */
+void gh_sched_quantum_leave(void)
+{
+	cntp_disarm();
+	hcr_and(HCR_IMO | HCR_VI);
+}
+
+/*
+ * Lower-EL IRQ, taken at EL2 while the service runs with IMO=1.  CNTHP ends
+ * the slice (switch straight back to XNU); any other interrupt is the
+ * service's, so raise the virtual IRQ and let the guest take it.  Returns into
+ * whichever frame is current.
+ */
+u64 gh_el2_irq_c(u64 *frame)
+{
+	u32 intid = icc_hppir1();
+
+	if (intid == GH_CNTHP_PPI) {
+		icc_eoir1(icc_iar1());
+		cntp_disarm();
+		gh_sched_quantum_leave();
+		gh_switch_next = &gh_vc[GH_VC_XNU];
+		gh_vcpu_switch(frame);
+		return 1;
+	}
+	/*
+	 * An SGI is XNU signalling this core (its IPIs) while the service is
+	 * resident.  Consume it here: forwarding it would reach the wrong guest,
+	 * and handing the core back leaves XNU mid-signal.  XNU re-signals if it
+	 * still needs the core, and the timer will carry the service slice on.
+	 */
+	if (intid < 16u) {
+		icc_eoir1(icc_iar1());
+		return 0;
+	}
+	if (intid < 1020u)
+		hcr_or(HCR_VI);
+	return 0;
+}
+
 void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 {
 	struct gh_vcpu_ctx *x = &gh_vc[GH_VC_XNU];
@@ -329,6 +506,11 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	gh_svc_ready = gh_xnu_first ? 1 : 0;
 	gh_switch_next = 0;
 	gh_svc_wfis = 0;
+	{
+		u64 mmfr1;
+		__asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+		gh_have_tcr2 = ((mmfr1 >> 40) & 0xf) != 0;	/* FEAT_HCX */
+	}
 	/*
 	 * Trap only EL1 WFI (HCR_EL2.TWI): that is XNU's idle loop, the one
 	 * safe point to lend core 0 to the service.  Do NOT set TWE -- XNU's

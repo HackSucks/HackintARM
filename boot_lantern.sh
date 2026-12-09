@@ -44,6 +44,10 @@ SVC=${SVC:-1}
 # core 0, so the machine needs no extra vCPU and the service's device tree
 # names cpu@0.
 OCC=${OCC:-0}
+# HOST=0 disables lantern-host so the co-located service consumes Lantern's
+# mailbox itself (Slice B).  Must be decided before the service DTB is built,
+# because the service learns to consume from its kernel command line.
+HOST=${HOST:-1}
 # Falling back to an XNU-only boot when the service has not been built keeps a
 # plain macOS boot working; the service is the honest default once it exists.
 if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
@@ -146,7 +150,8 @@ if [ "${SVC}" = 1 ]; then
 		exit 1
 	fi
 	python3 "$ROOT/gatehouse/dt/build_service_dtb.py" --in "$DUMP" \
-		--out "$ROOT/build/run/service.dtb" --cpu "$SVC_CPU" >/dev/null
+		--out "$ROOT/build/run/service.dtb" --cpu "$SVC_CPU" \
+		--bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 rdinit=/init loglevel=7$([ "$HOST" = 0 ] && echo ' lantern_mailbox=1')" >/dev/null
 	mcopy -o -i "$ROOT/build/esp.img" "$SK" ::/gatehouse/service-kernel \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-kernel" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$SI" ::/gatehouse/service-initramfs \
@@ -174,10 +179,19 @@ rm -f "$SHM_FILE"
 truncate -s "$MEM" "$SHM_FILE"
 
 echo "Starting lantern-host (log: $LLOG)"
-export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
-QMP_SOCK="$QMP" $ROOT/lantern/host/lantern-host "$SHM_FILE" \
-	>"$LLOG" 2>&1 &
-LANTERN_PID=$!
+# HOST=0 leaves the Lantern mailbox to the co-located service (Slice B): the
+# service maps it via /dev/mem and drives the PVG itself, no host consumer.
+HOST=${HOST:-1}
+if [ "$HOST" = 1 ]; then
+	export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
+	QMP_SOCK="$QMP" $ROOT/lantern/host/lantern-host "$SHM_FILE" \
+		>"$LLOG" 2>&1 &
+	LANTERN_PID=$!
+else
+	echo "lantern-host disabled (HOST=0); the service consumes the mailbox"
+	: > "$LLOG"
+	LANTERN_PID=0
+fi
 
 sleep 2
 
