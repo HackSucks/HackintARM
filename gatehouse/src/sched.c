@@ -113,14 +113,14 @@ static void gic_save_core(struct gh_vcpu_ctx *c)
 	 * idle loop, so they are zero and need not be carried.
 	 */
 	c->gicr_ctlr = g[0x0000 / 4];
-	c->gicr_igroupr0 = g[0x0080 / 4];
-	c->gicr_isen0 = g[0x0100 / 4];
-	c->gicr_ispend0 = g[0x0200 / 4];
-	c->gicr_isact0 = g[0x0300 / 4];
+	c->gicr_igroupr0 = g[0x10080 / 4];
+	c->gicr_isen0 = g[0x10100 / 4];
+	c->gicr_ispend0 = g[0x10200 / 4];
+	c->gicr_isact0 = g[0x10300 / 4];
 	for (i = 0; i < 8; i++)
-		c->gicr_ipri[i] = g[(0x0400 + 4 * i) / 4];
-	c->gicr_icfgr[0] = g[0x0c00 / 4];
-	c->gicr_icfgr[1] = g[0x0c04 / 4];
+		c->gicr_ipri[i] = g[(0x10400 + 4 * i) / 4];
+	c->gicr_icfgr[0] = g[0x10c00 / 4];
+	c->gicr_icfgr[1] = g[0x10c04 / 4];
 	{
 		volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
 		c->gicd_ctlr = d[0x0000 / 4];
@@ -153,17 +153,17 @@ static void gic_load_core(struct gh_vcpu_ctx *c)
 	LOAD(icc_pmr, "s3_0_c4_c6_0");
 	LOAD(icc_bpr1, "s3_0_c12_c12_3");
 	LOAD(icc_ctlr, "s3_0_c12_c12_4");
-	g[0x0080 / 4] = (u32)c->gicr_igroupr0;
+	g[0x10080 / 4] = (u32)c->gicr_igroupr0;
 	for (i = 0; i < 8; i++)
-		g[(0x0400 + 4 * i) / 4] = (u32)c->gicr_ipri[i];
-	g[0x0c00 / 4] = (u32)c->gicr_icfgr[0];
-	g[0x0c04 / 4] = (u32)c->gicr_icfgr[1];
-	g[0x0100 / 4] = (u32)c->gicr_isen0;
-	g[0x0180 / 4] = ~(u32)c->gicr_isen0;
-	g[0x0200 / 4] = (u32)c->gicr_ispend0;
-	g[0x0280 / 4] = ~(u32)c->gicr_ispend0;
-	g[0x0300 / 4] = (u32)c->gicr_isact0;
-	g[0x0380 / 4] = ~(u32)c->gicr_isact0;
+		g[(0x10400 + 4 * i) / 4] = (u32)c->gicr_ipri[i];
+	g[0x10c00 / 4] = (u32)c->gicr_icfgr[0];
+	g[0x10c04 / 4] = (u32)c->gicr_icfgr[1];
+	g[0x10100 / 4] = (u32)c->gicr_isen0;
+	g[0x10180 / 4] = ~(u32)c->gicr_isen0;
+	g[0x10200 / 4] = (u32)c->gicr_ispend0;
+	g[0x10280 / 4] = ~(u32)c->gicr_ispend0;
+	g[0x10300 / 4] = (u32)c->gicr_isact0;
+	g[0x10380 / 4] = ~(u32)c->gicr_isact0;
 	g[0x0000 / 4] = (u32)c->gicr_ctlr;
 	__asm__ volatile("dsb sy" ::: "memory");
 	{
@@ -528,9 +528,9 @@ void gh_quantum_rearm(void)
 		return;
 	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
 	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
-	rg[0x0400 + GH_CNTHP_PPI] = 0;
-	g32[0x0080 / 4] |= (1u << GH_CNTHP_PPI);
-	g32[0x0100 / 4] = (1u << GH_CNTHP_PPI);
+	rg[0x10400 + GH_CNTHP_PPI] = 0;
+	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);
+	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);
 	/*
 	 * If the timer already passed (its pending may have been cleared along
 	 * with the enable), re-arm it so this guest's slice ends soon.
@@ -551,9 +551,9 @@ void gh_sched_quantum_enter(void)
 	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
 	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
 
-	rg[0x0400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
-	g32[0x0080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
-	g32[0x0100 / 4] = (1u << GH_CNTHP_PPI);		/* enable */
+	rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
+	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
+	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);	/* enable PPI 26 */
 	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
 	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 	__asm__ volatile("dsb sy\n\tisb" ::: "memory");

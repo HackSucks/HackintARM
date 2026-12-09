@@ -1622,10 +1622,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				case 8: *(volatile u64 *)(gr + off) = value; break;
 				default: break;
 				}
-				((volatile u32 *)gr)[0x0080 / 4] |=
+				((volatile u32 *)gr)[0x10080 / 4] |=
 				    (1u << GH_CNTHP_PPI);
-				gr[0x0400 + GH_CNTHP_PPI] = 0;
-				((volatile u32 *)gr)[0x0100 / 4] =
+				gr[0x10400 + GH_CNTHP_PPI] = 0;
+				((volatile u32 *)gr)[0x10100 / 4] =
 				    (1u << GH_CNTHP_PPI);
 			} else {
 				u64 v = 0;
