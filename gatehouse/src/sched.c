@@ -361,7 +361,7 @@ static u64 gh_rd_cntfrq(void)
 #define HCR_IMO         (1ull << 4)
 #define HCR_VI          (1ull << 7)
 #define GH_CNTHP_PPI    26u             /* EL2 physical timer (QEMU virt PPI) */
-int gh_quantum_ms = 0;                  /* 0 disables the quantum (IMO stays 0) */
+int gh_quantum_ms = 5;                  /* bounded service slice; 0 disables */
 
 static inline u32 icc_hppir1(void)
 {
@@ -380,6 +380,52 @@ static inline u32 icc_iar1(void)
 static inline void icc_eoir1(u32 v)
 {
 	__asm__ volatile("msr s3_0_c12_c12_1, %0" :: "r"((u64)v));
+}
+
+/*
+ * GICv3 virtual CPU interface.  With ICH_HCR_EL2.En=1 the guest's EL1 ICC_*
+ * accesses are backed by ICH_VMCR_EL2 and the ICH_LR<n> list registers, so a
+ * physical interrupt is moved into an LR and the guest's own EOI deactivates
+ * it (HW bit).  That is what lets a level-triggered interrupt wait for the
+ * guest to unmask without re-firing at EL2 -- HCR_EL2.VI alone cannot.
+ */
+static inline void ich_set_hcr(u64 v)
+{
+	__asm__ volatile("msr s3_4_c12_c11_0, %0" :: "r"(v));
+}
+
+static inline void ich_set_vmcr(u64 v)
+{
+	__asm__ volatile("msr s3_4_c12_c11_7, %0" :: "r"(v));
+}
+
+static inline u64 ich_elrsr(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_4_c12_c11_5" : "=r"(v));
+	return v;
+}
+
+static void ich_set_lr(int n, u64 v)
+{
+	switch (n) {
+	case 0:  __asm__ volatile("msr s3_4_c12_c12_0, %0" :: "r"(v)); break;
+	case 1:  __asm__ volatile("msr s3_4_c12_c12_1, %0" :: "r"(v)); break;
+	case 2:  __asm__ volatile("msr s3_4_c12_c12_2, %0" :: "r"(v)); break;
+	case 3:  __asm__ volatile("msr s3_4_c12_c12_3, %0" :: "r"(v)); break;
+	case 4:  __asm__ volatile("msr s3_4_c12_c12_4, %0" :: "r"(v)); break;
+	case 5:  __asm__ volatile("msr s3_4_c12_c12_5, %0" :: "r"(v)); break;
+	case 6:  __asm__ volatile("msr s3_4_c12_c12_6, %0" :: "r"(v)); break;
+	case 7:  __asm__ volatile("msr s3_4_c12_c12_7, %0" :: "r"(v)); break;
+	case 8:  __asm__ volatile("msr s3_4_c12_c13_0, %0" :: "r"(v)); break;
+	case 9:  __asm__ volatile("msr s3_4_c12_c13_1, %0" :: "r"(v)); break;
+	case 10: __asm__ volatile("msr s3_4_c12_c13_2, %0" :: "r"(v)); break;
+	case 11: __asm__ volatile("msr s3_4_c12_c13_3, %0" :: "r"(v)); break;
+	case 12: __asm__ volatile("msr s3_4_c12_c13_4, %0" :: "r"(v)); break;
+	case 13: __asm__ volatile("msr s3_4_c12_c13_5, %0" :: "r"(v)); break;
+	case 14: __asm__ volatile("msr s3_4_c12_c13_6, %0" :: "r"(v)); break;
+	case 15: __asm__ volatile("msr s3_4_c12_c13_7, %0" :: "r"(v)); break;
+	}
 }
 
 static void hcr_or(u64 bits)
@@ -433,6 +479,14 @@ void gh_sched_quantum_enter(void)
 	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
 	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+	/*
+	 * Enable the virtual CPU interface: VPMR allows all priorities, groups
+	 * 0/1 enabled, acknowledge-on-EOI mode so the guest's ICV_EOIR
+	 * deactivates the LR and (HW bit) the physical interrupt.
+	 */
+	ich_set_vmcr((0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0));
+	ich_set_hcr(1ull);		/* En */
+	__asm__ volatile("isb");
 	hcr_or(HCR_IMO);
 	if (gh_quantum_ms > 0)
 		cntp_arm((u32)gh_quantum_ms);
@@ -443,8 +497,10 @@ void gh_sched_quantum_leave(void)
 {
 	if (gh_quantum_ms <= 0)
 		return;
+	ich_set_hcr(0);			/* restore the guest's physical ICC_* */
 	cntp_disarm();
 	hcr_and(HCR_IMO | HCR_VI);
+	__asm__ volatile("isb");
 }
 
 /*
@@ -460,23 +516,49 @@ u64 gh_el2_irq_c(u64 *frame)
 	if (intid == GH_CNTHP_PPI) {
 		icc_eoir1(icc_iar1());
 		cntp_disarm();
+	}
+	/*
+	 * The quantum expired, or XNU is signalling this core (an SGI -- its
+	 * IPIs go to core 0).  Hand the core straight back to XNU either way:
+	 * the SGI is left pending (not acknowledged) so XNU takes it on resume,
+	 * which its SMP rendezvous depends on.
+	 */
+	if (intid == GH_CNTHP_PPI || intid < 16u) {
 		gh_sched_quantum_leave();
 		gh_switch_next = &gh_vc[GH_VC_XNU];
 		gh_vcpu_switch(frame);
 		return 1;
 	}
-	/*
-	 * An SGI is XNU signalling this core (its IPIs) while the service is
-	 * resident.  Consume it here: forwarding it would reach the wrong guest,
-	 * and handing the core back leaves XNU mid-signal.  XNU re-signals if it
-	 * still needs the core, and the timer will carry the service slice on.
-	 */
-	if (intid < 16u) {
-		icc_eoir1(icc_iar1());
-		return 0;
+	if (intid < 1020u) {
+		/*
+		 * The service's own interrupt: move the physical interrupt into a
+		 * list register.  The virtual CPU interface asserts it for the
+		 * guest only when its priority mask allows, the physical line stays
+		 * held (so it does not re-fire at EL2), and the guest's EOI
+		 * deactivates it through the HW bit.
+		 */
+		u64 elrsr = ich_elrsr();
+		u32 p = icc_iar1();
+		int n;
+
+		if (p >= 1020u)
+			return 0;
+		for (n = 0; n < 16 && !(elrsr & (1ull << n)); n++)
+			;
+		if (n < 16) {
+			volatile u8 *g = (volatile u8 *)(u64)(p >= 32u ?
+			    gh_gicd_base() : GH_GICR0_BASE);
+			u64 prio = g[0x400 + p] & 0xffu;
+
+			/* state=pending, HW, group 1, physical == virtual INTID */
+			ich_set_lr(n, (u64)p | ((u64)p << 32) |
+			    (prio << 48) | (1ull << 60) | (1ull << 61) |
+			    (1ull << 62));
+			__asm__ volatile("isb");
+		} else {
+			icc_eoir1(p);	/* no free list register */
+		}
 	}
-	if (intid < 1020u)
-		hcr_or(HCR_VI);
 	return 0;
 }
 
