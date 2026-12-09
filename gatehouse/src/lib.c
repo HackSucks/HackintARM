@@ -1599,6 +1599,52 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			return elr + 4;
 		}
 
+		/*
+		 * Core 0's GIC redistributor is trapped (absent from stage 2)
+		 * so the guest's GIC init cannot disable EL2's preempt PPI.
+		 * Pass the access through to the real redistributor, then force
+		 * that PPI back on (group 1, priority 0) after any write.
+		 */
+		if (gh_overcommit && ipa >= GH_GICR0_BASE &&
+		    ipa < GH_GICR0_BASE + GH_GICR_SIZE) {
+			volatile u8 *gr = (volatile u8 *)(u64)GH_GICR0_BASE;
+			u32 off = (u32)(ipa - GH_GICR0_BASE);
+
+			if (is_write) {
+				u64 value = (srt == 31) ? 0 : regs[srt];
+
+				switch (size) {
+				case 1: gr[off] = (u8)value; break;
+				case 2: *(volatile u16 *)(gr + off) =
+					    (u16)value; break;
+				case 4: *(volatile u32 *)(gr + off) =
+					    (u32)value; break;
+				case 8: *(volatile u64 *)(gr + off) = value; break;
+				default: break;
+				}
+				((volatile u32 *)gr)[0x0080 / 4] |=
+				    (1u << GH_CNTHP_PPI);
+				gr[0x0400 + GH_CNTHP_PPI] = 0;
+				((volatile u32 *)gr)[0x0100 / 4] =
+				    (1u << GH_CNTHP_PPI);
+			} else {
+				u64 v = 0;
+
+				switch (size) {
+				case 1: v = gr[off]; break;
+				case 2: v = *(volatile u16 *)(gr + off); break;
+				case 4: v = *(volatile u32 *)(gr + off); break;
+				case 8: v = *(volatile u64 *)(gr + off); break;
+				default: break;
+				}
+				if (!(iss & (1u << 15)))	/* SF */
+					v &= 0xffffffffull;
+				if (srt != 31)
+					regs[srt] = v;
+			}
+			return elr + 4;
+		}
+
 		if ((iss & (1u << 24)) && gh_lantern_owns(ipa)) {
 			gh_lantern_need_yield = 0;
 			if (is_write) {

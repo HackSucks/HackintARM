@@ -379,7 +379,6 @@ static u64 gh_rd_cntfrq(void)
  */
 #define HCR_IMO         (1ull << 4)
 #define HCR_VI          (1ull << 7)
-#define GH_CNTHP_PPI    26u             /* EL2 physical timer (QEMU virt PPI) */
 int gh_quantum_ms = 5;                  /* bounded service slice; 0 disables */
 
 static inline u32 icc_hppir1(void)

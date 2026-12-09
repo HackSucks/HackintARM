@@ -116,6 +116,11 @@ void gh_stage2_init(void);
  * The overcommit scheduler only time-shares core 0, so this is the one whose
  * per-core state has to move with the resident guest. */
 #define GH_GICR0_BASE           0x080a0000ull
+/* One core's redistributor frame.  Core 0's is trapped to Trestle so a guest's
+ * GIC init cannot disable the EL2 preempt PPI. */
+#define GH_GICR_SIZE            0x00020000ull
+/* The EL2 physical timer's PPI (QEMU virt), the overcommit preempt source. */
+#define GH_CNTHP_PPI            26u
 #define GH_LANTERN_IRQ_GFX      0x31u
 
 /*
