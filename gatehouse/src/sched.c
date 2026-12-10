@@ -164,10 +164,16 @@ static void gic_load_core(struct gh_vcpu_ctx *c)
 	g[0x10c04 / 4] = (u32)c->gicr_icfgr[1];
 	g[0x10100 / 4] = (u32)c->gicr_isen0;
 	g[0x10180 / 4] = ~(u32)c->gicr_isen0;
-	g[0x10200 / 4] = (u32)c->gicr_ispend0;
-	g[0x10280 / 4] = ~(u32)c->gicr_ispend0;
-	g[0x10300 / 4] = (u32)c->gicr_isact0;
-	g[0x10380 / 4] = ~(u32)c->gicr_isact0;
+	/*
+	 * Do NOT rewrite ISPENDR0/ISACTIVER0 from the snapshot.  Pending and
+	 * active are live distributor state, not guest configuration.  Forcing
+	 * them back to the snapshot discards every SGI/IPI and PPI that arrived
+	 * while the other guest held core 0 -- e.g. an XNU IPI from a secondary
+	 * core, or the very device interrupt that would wake XNU's idle WFI
+	 * (which is exactly when a cooperative switch happens).  Re-enabling the
+	 * guest's lines above is enough: a latched interrupt fires once the
+	 * incoming guest's enable masks are in place again.
+	 */
 	g[0x0000 / 4] = (u32)c->gicr_ctlr;
 	__asm__ volatile("dsb sy" ::: "memory");
 	{
@@ -176,10 +182,16 @@ static void gic_load_core(struct gh_vcpu_ctx *c)
 			d[(0x0080 + 4 * i) / 4] = c->gicd_igroupr[i];
 			d[(0x0100 + 4 * i) / 4] = c->gicd_isen[i];
 			d[(0x0180 + 4 * i) / 4] = ~c->gicd_isen[i];
-			d[(0x0200 + 4 * i) / 4] = c->gicd_ispend[i];
-			d[(0x0280 + 4 * i) / 4] = ~c->gicd_ispend[i];
-			d[(0x0300 + 4 * i) / 4] = c->gicd_isact[i];
-			d[(0x0380 + 4 * i) / 4] = ~c->gicd_isact[i];
+			/*
+			 * Same rule for the shared distributor.  Pending and
+			 * active SPIs belong to the hardware, not to one guest:
+			 * an SPI may be active on a secondary core right now,
+			 * and writing XNU's snapshot (active bits zero at a
+			 * WFI switch point) would deactivate it, while a pending
+			 * SPI latched during the slice would be dropped.  Only
+			 * the configuration (group, enable, priority, trigger)
+			 * is per guest and gets restored.
+			 */
 		}
 		for (i = 0; i < 64; i++)
 			d[(0x0400 + 4 * i) / 4] = c->gicd_ipri[i];
@@ -329,6 +341,7 @@ void gh_vcpu_switch(u64 *frame)
 	if (!gh_switch_next)
 		return;
 	static int dbg;
+	static u64 switches;
 	next = gh_switch_next;
 	gh_switch_next = 0;
 	cur = &gh_vc[gh_vc_cur];
@@ -339,6 +352,13 @@ void gh_vcpu_switch(u64 *frame)
 		gh_loghex("sched:   core     ", mpidr & 0xffull);
 		gh_loghex("sched:   resume   ", next->elr);
 	}
+	/*
+	 * Rate telemetry.  The cooperative model can degenerate into a tight
+	 * XNU-idle -> service-park -> XNU ping-pong; a total count makes that
+	 * measured instead of guessed (the first-24 trace above cannot).
+	 */
+	if ((++switches & 0xfffffull) == 0)
+		gh_loghex("sched: switches   ", switches);
 	vcpu_save(cur, frame);
 	gh_vcpu_load(next, frame);
 	gh_sched_quantum_enter();

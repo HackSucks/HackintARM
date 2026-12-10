@@ -331,8 +331,17 @@ void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc);
 int gh_lantern_mailbox_init(u64 phys);
 /* Set by a Lantern MMIO access that needs the co-located service to run
  * before it can complete; the trap handler then lends core 0 to the service
- * and re-executes the access (the doorbell). */
-extern int gh_lantern_need_yield;
+ * and re-executes the access (the doorbell).  Per core: a secondary core
+ * ringing the doorbell must not suppress core 0's own completed read (or make
+ * it re-execute a read with device side effects). */
+extern int gh_lantern_need_yield[GH_MAX_CPUS];
+static inline unsigned gh_core_index(void)
+{
+	u64 mpidr;
+
+	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+	return (unsigned)(mpidr & (GH_MAX_CPUS - 1));
+}
 void gh_lantern_deliver_irqs(void);
 
 /*

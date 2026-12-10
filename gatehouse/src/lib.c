@@ -1607,7 +1607,9 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 */
 
 		if ((iss & (1u << 24)) && gh_lantern_owns(ipa)) {
-			gh_lantern_need_yield = 0;
+			unsigned core = gh_core_index();
+
+			gh_lantern_need_yield[core] = 0;
 			if (is_write) {
 				u64 value = (srt == 31) ? 0 : regs[srt];
 
@@ -1629,7 +1631,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				 * the fault address from the shadow, not the
 				 * real base.
 				 */
-				if (!gh_lantern_need_yield) {
+				if (!gh_lantern_need_yield[core]) {
 					if (!(iss & (1u << 15)))	/* SF */
 						value &= 0xffffffffull;
 					if (iss & (1u << 21)) {	/* SSE */
@@ -1643,7 +1645,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 						regs[srt] = value;
 				}
 			}
-			if (gh_lantern_need_yield) {
+			if (gh_lantern_need_yield[core]) {
 				/*
 				 * Doorbell: only the co-located service can
 				 * answer, so lend it core 0 and re-execute this

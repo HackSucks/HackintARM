@@ -95,7 +95,7 @@ u64 gh_gicd_base(void)
 	return lantern_gicd;
 }
 
-int gh_lantern_need_yield;
+int gh_lantern_need_yield[GH_MAX_CPUS];
 
 int gh_lantern_owns(u64 ipa)
 {
@@ -474,19 +474,19 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 
 			if (!__atomic_compare_exchange_n(&owner, &expect, me,
 			    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				gh_lantern_need_yield = 1;	/* lost the race */
+				gh_lantern_need_yield[gh_core_index()] = 1;	/* lost the race */
 				return -1;
 			}
 			o = me;
 		}
 		if (o != me) {
 			/* Another core owns the slot: wait for it. */
-			gh_lantern_need_yield = 1;
+			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
 		if (!mailbox->host_ready) {
 			__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
-			gh_lantern_need_yield = 1;
+			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
 		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
@@ -499,12 +499,12 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			__asm__ volatile("dmb sy" ::: "memory");
 			__atomic_store_n(&mailbox->state, LANTERN_REQ_READY,
 			    __ATOMIC_RELEASE);
-			gh_lantern_need_yield = 1;
+			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
 		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) !=
 		    LANTERN_REQ_DONE) {
-			gh_lantern_need_yield = 1;
+			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
 		__asm__ volatile("dmb sy" ::: "memory");
