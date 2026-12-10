@@ -88,6 +88,12 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	rm -rf $(OUT)/rootfs
 	mkdir -p $(OUT)/rootfs/dev $(OUT)/rootfs/proc $(OUT)/rootfs/sys
 	cp $(OUT)/init $(OUT)/rootfs/init
+	# The guest's persisted keystore blob (produced by a host-mode boot into
+	# build/xart.state): the service seeds the xART window with it so the
+	# root volume can unlock without a host.
+	if [ -s "$(BUILD)/xart.state" ]; then \
+	  cp "$(BUILD)/xart.state" "$(OUT)/rootfs/xart.state"; \
+	fi
 	# The musl loader + the Vulkan loader/ICD the reims backend dlopens (the
 	# lavapipe closure for qemu-virt, from service/fetch-lavapipe.sh).
 	if [ -d "$(BUILD)/lavapipe-root" ]; then \

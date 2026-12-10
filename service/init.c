@@ -458,6 +458,9 @@ struct lantern_irq_ctx {
 	uint32_t device;
 };
 
+static unsigned long g_reqs, g_irqs;
+static unsigned long long now_ns(void);
+
 static void
 lantern_raise_irq(void *ctx, uint32_t vector)
 {
@@ -466,6 +469,10 @@ lantern_raise_irq(void *ctx, uint32_t vector)
 	(void)vector;
 	if (!g_mailbox)
 		return;
+	g_irqs++;
+	if (g_irqs <= 12 || (g_irqs & 0xff) == 0)
+		fprintf(stderr, "lantern: raise_irq #%lu dev=%u\n", g_irqs,
+		    irq->device);
 	__atomic_fetch_or(&g_mailbox->irq_pending,
 	    irq->device == LANTERN_DEVICE_IOSFC ? LANTERN_IRQ_IOSFC :
 	    LANTERN_IRQ_GFX, __ATOMIC_RELEASE);
@@ -494,10 +501,83 @@ chosen_u64(const char *name, uint64_t *out)
 	return 0;
 }
 
+/* ---- xART keystore seed (the co-located host's role, docs/bringup.md) ---- */
+/*
+ * Gatehouse stamps a reserved window with XART_MAGIC and services the guest's
+ * EAN entry points against it; partition 1 ("xrtP") must carry the guest's
+ * persisted keystore blob or the root volume cannot unlock.  The host adapter
+ * seeds that partition from a sidecar file and writes it back when the guest
+ * marks it dirty; the co-located service does the same here, so no host is
+ * needed.  On QEMU the durable medium is a file; on metal it is the target's
+ * block device.
+ */
+#define LXART_MAGIC     0x3130545354524158ull   /* "XARTST01" */
+#define LXART_DIRTY_OFF 0x08u
+#define LXART_LEN1_OFF  0x18u
+#define LXART_PART_MAX  0x23000u
+#define LXART_DATA1_OFF (0x20u + LXART_PART_MAX)
+
+static volatile uint8_t *g_xart;
+static const char *g_xart_seed_path = "/xart.state";   /* baked, read-only */
+static const char *g_xart_save_path = "/tmp/xart.state"; /* writable backing */
+
+static volatile uint8_t *xart_find(void *ram, uint64_t bytes)
+{
+	uint64_t off;
+
+	for (off = 0; off + 0x1000u <= bytes; off += 0x1000u) {
+		if (*(volatile uint64_t *)((uint8_t *)ram + off) ==
+		    LXART_MAGIC)
+			return (volatile uint8_t *)((uint8_t *)ram + off);
+	}
+	return NULL;
+}
+
+static void xart_seed(volatile uint8_t *w)
+{
+	int fd = open(g_xart_seed_path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0) {
+		fprintf(stderr, "lantern: xART: no seed (fresh keystore)\n");
+		return;
+	}
+	n = read(fd, (void *)(w + LXART_DATA1_OFF), LXART_PART_MAX);
+	close(fd);
+	if (n <= 0)
+		return;
+	*(volatile uint64_t *)(w + LXART_LEN1_OFF) = (uint64_t)n;
+	*(volatile uint64_t *)(w + LXART_DIRTY_OFF) = 0;
+	fprintf(stderr, "lantern: xART seed loaded %zd bytes\n", n);
+}
+
+static void xart_persist(volatile uint8_t *w)
+{
+	uint64_t len;
+	int fd;
+
+	if (!*(volatile uint64_t *)(w + LXART_DIRTY_OFF))
+		return;
+	len = *(volatile uint64_t *)(w + LXART_LEN1_OFF);
+	if (len > LXART_PART_MAX)
+		len = LXART_PART_MAX;
+	fd = open(g_xart_save_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+	    0600);
+	if (fd >= 0) {
+		ssize_t wr = write(fd, (void *)(w + LXART_DATA1_OFF),
+		    (size_t)len);
+
+		close(fd);
+		fprintf(stderr, "lantern: xART seed saved %llu bytes (%zd) to %s\n",
+		    (unsigned long long)len, wr, g_xart_save_path);
+	}
+	*(volatile uint64_t *)(w + LXART_DIRTY_OFF) = 0;
+}
+
 static int
 lantern_consumer_run(void)
 {
-	uint64_t mb_pa = 0, ram_base = 0, ram_size = 0;
+	uint64_t mb_pa = 0, ram_base = 0, ram_size = 0, ram_top = 0;
 	RvgIOSurfaceDevice *iosfc = NULL;
 	RvgDevice *gfx = NULL;
 	RvgDisplay *disp = NULL;
@@ -542,35 +622,56 @@ lantern_consumer_run(void)
 		perror("lantern: open /dev/mem");
 		return -1;
 	}
-	ram = mmap(NULL, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-	    memfd, (off_t)ram_base);
+	/*
+	 * Mirror the host's geometry exactly: map the whole machine RAM from
+	 * physical 0, and give reims the range with physical_address 0 and
+	 * host_address at physical 0.  The host maps its RAM file from offset 0
+	 * and reims resolves a guest address g as host_address + g; mapping only
+	 * the mailbox's managed window (from offset ram_base, physical_address
+	 * ram_base) placed every reims access `ram_base` bytes high, writing its
+	 * GPU memory into XNU's RAM and corrupting the root disk's virtio
+	 * queues, so the boot device never appeared.
+	 */
+	if (ram_base + ram_size < ram_base) {
+		fprintf(stderr, "lantern: RAM window overflows\n");
+		return -1;
+	}
+	ram_top = ram_base + ram_size;
+	ram = mmap(NULL, (size_t)ram_top, PROT_READ | PROT_WRITE, MAP_SHARED,
+	    memfd, 0);
 	if (ram == MAP_FAILED) {
 		perror("lantern: mmap guest RAM");
 		return -1;
 	}
-	if (mb_pa < ram_base || mb_pa >= ram_base + ram_size) {
+	if (mb_pa >= ram_top) {
 		fprintf(stderr, "lantern: mailbox outside RAM\n");
 		return -1;
 	}
 	g_mailbox = (volatile struct lantern_mailbox *)
-	    ((uint8_t *)ram + (mb_pa - ram_base));
+	    ((uint8_t *)ram + mb_pa);
 	if (g_mailbox->magic != LANTERN_MAILBOX_MAGIC) {
 		fprintf(stderr, "lantern: bad magic 0x%llx\n",
 		    (unsigned long long)g_mailbox->magic);
 		return -1;
 	}
 
-	range = (RvgMemoryRange){ ram_base, ram_size, ram };
+	/* The xART window carries the guest's keystore; seed partition 1 before
+	 * the guest reads it (as the host adapter did), then persist on dirty
+	 * below. */
+	g_xart = xart_find(ram, ram_top);
+	if (g_xart)
+		xart_seed(g_xart);
+	else
+		fprintf(stderr, "lantern: xART: no window found\n");
+
+	range = (RvgMemoryRange){ 0, ram_top, ram };
 	map = (RvgMemoryMap){ &range, 1 };
 	/*
-	 * The range's bytes are the guest's physical RAM, reached through
-	 * /dev/mem: byte `offset` of that "file" is physical address `offset`,
-	 * so the range at ram_base is file offset ram_base.  Pass the /dev/mem
-	 * fd and that offset so reims can build its views of guest pages (it
-	 * maps the fd with MAP_SHARED at the offset); the Lantern fork treats
-	 * a character device's st_size as meaningless rather than refusing it.
+	 * physical_address 0 and file offset 0: the mapping starts at physical
+	 * 0, exactly as the host's RAM-file mapping does, so reims resolves a
+	 * guest address to the right host byte.
 	 */
-	rfile = (RvgMemoryRangeFile){ memfd, 0, ram_base };
+	rfile = (RvgMemoryRangeFile){ memfd, 0, 0 };
 
 	ios_cb.struct_size = sizeof(ios_cb);
 	ios_cb.ctx = &ios_irq;
@@ -648,6 +749,15 @@ lantern_consumer_run(void)
 			uint64_t off = g_mailbox->offset;
 			uint64_t result = 0;
 			uint32_t dev = g_mailbox->device;
+			unsigned long long t0 = now_ns();
+
+			g_reqs++;
+			if (g_reqs <= 40)
+				fprintf(stderr,
+				    "lantern: req #%lu dev=%u wr=%u off=0x%llx val=0x%llx\n",
+				    g_reqs, dev, g_mailbox->write,
+				    (unsigned long long)off,
+				    (unsigned long long)value);
 
 			if (dev == LANTERN_DEVICE_GFX) {
 				if (g_mailbox->write)
@@ -664,12 +774,19 @@ lantern_consumer_run(void)
 					    rvg_iosurface_device_mmio_read(iosfc,
 					    off);
 			}
+			if (g_reqs <= 40)
+				fprintf(stderr,
+				    "lantern: req #%lu done in %lluns res=0x%llx\n",
+				    g_reqs, now_ns() - t0,
+				    (unsigned long long)result);
 			g_mailbox->result = result;
 			__atomic_store_n(&g_mailbox->state, LANTERN_REQ_DONE,
 			    __ATOMIC_RELEASE);
 		} else {
 			struct timespec ts = { 0, 200000 };
 
+			if (g_xart)
+				xart_persist(g_xart);
 			nanosleep(&ts, NULL);
 		}
 	}
