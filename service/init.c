@@ -521,11 +521,17 @@ static volatile uint8_t *g_xart;
 static const char *g_xart_seed_path = "/xart.state";   /* baked, read-only */
 static const char *g_xart_save_path = "/tmp/xart.state"; /* writable backing */
 
-static volatile uint8_t *xart_find(void *ram, uint64_t bytes)
+static volatile uint8_t *xart_find(void *ram, uint64_t base, uint64_t bytes)
 {
 	uint64_t off;
 
-	for (off = 0; off + 0x1000u <= bytes; off += 0x1000u) {
+	/*
+	 * Scan the guest's DRAM window only.  Physical addresses below `base`
+	 * are device/MMIO space, not RAM: on QEMU `virt` (the service shelf) an
+	 * unimplemented hole there faults a /dev/mem mapping with SIGBUS, and
+	 * even on the Apple machine nothing but DRAM can hold the window.
+	 */
+	for (off = base; off + 0x1000u <= bytes; off += 0x1000u) {
 		if (*(volatile uint64_t *)((uint8_t *)ram + off) ==
 		    LXART_MAGIC)
 			return (volatile uint8_t *)((uint8_t *)ram + off);
@@ -658,7 +664,7 @@ lantern_consumer_run(void)
 	/* The xART window carries the guest's keystore; seed partition 1 before
 	 * the guest reads it (as the host adapter did), then persist on dirty
 	 * below. */
-	g_xart = xart_find(ram, ram_top);
+	g_xart = xart_find(ram, ram_base, ram_top);
 	if (g_xart)
 		xart_seed(g_xart);
 	else
