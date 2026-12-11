@@ -295,6 +295,15 @@ esac
 if [ "${SVC}" = 1 ]; then
 	SVC_ARGS=(-global virtio-mmio.force-legacy=false
 	          -device "virtio-gpu-device,xres=1280,yres=720")
+	# Durable xART keystore backing: a small raw image on virtio-mmio that
+	# the service reads and rewrites (header + partition-1 blob, no
+	# filesystem).  It must live on a real disk, not tmpfs, or a reboot
+	# loses the seed and the root volume cannot unlock.
+	XART_DEV=${XART_DEV:-$ROOT/build/xart.img}
+	mkdir -p "$(dirname "$XART_DEV")"
+	[ -s "$XART_DEV" ] || truncate -s 256K "$XART_DEV"
+	SVC_ARGS+=(-drive "if=none,id=xartdev,format=raw,file=$XART_DEV"
+	           -device "virtio-blk-device,drive=xartdev")
 else
 	SVC_ARGS=()
 fi

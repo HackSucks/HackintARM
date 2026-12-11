@@ -508,18 +508,24 @@ chosen_u64(const char *name, uint64_t *out)
  * persisted keystore blob or the root volume cannot unlock.  The host adapter
  * seeds that partition from a sidecar file and writes it back when the guest
  * marks it dirty; the co-located service does the same here, so no host is
- * needed.  On QEMU the durable medium is a file; on metal it is the target's
- * block device.
+ * needed.  The durable medium is a virtio-blk device (raw, no filesystem):
+ * a header plus the partition-1 blob.  Writing it to the initramfs' tmpfs
+ * would lose the seed on reboot and the volume could not unlock again.
  */
 #define LXART_MAGIC     0x3130545354524158ull   /* "XARTST01" */
 #define LXART_DIRTY_OFF 0x08u
 #define LXART_LEN1_OFF  0x18u
 #define LXART_PART_MAX  0x23000u
 #define LXART_DATA1_OFF (0x20u + LXART_PART_MAX)
+/* On-disk layout of the durable device: magic, length, then the blob. */
+#define LXART_DEV_MAGIC_OFF 0u
+#define LXART_DEV_LEN_OFF   8u
+#define LXART_DEV_DATA_OFF  16u
 
 static volatile uint8_t *g_xart;
 static const char *g_xart_seed_path = "/xart.state";   /* baked, read-only */
-static const char *g_xart_save_path = "/tmp/xart.state"; /* writable backing */
+static const char *g_xart_dev_path = "/dev/vda";       /* durable backing */
+static int g_xart_dev = -1;
 
 static volatile uint8_t *xart_find(void *ram, uint64_t base, uint64_t bytes)
 {
@@ -541,9 +547,37 @@ static volatile uint8_t *xart_find(void *ram, uint64_t base, uint64_t bytes)
 
 static void xart_seed(volatile uint8_t *w)
 {
-	int fd = open(g_xart_seed_path, O_RDONLY | O_CLOEXEC);
+	int fd;
 	ssize_t n;
 
+	/*
+	 * Durable device first.  An empty or foreign image (fresh boot) has no
+	 * magic, so it falls through to the blob baked into the initramfs.
+	 */
+	if (g_xart_dev >= 0) {
+		uint64_t hdr[2];
+
+		n = pread(g_xart_dev, hdr, sizeof(hdr), LXART_DEV_MAGIC_OFF);
+		if (n == (ssize_t)sizeof(hdr) && hdr[0] == LXART_MAGIC &&
+		    hdr[1] > 0 && hdr[1] <= LXART_PART_MAX) {
+			n = pread(g_xart_dev, (void *)(w + LXART_DATA1_OFF),
+			    (size_t)hdr[1], LXART_DEV_DATA_OFF);
+			if (n == (ssize_t)hdr[1]) {
+				*(volatile uint64_t *)(w + LXART_LEN1_OFF) = hdr[1];
+				*(volatile uint64_t *)(w + LXART_DIRTY_OFF) = 0;
+				fprintf(stderr, "lantern: xART seed loaded %llu "
+				    "bytes from %s\n",
+				    (unsigned long long)hdr[1], g_xart_dev_path);
+				return;
+			}
+			fprintf(stderr, "lantern: xART: short read from %s\n",
+			    g_xart_dev_path);
+		} else {
+			fprintf(stderr, "lantern: xART: no seed on %s (fresh)\n",
+			    g_xart_dev_path);
+		}
+	}
+	fd = open(g_xart_seed_path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "lantern: xART: no seed (fresh keystore)\n");
 		return;
@@ -559,25 +593,46 @@ static void xart_seed(volatile uint8_t *w)
 
 static void xart_persist(volatile uint8_t *w)
 {
-	uint64_t len;
-	int fd;
+	uint64_t len, hdr[2];
+	ssize_t wr;
 
 	if (!*(volatile uint64_t *)(w + LXART_DIRTY_OFF))
 		return;
 	len = *(volatile uint64_t *)(w + LXART_LEN1_OFF);
 	if (len > LXART_PART_MAX)
 		len = LXART_PART_MAX;
-	fd = open(g_xart_save_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-	    0600);
-	if (fd >= 0) {
-		ssize_t wr = write(fd, (void *)(w + LXART_DATA1_OFF),
-		    (size_t)len);
+	if (g_xart_dev < 0) {
+		/*
+		 * No durable medium: leave the window dirty so a save is
+		 * retried if one appears, and never pretend tmpfs is durable.
+		 */
+		static int warned;
 
-		close(fd);
-		fprintf(stderr, "lantern: xART seed saved %llu bytes (%zd) to %s\n",
-		    (unsigned long long)len, wr, g_xart_save_path);
+		if (!warned) {
+			warned = 1;
+			fprintf(stderr, "lantern: xART: dirty but no durable "
+			    "device; not saved\n");
+		}
+		return;
 	}
+	hdr[0] = LXART_MAGIC;
+	hdr[1] = len;
+	wr = pwrite(g_xart_dev, hdr, sizeof(hdr), LXART_DEV_MAGIC_OFF);
+	if (wr != (ssize_t)sizeof(hdr))
+		goto fail;
+	wr = pwrite(g_xart_dev, (const void *)(w + LXART_DATA1_OFF),
+	    (size_t)len, LXART_DEV_DATA_OFF);
+	if (wr != (ssize_t)len)
+		goto fail;
+	if (fsync(g_xart_dev) != 0)
+		goto fail;
 	*(volatile uint64_t *)(w + LXART_DIRTY_OFF) = 0;
+	fprintf(stderr, "lantern: xART seed saved %llu bytes to %s\n",
+	    (unsigned long long)len, g_xart_dev_path);
+	return;
+fail:
+	fprintf(stderr, "lantern: xART: save to %s failed (%zd, %s)\n",
+	    g_xart_dev_path, wr, strerror(errno));
 }
 
 static int
@@ -663,7 +718,14 @@ lantern_consumer_run(void)
 
 	/* The xART window carries the guest's keystore; seed partition 1 before
 	 * the guest reads it (as the host adapter did), then persist on dirty
-	 * below. */
+	 * below.  The durable backing is the virtio-blk device, not tmpfs. */
+	g_xart_dev = open(g_xart_dev_path, O_RDWR | O_CLOEXEC);
+	if (g_xart_dev < 0)
+		fprintf(stderr, "lantern: xART: no durable device %s (%s)\n",
+		    g_xart_dev_path, strerror(errno));
+	else
+		fprintf(stderr, "lantern: xART: durable backing %s\n",
+		    g_xart_dev_path);
 	g_xart = xart_find(ram, ram_base, ram_top);
 	if (g_xart)
 		xart_seed(g_xart);

@@ -35,6 +35,12 @@ CONFIG_VIRTIO=y
 CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_MENU=y
 CONFIG_VIRTIO_MMIO=y
+# Durable backing for the xART keystore: one virtio-blk-device on virtio-mmio
+# (the host passes a small raw image).  The service writes partition 1 there
+# so the seed survives a reboot; a tmpfs file would not.  No filesystem on it,
+# just a fixed header + blob, so no partition or FS support is needed.
+CONFIG_BLOCK=y
+CONFIG_VIRTIO_BLK=y
 
 # Display: virtio-gpu + KMS, no fbdev emulation (the service drives KMS).
 CONFIG_DRM=y
