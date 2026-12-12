@@ -560,6 +560,14 @@ lost:
 	return -1;
 }
 
+/* Has the co-located service finished bringing the consumer up? */
+int gh_lantern_host_ready(void)
+{
+	if (!mailbox || mailbox->magic != LANTERN_MAILBOX_MAGIC)
+		return 0;
+	return __atomic_load_n(&mailbox->host_ready, __ATOMIC_ACQUIRE) != 0;
+}
+
 int gh_lantern_mailbox_init(u64 phys)
 {
 	/*
