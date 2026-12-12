@@ -1367,6 +1367,35 @@ static int gh_sched_is_core0(void)
  * idle WFIs. */
 static int gh_svc_up;
 
+/*
+ * Service-first handover: once the service reports it is really up, give core
+ * 0 to XNU.  Called from the service WFI path (TWI on) and from the service
+ * quantum timer (TWI off).  Returns 1 once the switch is queued.
+ */
+int gh_handover_to_xnu(void)
+{
+	if (gh_svc_up)
+		return 1;
+	if (!gh_sched_service_booted())
+		return 0;
+	gh_svc_up = 1;
+	gh_log("sched: service booted\n");
+	if (gh_xnu_first)
+		return 0;
+	/*
+	 * Restore XNU's console and purge the service's caches/TLB so XNU
+	 * starts cold.  The GIC is not quiesced: gh_vcpu_load(XNU) installs
+	 * XNU's own state.
+	 */
+	gh_uart_init();
+	gh_cache_cold_reset();
+	gh_log("sched: caches+TLB purged for XNU\n");
+	gh_xnu_booted = 1;
+	gh_svc_ready = 1;
+	gh_switch_next = &gh_vc[GH_VC_XNU];
+	return 1;
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1418,48 +1447,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 */
 		if (gh_overcommit && gh_sched_is_core0()) {
 			if (gh_vc_cur == GH_VC_SVC) {
-				/*
-				 * Service-first: the service boots in one
-				 * continuous slice (its own boot WFIs are
-				 * skipped), then hands core 0 to XNU and is
-				 * lent back at doorbells and idle WFIs.
-				 */
-				if (!gh_svc_up) {
-					if (gh_sched_service_booted()) {
-						gh_svc_up = 1;
-						gh_log("sched: service booted\n");
-						if (!gh_xnu_first) {
-							/*
-							 * Service-first: hand core 0 to
-							 * XNU.  Restore its console, and
-							 * purge the service's caches/TLB so
-							 * XNU starts cold.  Do NOT quiesce
-							 * the GIC here: gh_vcpu_load(XNU)
-							 * installs XNU's own GIC snapshot,
-							 * and quiescing first only zeroes
-							 * the state that vcpu_save then
-							 * records for the SERVICE, leaving
-							 * every later lend to run it with
-							 * all interrupts disabled -- its
-							 * idle timer never wakes it to
-							 * answer a mailbox request.
-							 */
-							gh_uart_init();
-							gh_cache_cold_reset();
-							gh_log("sched: caches+TLB purged for XNU\n");
-							/* The service has finished
-							 * programming its GIC; remember
-							 * which SPIs are its own before
-							 * XNU takes the distributor. */
-							gh_xnu_booted = 1;
-							gh_svc_ready = 1;
-							gh_switch_next =
-							    &gh_vc[GH_VC_XNU];
-						}
-					}
-					return elr + 4;
-				}
-				/* Booted and idle: give core 0 back to XNU. */
+				gh_sched_inject_pending();
+				/* Service-first or lent: hand back to XNU (the
+				 * quantum timer does this when TWI is off). */
+				gh_handover_to_xnu();
 				gh_switch_next = &gh_vc[GH_VC_XNU];
 				return elr + 4;
 			}

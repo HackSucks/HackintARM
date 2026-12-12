@@ -96,6 +96,7 @@ static inline u64 ich_get_vmcr(void);
 static u64 ich_get_lr(int n);
 
 #define HCR_IMO         (1ull << 4)
+#define HCR_TWI         (1ull << 13)
 #define HCR_FMO         (1ull << 3)
 #define HCR_VI          (1ull << 7)
 #define HCR_VF          (1ull << 6)
@@ -118,6 +119,22 @@ static u64 ich_get_lr(int n);
 
 static void hcr_or(u64 bits);
 static void hcr_and(u64 bits);
+static void cntp_arm(u32 ms);
+static void cntp_disarm(void);
+
+/* A service-only slice timer: CNTHP bounds how long the service holds core 0.
+ * It is armed only while the service runs, so it can never preempt XNU. */
+#define GH_SVC_QUANTUM_MS 2
+static void svc_timer_arm(void)
+{
+	volatile u8 *rg = (volatile u8 *)(u64)GH_GICR0_BASE;
+	volatile u32 *g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+
+	rg[0x10400 + GH_CNTHP_PPI] = 0x20;
+	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);
+	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);
+	cntp_arm(GH_SVC_QUANTUM_MS);
+}
 
 static void icc_save(struct gh_vcpu_ctx *c)
 {
@@ -275,6 +292,14 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 			gh_svgic_lend();
 		ich_load(c);
 		hcr_or(HCR_IMO | HCR_FMO);
+		/*
+		 * Let the service's own WFI really sleep: its timer must be
+		 * able to wake it.  The quantum timer, armed here, is what
+		 * brings core 0 back to XNU -- and it only runs while the
+		 * service holds the core, so XNU is never preempted.
+		 */
+		hcr_and(HCR_TWI);
+		svc_timer_arm();
 	} else {
 		/*
 		 * XNU runs natively on the physical GIC: turn the virtual
@@ -287,6 +312,10 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		if (gh_xnu_booted)
 			gh_svgic_yield();
 		icc_load(c);
+		/* Trap XNU's idle WFI so the core can be lent to the service;
+		 * stop the service quantum so it cannot fire into XNU. */
+		hcr_or(HCR_TWI);
+		cntp_disarm();
 	}
 	if (gh_have_tcr2) {
 		wr_pir_el1(c->pir_el1);
@@ -496,6 +525,47 @@ static inline void icc_eoir1(u32 v)
 }
 
 /*
+ * Poll the physical distributor and move any pending interrupt into a free
+ * list register.  Called when the service traps on WFI: the guest masks IRQs
+ * around WFI, so a level interrupt (the timer tick) is pending but not taken
+ * at EL2 while it idles.  Injecting here, at a point the hypervisor owns, is
+ * deterministic and does not depend on the guest's PSTATE.
+ */
+void gh_sched_inject_pending(void)
+{
+	int guard;
+
+	for (guard = 0; guard < 8; guard++) {
+		u32 intid = icc_hppir1();
+		u64 elrsr;
+		volatile u8 *g;
+		u32 p, prio;
+		int n;
+
+		if (intid >= 1020u || intid < 16u)
+			break;			/* nothing, or an SGI */
+		elrsr = ich_elrsr();
+		p = icc_iar1();
+		if (p >= 1020u)
+			break;
+		for (n = 0; n < gh_lr_count && !(elrsr & (1ull << n)); n++)
+			;
+		if (n >= gh_lr_count) {
+			icc_eoir1(p);
+			break;
+		}
+		g = (volatile u8 *)(u64)(p >= 32u ? gh_gicd_base() :
+		    GH_GICR0_BASE);
+		prio = g[(p >= 32u ? 0x400u : 0x10400u) + p] & 0xffu;
+		ich_set_lr(n, (u64)p | ((u64)p << 32) | ((u64)prio << 48) |
+		    (1ull << 60) | (1ull << 61) | (1ull << 62));
+	}
+	__asm__ volatile("isb");
+}
+
+
+
+/*
  * GICv3 virtual CPU interface.  With ICH_HCR_EL2.En=1 the guest's EL1 ICC_*
  * accesses are backed by ICH_VMCR_EL2 and the ICH_LR<n> list registers, so a
  * physical interrupt is moved into an LR and the guest's own EOI deactivates
@@ -696,9 +766,17 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
 	u32 intid = grp ? icc_hppir1() : icc_hppir0();
 	if (grp && intid == GH_CNTHP_PPI) {
-		/* Time slice over: run the other guest. */
+		/* The service's slice timer expired. */
 		icc_eoir1(icc_iar1());
 		cntp_disarm();
+		if (gh_vc_cur == GH_VC_SVC && !gh_xnu_booted) {
+			/* Service-first: only hand over once it is really up;
+			 * otherwise keep running it. */
+			if (!gh_handover_to_xnu()) {
+				svc_timer_arm();
+				return 0;
+			}
+		}
 		gh_switch_next = (gh_vc_cur == GH_VC_SVC) ?
 		    &gh_vc[GH_VC_XNU] : &gh_vc[GH_VC_SVC];
 		gh_vcpu_switch(frame);

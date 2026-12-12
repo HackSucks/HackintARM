@@ -298,6 +298,8 @@ int  gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val);
 void gh_svgic_lend(void);
 void gh_svgic_yield(void);
 void gh_svgic_yield_ready(void);
+void gh_sched_inject_pending(void);
+int  gh_handover_to_xnu(void);
 extern int gh_quantum_ms;
 extern int gh_idle_lend;
 extern int gh_virtual_gic;
