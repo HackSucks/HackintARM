@@ -704,10 +704,13 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 		gh_vcpu_switch(frame);
 		return 1;
 	}
-	if (grp && intid < 16u && gh_vc_cur != GH_VC_XNU) {
+	if (grp && intid < 16u && gh_xnu_booted &&
+	    gh_vc_cur != GH_VC_XNU) {
 		/*
 		 * An SGI is XNU signalling this core (its IPIs go to core 0);
-		 * only XNU may handle it, so run XNU.
+		 * only XNU may handle it, so run XNU.  Before XNU has booted,
+		 * an SGI belongs to the service (a self-IPI): inject it, or the
+		 * service's own scheduler wakeup would abort its boot.
 		 */
 		cntp_disarm();
 		gh_switch_next = &gh_vc[GH_VC_XNU];

@@ -76,6 +76,10 @@ static void svgic_timer_on(void)
 	    (1u << 30);
 
 	g[0x10080 / 4] |= m;				/* group 1 */
+	/* Priority must be below the CPU interface PMR or the interrupt is
+	 * never signalled -- the GIC reset value (0xff) is masked. */
+	for (i = 26; i <= 30; i++)
+		((volatile u8 *)g)[0x10400 + i] = 0x20;
 	g[0x10100 / 4] = m;				/* enable */
 	__asm__ volatile("dsb sy" ::: "memory");
 }
