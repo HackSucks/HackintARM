@@ -1447,6 +1447,11 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 							gh_uart_init();
 							gh_cache_cold_reset();
 							gh_log("sched: caches+TLB purged for XNU\n");
+							/* The service has finished
+							 * programming its GIC; remember
+							 * which SPIs are its own before
+							 * XNU takes the distributor. */
+							gh_sched_capture_svc_gic();
 							gh_xnu_booted = 1;
 							gh_svc_ready = 1;
 							gh_switch_next =
@@ -1478,8 +1483,17 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			 * progress; a doorbell alone only covers the synchronous
 			 * MMIO.  The service hands the core straight back at its
 			 * next park if it has nothing to do.
+			 *
+			 * OFF by default: lending on every idle WFI makes core 0
+			 * ping-pong through the switch millions of times during
+			 * boot, swapping the shared distributor and broadcasting a
+			 * TLB flush each time -- and that is what starves the
+			 * storage bring-up even when the service is inert.  The
+			 * service is still scheduled on Lantern doorbells (and on
+			 * the first service-first handover).  Re-enable once the
+			 * switch no longer touches state XNU's other cores own.
 			 */
-			if (gh_svc_up)
+			if (gh_idle_lend && gh_svc_up)
 				gh_switch_next = &gh_vc[GH_VC_SVC];
 			return elr + 4;
 		}
@@ -1557,6 +1571,29 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 					__asm__ volatile("msr s3_0_c10_c2_3, %0"
 					    :: "r"(v));
 			}
+			__asm__ volatile("isb");
+			return elr + 4;
+		}
+		/*
+		 * With the virtual CPU interface enabled (ICH_HCR_EL2.En),
+		 * an EL1 write to an SGI generation register traps so the
+		 * hypervisor can carry it.  The secondaries run XNU with the
+		 * physical interface, so the simplest faithful thing is to
+		 * issue the SGI physically at EL2 and resume.
+		 *   ICC_SGI1R_EL1  = S3_0_C12_C11_5
+		 *   ICC_ASGI1R_EL1 = S3_0_C12_C11_6
+		 *   ICC_SGI0R_EL1  = S3_0_C12_C11_7
+		 */
+		if (op0 == 3u && op1 == 0u && crn == 12u && crm == 11u &&
+		    !is_read && op2 >= 5u) {
+			u64 v = (rt == 31u) ? 0 : regs[rt];
+
+			if (op2 == 5u)
+				__asm__ volatile("msr s3_0_c12_c11_5, %0" :: "r"(v));
+			else if (op2 == 6u)
+				__asm__ volatile("msr s3_0_c12_c11_6, %0" :: "r"(v));
+			else
+				__asm__ volatile("msr s3_0_c12_c11_7, %0" :: "r"(v));
 			__asm__ volatile("isb");
 			return elr + 4;
 		}

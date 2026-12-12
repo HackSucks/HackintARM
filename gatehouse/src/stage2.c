@@ -74,6 +74,14 @@ static u32 s2_l3_used;
  * tables without rebuilding them. */
 u64 gh_s2_vttbr;
 u64 gh_s2_vtcr;
+/*
+ * The service gets its own copy of the tables with holes for the GIC, so its
+ * distributor/redistributor accesses trap to EL2 (to be emulated) while XNU's
+ * stay untrapped.  VTTBR carries a per-guest table base, so this is just a
+ * second root.
+ */
+static u64 s2_l1_svc[S2_ENTRIES] __attribute__((aligned(4096)));
+u64 gh_s2_vttbr_svc;
 
 static u64 s2_block(u64 pa, u64 attr)
 {
@@ -134,6 +142,23 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 static int s2_is_lantern(u64 pa)
 {
 	return s2_lantern_hit(pa, pa + 1);
+}
+
+/* Does [lo, hi) touch the GIC's distributor or core 0's redistributor?  Only
+ * the service's tables leave these absent, so only the service's accesses trap
+ * and can be emulated by the software distributor. */
+static int s2_gic_hit(u64 lo, u64 hi)
+{
+	if (lo < GH_GICD_BASE + 0x10000ull && hi > GH_GICD_BASE)
+		return 1;
+	if (lo < GH_GICR0_BASE + 0x20000ull && hi > GH_GICR0_BASE)
+		return 1;
+	return 0;
+}
+
+static int s2_is_gic(u64 pa)
+{
+	return s2_gic_hit(pa, pa + 1);
 }
 
 /* Fill one 2 MiB chunk with 4 KiB pages: RAM is Normal, the Lantern windows
@@ -283,6 +308,53 @@ void gh_stage2_init(void)
 
 	gh_s2_vttbr = (u64)s2_l1;
 	gh_s2_vtcr = vtcr;
+
+	/*
+	 * Service tables: the same map, plus GIC holes.  The GIC lives in the
+	 * first 1 GiB block (0x0800_0000), which is all Device on every machine
+	 * this loader targets, so only that block needs rebuilding at 2 MiB
+	 * granularity; every other block shares XNU's mapping.
+	 */
+	for (i = 0; i < S2_ENTRIES; i++)
+		s2_l1_svc[i] = s2_l1[i];
+	{
+		u64 blk = (GH_GICD_BASE / S2_BLOCK_1G) * S2_BLOCK_1G;
+		u64 *l2 = s2_alloc_l2();
+
+		if (!l2) {
+			gh_log("stage 2: out of L2 for the service GIC\n");
+		} else {
+			u32 j;
+
+			for (j = 0; j < S2_ENTRIES; j++) {
+				u64 chunk = blk + (u64)j * S2_BLOCK_2M;
+				u64 end = chunk + S2_BLOCK_2M;
+
+				if (s2_gic_hit(chunk, end)) {
+					u64 *l3 = s2_alloc_l3();
+					u32 k;
+
+					if (!l3) {
+						l2[j] = 0;
+						continue;
+					}
+					for (k = 0; k < S2_ENTRIES; k++) {
+						u64 pa = chunk +
+						    (u64)k * S2_PAGE_4K;
+
+						l3[k] = s2_is_gic(pa) ? 0 :
+						    s2_page(pa, dev);
+					}
+					l2[j] = (u64)l3 | S2_DESC_TABLE;
+				} else {
+					l2[j] = s2_block(chunk, dev);
+				}
+			}
+			s2_l1_svc[blk / S2_BLOCK_1G] =
+			    (u64)l2 | S2_DESC_TABLE;
+		}
+	}
+	gh_s2_vttbr_svc = (u64)s2_l1_svc;
 
 	__asm__ volatile("msr vttbr_el2, %0\n"
 			 "msr vtcr_el2, %1\n"

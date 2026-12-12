@@ -95,120 +95,120 @@ static void ich_set_lr(int n, u64 v);
 static inline u64 ich_get_vmcr(void);
 static u64 ich_get_lr(int n);
 
-static void gic_save_core(struct gh_vcpu_ctx *c)
-{
-	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
-	int i;
+#define HCR_IMO         (1ull << 4)
+#define HCR_FMO         (1ull << 3)
+#define HCR_VI          (1ull << 7)
+#define HCR_VF          (1ull << 6)
 
+/*
+ * The physical GIC belongs to XNU while it runs: we never touch its
+ * distributor, redistributor or CPU interface.  The service instead runs with
+ * a virtual CPU interface (ICH_HCR/LR), and only its own SPIs are enabled for
+ * the duration of its slice.  This keeps XNU's device configuration intact
+ * across a switch -- the storage bring-up survives -- and avoids pushing XNU's
+ * interrupts through the four list registers this CPU implements.
+ *
+ * Per-guest state:
+ *   XNU     - the physical ICC_* registers (CPU interface only)
+ *   service - ICH_VMCR + list registers (the virtual CPU interface)
+ *
+ * The service's SPIs are captured from the distributor when it first hands
+ * over to XNU, and are the only SPIs enabled while it runs.
+ */
+static u32 svc_isen[8];		/* the service's own enabled SPIs */
+static u32 xnu_isen[8];		/* XNU's enabled SPIs, saved at lend */
+
+static void hcr_or(u64 bits);
+static void hcr_and(u64 bits);
+
+static void icc_save(struct gh_vcpu_ctx *c)
+{
 	SAVE(icc_sre, "s3_0_c12_c12_5");
 	SAVE(icc_pmr, "s3_0_c4_c6_0");
 	SAVE(icc_bpr1, "s3_0_c12_c12_3");
 	SAVE(icc_igrpen0, "s3_0_c12_c12_6");
 	SAVE(icc_igrpen1, "s3_0_c12_c12_7");
 	SAVE(icc_ctlr, "s3_0_c12_c12_4");
-	/*
-	 * ICC_AP0R1..3 / ICC_AP1R1..3 are not accessible from EL2 on this CPU
-	 * (they belong to EL3), and the active-priority registers are only
-	 * non-zero inside an interrupt handler -- a switch point is a WFI in an
-	 * idle loop, so they are zero and need not be carried.
-	 */
-	c->gicr_ctlr = g[0x0000 / 4];
-	c->gicr_igroupr0 = g[0x10080 / 4];
-	c->gicr_isen0 = g[0x10100 / 4];
-	c->gicr_ispend0 = g[0x10200 / 4];
-	c->gicr_isact0 = g[0x10300 / 4];
-	for (i = 0; i < 8; i++)
-		c->gicr_ipri[i] = g[(0x10400 + 4 * i) / 4];
-	c->gicr_icfgr[0] = g[0x10c00 / 4];
-	c->gicr_icfgr[1] = g[0x10c04 / 4];
-	{
-		volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
-		c->gicd_ctlr = d[0x0000 / 4];
-		for (i = 0; i < 8; i++) {
-			c->gicd_igroupr[i] = d[(0x0080 + 4 * i) / 4];
-			c->gicd_isen[i] = d[(0x0100 + 4 * i) / 4];
-			c->gicd_ispend[i] = d[(0x0200 + 4 * i) / 4];
-			c->gicd_isact[i] = d[(0x0300 + 4 * i) / 4];
-		}
-		for (i = 0; i < 64; i++)
-			c->gicd_ipri[i] = d[(0x0400 + 4 * i) / 4];
-		for (i = 0; i < 16; i++)
-			c->gicd_icfgr[i] = d[(0x0c00 + 4 * i) / 4];
-	}
-	/*
-	 * The guest's virtual CPU interface is only meaningful with the
-	 * symmetric slice.  Cooperative mode keeps it off entirely.
-	 */
-	if (gh_quantum_ms > 0) {
-		c->ich_vmcr = ich_get_vmcr();
-		for (i = 0; i < gh_lr_count; i++)
-			c->ich_lr[i] = ich_get_lr(i);
-	} else {
-		c->ich_vmcr = 0;
-	}
 }
 
-static void gic_load_core(struct gh_vcpu_ctx *c)
+static void icc_load(struct gh_vcpu_ctx *c)
 {
-	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
-	int i;
-
 	LOAD(icc_sre, "s3_0_c12_c12_5");
 	LOAD(icc_pmr, "s3_0_c4_c6_0");
 	LOAD(icc_bpr1, "s3_0_c12_c12_3");
 	LOAD(icc_ctlr, "s3_0_c12_c12_4");
-	g[0x10080 / 4] = (u32)c->gicr_igroupr0;
-	for (i = 0; i < 8; i++)
-		g[(0x10400 + 4 * i) / 4] = (u32)c->gicr_ipri[i];
-	g[0x10c00 / 4] = (u32)c->gicr_icfgr[0];
-	g[0x10c04 / 4] = (u32)c->gicr_icfgr[1];
-	g[0x10100 / 4] = (u32)c->gicr_isen0;
-	g[0x10180 / 4] = ~(u32)c->gicr_isen0;
-	/*
-	 * Do NOT rewrite ISPENDR0/ISACTIVER0 from the snapshot.  Pending and
-	 * active are live distributor state, not guest configuration.  Forcing
-	 * them back to the snapshot discards every SGI/IPI and PPI that arrived
-	 * while the other guest held core 0 -- e.g. an XNU IPI from a secondary
-	 * core, or the very device interrupt that would wake XNU's idle WFI
-	 * (which is exactly when a cooperative switch happens).  Re-enabling the
-	 * guest's lines above is enough: a latched interrupt fires once the
-	 * incoming guest's enable masks are in place again.
-	 */
-	g[0x0000 / 4] = (u32)c->gicr_ctlr;
-	__asm__ volatile("dsb sy" ::: "memory");
-	{
-		volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
-		for (i = 0; i < 8; i++) {
-			d[(0x0080 + 4 * i) / 4] = c->gicd_igroupr[i];
-			d[(0x0100 + 4 * i) / 4] = c->gicd_isen[i];
-			d[(0x0180 + 4 * i) / 4] = ~c->gicd_isen[i];
-			/*
-			 * Same rule for the shared distributor.  Pending and
-			 * active SPIs belong to the hardware, not to one guest:
-			 * an SPI may be active on a secondary core right now,
-			 * and writing XNU's snapshot (active bits zero at a
-			 * WFI switch point) would deactivate it, while a pending
-			 * SPI latched during the slice would be dropped.  Only
-			 * the configuration (group, enable, priority, trigger)
-			 * is per guest and gets restored.
-			 */
-		}
-		for (i = 0; i < 64; i++)
-			d[(0x0400 + 4 * i) / 4] = c->gicd_ipri[i];
-		for (i = 0; i < 16; i++)
-			d[(0x0c00 + 4 * i) / 4] = c->gicd_icfgr[i];
-		__asm__ volatile("dsb sy" ::: "memory");
-		d[0x0000 / 4] = c->gicd_ctlr;
-	}
-	if (gh_quantum_ms > 0) {
-		ich_set_vmcr(c->ich_vmcr);
-		for (i = 0; i < gh_lr_count; i++)
-			ich_set_lr(i, c->ich_lr[i]);
-	}
-	__asm__ volatile("isb");
 	LOAD(icc_igrpen0, "s3_0_c12_c12_6");
 	LOAD(icc_igrpen1, "s3_0_c12_c12_7");
 	__asm__ volatile("isb");
+}
+
+static void ich_save(struct gh_vcpu_ctx *c)
+{
+	int i;
+
+	c->ich_vmcr = ich_get_vmcr();
+	for (i = 0; i < gh_lr_count; i++)
+		c->ich_lr[i] = ich_get_lr(i);
+}
+
+static void ich_load(struct gh_vcpu_ctx *c)
+{
+	int i;
+
+	ich_set_hcr(1ull);
+	ich_set_vmcr(c->ich_vmcr);
+	for (i = 0; i < gh_lr_count; i++)
+		ich_set_lr(i, c->ich_lr[i]);
+	__asm__ volatile("isb");
+}
+
+/* XNU handed over: remember which SPIs the service had enabled. */
+void gh_sched_capture_svc_gic(void)
+{
+	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
+	int i;
+
+	for (i = 0; i < 8; i++)
+		svc_isen[i] = d[(0x0100 + 4 * i) / 4];
+	for (i = 0; i < 8; i++)
+		xnu_isen[i] = 0;
+}
+
+/*
+ * Enter/leave the service slice.  Mask every SPI so none of XNU's interrupts
+ * can be delivered to the service's virtual interface, then enable only the
+ * service's.  On the way out, restore the union of what XNU had enabled and
+ * anything a secondary enabled during the slice (read back live), so no enable
+ * write is ever lost.  Only the enable registers are touched -- never the
+ * priority/group/trigger configuration, which stays whatever XNU programmed.
+ */
+static void svc_spis_enter(void)
+{
+	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
+	int i;
+
+	for (i = 0; i < 8; i++)
+		xnu_isen[i] = d[(0x0100 + 4 * i) / 4];
+	for (i = 0; i < 8; i++)
+		d[(0x0180 + 4 * i) / 4] = 0xffffffffu;	/* disable all */
+	for (i = 0; i < 8; i++)
+		d[(0x0100 + 4 * i) / 4] = svc_isen[i];	/* enable ours */
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void svc_spis_leave(void)
+{
+	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
+	u32 now[8];
+	int i;
+
+	for (i = 0; i < 8; i++)
+		now[i] = d[(0x0100 + 4 * i) / 4];
+	for (i = 0; i < 8; i++)
+		d[(0x0180 + 4 * i) / 4] = svc_isen[i];	/* disable ours */
+	for (i = 0; i < 8; i++)
+		d[(0x0100 + 4 * i) / 4] = xnu_isen[i] | (now[i] & ~svc_isen[i]);
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
@@ -242,7 +242,14 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(cntv_cval, "cntv_cval_el0");
 	__asm__ volatile("mrs %0, elr_el1" : "=r"(c->elr_el1));
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
-	gic_save_core(c);
+	/*
+	 * Per-guest GIC: XNU owns the physical CPU interface; the service owns
+	 * the virtual one.  Neither carries the distributor/redistributor.
+	 */
+	if (c == &gh_vc[GH_VC_SVC])
+		ich_save(c);
+	else
+		icc_save(c);
 	if (gh_have_tcr2) {
 		c->pir_el1 = rd_pir_el1();
 		c->pire0_el1 = rd_pire0_el1();
@@ -302,7 +309,36 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
 	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
 	LOAD_FP(c->v);
-	gic_load_core(c);
+	if (c == &gh_vc[GH_VC_SVC]) {
+		/*
+		 * Run the service on the virtual CPU interface.  Open the
+		 * *physical* interface for the hypervisor (it ack/resumes the
+		 * physical interrupts and injects them as LRs); the guest's own
+		 * ICC_* become the virtual ones.  Route both groups to EL2 so
+		 * Group 0 is virtualized too, and leave only the service's SPIs
+		 * enabled in the distributor.
+		 */
+		__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
+		__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
+		__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
+		__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+		if (gh_xnu_booted)
+			svc_spis_enter();
+		ich_load(c);
+		hcr_or(HCR_IMO | HCR_FMO);
+	} else {
+		/*
+		 * XNU runs natively on the physical GIC: turn the virtual
+		 * interface back off, restore its SPI enables, and hand it the
+		 * physical CPU interface it had.
+		 */
+		hcr_and(HCR_IMO | HCR_FMO | HCR_VI | HCR_VF);
+		ich_set_hcr(0ull);
+		__asm__ volatile("isb");
+		if (gh_xnu_booted)
+			svc_spis_leave();
+		icc_load(c);
+	}
 	if (gh_have_tcr2) {
 		wr_pir_el1(c->pir_el1);
 		wr_pire0_el1(c->pire0_el1);
@@ -317,7 +353,18 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	 * rare, so a full stage-1+2 flush for the current VMID is fine.
 	 */
 	__asm__ volatile("msr vttbr_el2, %0" :: "r"(c->vttbr));
-	__asm__ volatile("tlbi vmalls12e1is\ndsb ish\nisb" ::: "memory");
+	/*
+	 * The two guests have distinct VMIDs, so their TLB tags cannot alias and
+	 * a flush is not needed.  The old `vmalls12e1is` is inner-shareable: it
+	 * invalidated every other core's XNU entries on every switch -- which is
+	 * both wrong for a per-core switch and, during the boot-time idle/WFI
+	 * ping-pong, a continuous cross-core shootdown.  Behind a knob so it can
+	 * be re-tested if an implementation ignores the VMID field.
+	 */
+	if (gh_switch_flush)
+		__asm__ volatile("tlbi vmalls12e1is\ndsb ish\nisb" ::: "memory");
+	else
+		__asm__ volatile("isb" ::: "memory");
 	__asm__ volatile("msr elr_el2, %0" :: "r"(c->elr));
 	__asm__ volatile("msr spsr_el2, %0" :: "r"(c->spsr));
 	__asm__ volatile("isb");
@@ -416,8 +463,6 @@ static u64 gh_rd_cntfrq(void)
  * is the guest-side analogue of a hypervisor time slice -- machine-independent,
  * unlike a wall-clock delay.
  */
-#define HCR_IMO         (1ull << 4)
-#define HCR_VI          (1ull << 7)
 /*
  * The symmetric time slice is PARKED.  Driving one core with a CNTHP preempt
  * that can land anywhere inside XNU made XNU's early-boot S1PIE/stack state
@@ -430,6 +475,30 @@ static u64 gh_rd_cntfrq(void)
  * the old slice can be re-tested in isolation.
  */
 int gh_quantum_ms = 0;                  /* symmetric preempt: parked */
+/*
+ * Lend core 0 to the service at XNU's idle WFIs.  Off: doing it on every WFI
+ * turns the idle loop into a switch storm (and the switch touches the shared
+ * distributor).  The service still runs on Lantern doorbells.
+ */
+int gh_idle_lend = 0;
+/*
+ * Virtualize the GIC CPU interface for both guests: with ICH_HCR_EL2.En and
+ * HCR_EL2.IMO set, a guest's ICC_* accesses are backed by ICH_VMCR/LRs, and
+ * physical interrupts are injected as list registers instead of being taken
+ * directly at EL1.  This is what lets XNU and the service share one physical
+ * GIC without either one's interrupt configuration clobbering the other's.
+ * It was the working model before the cooperative rewrite; CNTHP preemption
+ * stays off (gh_quantum_ms == 0), so it is not a time slice.
+ */
+int gh_virtual_gic = 1;
+int gh_swap_icc = 1;
+int gh_swap_gicr = 1;
+/*
+ * Flush all stage-1/2 translations on every switch.  Off: the guests have
+ * distinct VMIDs, so a flush is unnecessary, and the shared (`is`) form
+ * invalidates every other core's XNU entries.
+ */
+int gh_switch_flush = 0;
 
 static inline u32 icc_hppir1(void)
 {
@@ -438,11 +507,30 @@ static inline u32 icc_hppir1(void)
 	return (u32)v;
 }
 
+static inline u32 icc_hppir0(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_0_c12_c8_2" : "=r"(v));
+	return (u32)v;
+}
+
 static inline u32 icc_iar1(void)
 {
 	u64 v;
 	__asm__ volatile("mrs %0, s3_0_c12_c12_0" : "=r"(v));
 	return (u32)v;
+}
+
+static inline u32 icc_iar0(void)
+{
+	u64 v;
+	__asm__ volatile("mrs %0, s3_0_c12_c8_0" : "=r"(v));
+	return (u32)v;
+}
+
+static inline void icc_eoir0(u32 v)
+{
+	__asm__ volatile("msr s3_0_c12_c8_1, %0" :: "r"((u64)v));
 }
 
 static inline void icc_eoir1(u32 v)
@@ -596,15 +684,24 @@ void gh_sched_quantum_enter(void)
 	volatile u8 *rg;
 	volatile u32 *g32;
 
+	/*
+	 * Only the symmetric slice uses this hook.  In the cooperative model
+	 * the per-guest GIC mode (physical for XNU, virtual for the service) is
+	 * set up in gh_vcpu_load, so doing it here would re-enable the virtual
+	 * interface right after XNU was switched to the physical one.
+	 */
 	if (gh_quantum_ms <= 0)
 		return;
 	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
 	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
 
-	rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
-	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
-	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);	/* enable PPI 26 */
+	if (gh_quantum_ms > 0) {
+		rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
+		g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
+		g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);	/* enable PPI 26 */
+	}
 	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
+	__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
 	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
 	/*
@@ -614,7 +711,7 @@ void gh_sched_quantum_enter(void)
 	 */
 	ich_set_hcr(1ull);		/* En: the guest's ICC_* become virtual */
 	__asm__ volatile("isb");
-	hcr_or(HCR_IMO);
+	hcr_or(HCR_IMO | HCR_FMO);
 	if (gh_quantum_ms > 0)
 		cntp_arm((u32)gh_quantum_ms);
 }
@@ -631,16 +728,18 @@ void gh_sched_quantum_leave(void)
 }
 
 /*
- * Lower-EL IRQ, taken at EL2 while the service runs with IMO=1.  CNTHP ends
- * the slice (switch straight back to XNU); any other interrupt is the
- * service's, so raise the virtual IRQ and let the guest take it.  Returns into
- * whichever frame is current.
+ * Lower-EL IRQ/FIQ, taken at EL2 with IMO/FMO=1.  Both interrupt groups are
+ * virtualized: acknowledge the physical interrupt and move it into a list
+ * register with the HW bit, so the guest's own ICC_IAR/EOI drive it and its
+ * EOI deactivates the physical source.  Group 1 arrives on the IRQ vector,
+ * Group 0 on the FIQ vector.  CNTHP (Group 1) ends a symmetric slice when one
+ * is armed; with the cooperative model it never is.
  */
-u64 gh_el2_irq_c(u64 *frame)
+static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
-	u32 intid = icc_hppir1();
+	u32 intid = grp ? icc_hppir1() : icc_hppir0();
 
-	if (intid == GH_CNTHP_PPI) {
+	if (grp && intid == GH_CNTHP_PPI) {
 		/* Time slice over: run the other guest. */
 		icc_eoir1(icc_iar1());
 		cntp_disarm();
@@ -649,7 +748,7 @@ u64 gh_el2_irq_c(u64 *frame)
 		gh_vcpu_switch(frame);
 		return 1;
 	}
-	if (intid < 16u && gh_vc_cur != GH_VC_XNU) {
+	if (grp && intid < 16u && gh_vc_cur != GH_VC_XNU) {
 		/*
 		 * An SGI is XNU signalling this core (its IPIs go to core 0);
 		 * only XNU may handle it, so run XNU.
@@ -668,7 +767,7 @@ u64 gh_el2_irq_c(u64 *frame)
 		 * line stays held, and the guest's EOI deactivates it (HW bit).
 		 */
 		u64 elrsr = ich_elrsr();
-		u32 p = icc_iar1();
+		u32 p = grp ? icc_iar1() : icc_iar0();
 		int n;
 
 		if (p >= 1020u)
@@ -681,27 +780,35 @@ u64 gh_el2_irq_c(u64 *frame)
 			/* GICD IPRIORITYR at 0x400; GICR's at SGI_base 0x10400. */
 			u64 prio = g[(p >= 32u ? 0x400u : 0x10400u) + p]
 			    & 0xffu;
-			u64 grp;
 
-			/* Match the interrupt's configured group, or the guest
-			 * takes it in the wrong exception handler. */
-			if (p >= 32u)
-				grp = (((volatile u32 *)(u64)gh_gicd_base())
-				    [(0x080 / 4) + p / 32u] >> (p % 32u)) & 1u;
-			else
-				grp = (((volatile u32 *)(u64)GH_GICR0_BASE)
-				    [0x10080 / 4] >> p) & 1u;
-
-			/* state=pending, HW, group, phys==virt INTID */
+			/*
+			 * state=pending, HW, the group the interrupt came in
+			 * on, phys==virt INTID.  The LR group bit must match,
+			 * or the host virtual interface raises the wrong
+			 * exception (vFIQ vs vIRQ) in the guest.
+			 */
 			ich_set_lr(n, (u64)p | ((u64)p << 32) |
-			    (prio << 48) | (grp << 60) | (1ull << 61) |
-			    (1ull << 62));
+			    (prio << 48) | ((u64)grp << 60) |
+			    (1ull << 61) | (1ull << 62));
 			__asm__ volatile("isb");
 		} else {
-			icc_eoir1(p);	/* no free list register */
+			if (grp)
+				icc_eoir1(p);	/* no free list register */
+			else
+				icc_eoir0(p);
 		}
 	}
 	return 0;
+}
+
+u64 gh_el2_irq_c(u64 *frame)
+{
+	return gh_el2_irq_common(frame, 1);
+}
+
+u64 gh_el2_fiq_c(u64 *frame)
+{
+	return gh_el2_irq_common(frame, 0);
 }
 
 void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
@@ -710,25 +817,19 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	struct gh_vcpu_ctx *s = &gh_vc[GH_VC_SVC];
 
 	/*
-	 * The GICv3 virtual CPU interface belongs to the symmetric slice only.
-	 * With the cooperative model (gh_quantum_ms == 0) it stays disabled:
-	 * physical IRQs go to whichever guest is at EL1, so the guest's own
-	 * ICC_* accesses need no virtualization and ICH_VMCR/ICH_LR must not be
-	 * snapshotted (they are undefined until ICH_HCR_EL2.En is set).
+	 * The number of list registers the virtual CPU interface implements.
+	 * Only the service runs on the virtual interface (XNU stays on the
+	 * physical one), so there is nothing to enable here -- the interface is
+	 * turned on when the service is loaded and off when XNU is loaded.
 	 */
-	if (gh_quantum_ms > 0) {
+	{
 		u64 vtr;
 
-		ich_set_hcr(1ull);
-		hcr_or(HCR_IMO);
-		__asm__ volatile("isb");
 		__asm__ volatile("mrs %0, s3_4_c12_c11_1" : "=r"(vtr));
 		gh_lr_count = (int)((vtr & 0x1f) + 1);
 		if (gh_lr_count < 1 || gh_lr_count > 16)
 			gh_lr_count = 16;
 		gh_loghex("ich listregs  : ", (u64)(vtr & 0x1f));
-	} else {
-		gh_lr_count = 0;
 	}
 
 	gh_memset(x, 0, sizeof(*x));
@@ -738,21 +839,20 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	x->sp_el1 = xnu_stack;
 	x->vttbr = gh_s2_vttbr;		/* VMID 0, as the secondaries use */
 	/*
-	 * XNU keeps this core, so capture the GIC per-core state it inherits
-	 * from the boot: the first switch back then restores exactly what the
-	 * guest already had.  The service's copy stays cleared and its Linux
-	 * programmes its own.
+	 * XNU keeps the physical GIC.  Capture the CPU interface it inherits
+	 * from the boot so the first switch back to XNU restores exactly what
+	 * it had; the distributor/redistributor are never carried.
 	 */
-	gic_save_core(x);
+	icc_save(x);
 	/* Open virtual PMR, groups 0/1, acknowledge-on-EOI. */
-	x->ich_vmcr = (0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0);
+	x->ich_vmcr = (0xffull << 24) | (1ull << 9) | (1ull << 1) | (1ull << 0);
 
 	gh_memset(s, 0, sizeof(*s));
 	s->elr = gh_svc_entry;
 	s->spsr = 0x3c5;
 	s->x[0] = gh_svc_dtb;
-	s->vttbr = gh_s2_vttbr | (GH_SVC_VMID << 48);
-	s->ich_vmcr = (0xffull << 24) | (1ull << 2) | (1ull << 1) | (1ull << 0);
+	s->vttbr = gh_s2_vttbr_svc | (GH_SVC_VMID << 48);
+	s->ich_vmcr = (0xffull << 24) | (1ull << 9) | (1ull << 1) | (1ull << 0);
 
 	gh_vc_cur = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
 	gh_xnu_booted = gh_xnu_first ? 1 : 0;

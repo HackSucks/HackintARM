@@ -158,6 +158,7 @@ extern struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
 extern u32 gh_secondary_count;		/* CPUs the machine description names */
 extern u64 gh_pac_keys[10];
 extern u64 gh_s2_vttbr;
+extern u64 gh_s2_vttbr_svc;
 extern u64 gh_s2_vtcr;
 extern u64 gh_smc_resume;		/* EL1-SMC trampoline return address */
 void gh_secondary_park(void);
@@ -289,7 +290,15 @@ void gh_sched_quantum_enter(void);
 void gh_sched_quantum_leave(void);
 void gh_quantum_rearm(void);
 u64  gh_el2_irq_c(u64 *frame);
+u64  gh_el2_fiq_c(u64 *frame);
+/* sched.c - snapshot the service's SPIs at the service->XNU handover. */
+void gh_sched_capture_svc_gic(void);
 extern int gh_quantum_ms;
+extern int gh_idle_lend;
+extern int gh_virtual_gic;
+extern int gh_swap_icc;
+extern int gh_swap_gicr;
+extern int gh_switch_flush;
 /* Has the service finished booting?  True once it has run long enough that a
  * WFI means "idle" rather than "mid-boot".  (Slice B replaces this with the
  * mailbox handshake.) */
