@@ -1451,7 +1451,6 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 							 * programming its GIC; remember
 							 * which SPIs are its own before
 							 * XNU takes the distributor. */
-							gh_sched_capture_svc_gic();
 							gh_xnu_booted = 1;
 							gh_svc_ready = 1;
 							gh_switch_next =
@@ -1694,6 +1693,23 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			gh_lantern_deliver_irqs();
 			return elr + 4;
+		}
+
+		/*
+		 * The service's stage-2 leaves the GIC absent, so its
+		 * distributor/redistributor accesses land here and are served
+		 * from the software vGIC.  XNU's stage-2 maps the GIC, so it
+		 * never faults here, and only core 0 runs the service.
+		 */
+		if ((iss & (1u << 24)) && gh_vc_cur == GH_VC_SVC &&
+		    gh_svgic_owns(ipa)) {
+			u64 value = (srt == 31) ? 0 : regs[srt];
+
+			if (gh_svgic_mmio(ipa, (u32)size, is_write, &value)) {
+				if (!is_write && srt != 31)
+					regs[srt] = value;
+				return elr + 4;
+			}
 		}
 
 		/*

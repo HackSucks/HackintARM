@@ -291,8 +291,13 @@ void gh_sched_quantum_leave(void);
 void gh_quantum_rearm(void);
 u64  gh_el2_irq_c(u64 *frame);
 u64  gh_el2_fiq_c(u64 *frame);
-/* sched.c - snapshot the service's SPIs at the service->XNU handover. */
-void gh_sched_capture_svc_gic(void);
+/* svgic.c - software GIC distributor for the service. */
+void gh_svgic_init(const void *dtb, u64 size);
+int  gh_svgic_owns(u64 ipa);
+int  gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val);
+void gh_svgic_lend(void);
+void gh_svgic_yield(void);
+void gh_svgic_yield_ready(void);
 extern int gh_quantum_ms;
 extern int gh_idle_lend;
 extern int gh_virtual_gic;
@@ -338,6 +343,7 @@ int  gh_lantern_configure_adt(const u8 *dt, u64 size);
 u64  gh_lantern_mmio_read(u64 ipa, u32 size, u64 pc);
 void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc);
 int gh_lantern_mailbox_init(u64 phys);
+int gh_lantern_host_ready(void);
 /* Set by a Lantern MMIO access that needs the co-located service to run
  * before it can complete; the trap handler then lends core 0 to the service
  * and re-executes the access (the doorbell).  Per core: a secondary core

@@ -112,11 +112,9 @@ static u64 ich_get_lr(int n);
  *   XNU     - the physical ICC_* registers (CPU interface only)
  *   service - ICH_VMCR + list registers (the virtual CPU interface)
  *
- * The service's SPIs are captured from the distributor when it first hands
- * over to XNU, and are the only SPIs enabled while it runs.
+ * The service's SPIs are tracked by svgic.c; only they are ever enabled in
+ * the physical distributor while the service runs.
  */
-static u32 svc_isen[8];		/* the service's own enabled SPIs */
-static u32 xnu_isen[8];		/* XNU's enabled SPIs, saved at lend */
 
 static void hcr_or(u64 bits);
 static void hcr_and(u64 bits);
@@ -160,55 +158,6 @@ static void ich_load(struct gh_vcpu_ctx *c)
 	for (i = 0; i < gh_lr_count; i++)
 		ich_set_lr(i, c->ich_lr[i]);
 	__asm__ volatile("isb");
-}
-
-/* XNU handed over: remember which SPIs the service had enabled. */
-void gh_sched_capture_svc_gic(void)
-{
-	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
-	int i;
-
-	for (i = 0; i < 8; i++)
-		svc_isen[i] = d[(0x0100 + 4 * i) / 4];
-	for (i = 0; i < 8; i++)
-		xnu_isen[i] = 0;
-}
-
-/*
- * Enter/leave the service slice.  Mask every SPI so none of XNU's interrupts
- * can be delivered to the service's virtual interface, then enable only the
- * service's.  On the way out, restore the union of what XNU had enabled and
- * anything a secondary enabled during the slice (read back live), so no enable
- * write is ever lost.  Only the enable registers are touched -- never the
- * priority/group/trigger configuration, which stays whatever XNU programmed.
- */
-static void svc_spis_enter(void)
-{
-	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
-	int i;
-
-	for (i = 0; i < 8; i++)
-		xnu_isen[i] = d[(0x0100 + 4 * i) / 4];
-	for (i = 0; i < 8; i++)
-		d[(0x0180 + 4 * i) / 4] = 0xffffffffu;	/* disable all */
-	for (i = 0; i < 8; i++)
-		d[(0x0100 + 4 * i) / 4] = svc_isen[i];	/* enable ours */
-	__asm__ volatile("dsb sy" ::: "memory");
-}
-
-static void svc_spis_leave(void)
-{
-	volatile u32 *d = (volatile u32 *)(u64)gh_gicd_base();
-	u32 now[8];
-	int i;
-
-	for (i = 0; i < 8; i++)
-		now[i] = d[(0x0100 + 4 * i) / 4];
-	for (i = 0; i < 8; i++)
-		d[(0x0180 + 4 * i) / 4] = svc_isen[i];	/* disable ours */
-	for (i = 0; i < 8; i++)
-		d[(0x0100 + 4 * i) / 4] = xnu_isen[i] | (now[i] & ~svc_isen[i]);
-	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
@@ -323,7 +272,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 		__asm__ volatile("dsb sy\n\tisb" ::: "memory");
 		if (gh_xnu_booted)
-			svc_spis_enter();
+			gh_svgic_lend();
 		ich_load(c);
 		hcr_or(HCR_IMO | HCR_FMO);
 	} else {
@@ -336,7 +285,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		ich_set_hcr(0ull);
 		__asm__ volatile("isb");
 		if (gh_xnu_booted)
-			svc_spis_leave();
+			gh_svgic_yield();
 		icc_load(c);
 	}
 	if (gh_have_tcr2) {
@@ -425,11 +374,19 @@ void gh_sched_start_frame(u64 *frame)
  * long boot is done.  A count is also robust under a debugger, where the
  * virtual clock can stall.  (Slice B signals readiness through the mailbox.)
  */
-#define GH_SVC_BOOT_WFIS 200000
+#define GH_SVC_BOOT_WFIS 3000000
 static u64 gh_svc_wfis;
 
 int gh_sched_service_booted(void)
 {
+	/*
+	 * The service tells us it is really up: its consumer sets host_ready
+	 * once both PVG devices exist.  The WFI count is only a fallback for
+	 * the case where it is not consuming at all (HOST=1), and is generous
+	 * because the emulated distributor makes its boot slower.
+	 */
+	if (gh_lantern_host_ready())
+		return 1;
 	return ++gh_svc_wfis > GH_SVC_BOOT_WFIS;
 }
 
@@ -738,7 +695,6 @@ void gh_sched_quantum_leave(void)
 static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
 	u32 intid = grp ? icc_hppir1() : icc_hppir0();
-
 	if (grp && intid == GH_CNTHP_PPI) {
 		/* Time slice over: run the other guest. */
 		icc_eoir1(icc_iar1());
@@ -822,6 +778,9 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	 * physical one), so there is nothing to enable here -- the interface is
 	 * turned on when the service is loaded and off when XNU is loaded.
 	 */
+	/* EL2 uses the sysreg CPU interface and lets EL1 use it too. */
+	__asm__ volatile("msr s3_4_c12_c9_5, %0" :: "r"(0x9ull));
+	__asm__ volatile("isb");
 	{
 		u64 vtr;
 
