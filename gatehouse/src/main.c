@@ -955,6 +955,9 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	/* Read the service's SPI INTIDs from its device tree for the software
 	 * distributor, before the guest can touch the GIC. */
 	gh_svgic_init((const void *)gh_svc_dtb, dsize);
+	/* The service's interrupts come through the paravirtual controller,
+	 * not the GIC it does not have. */
+	gh_pv_init();
 
 	/* The service core comes up with its caches off and reads the window
 	 * and these globals straight from DRAM; clean the boot CPU's dirty

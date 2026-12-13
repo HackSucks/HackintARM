@@ -28,6 +28,7 @@ Usage:
         [--bootargs "..."]
 """
 import argparse
+import struct
 import sys
 
 import libfdt
@@ -121,6 +122,62 @@ def main():
         off = top_child(fdt, name)
         if off >= 0:
             fdt.del_node(off)
+
+    # Replace the physical GIC with the Lantern paravirtual interrupt
+    # controller.  Gatehouse owns the real GIC (XNU's) and never lets the
+    # service program it; instead it takes the service's own interrupts at
+    # EL2, records them in a shared pending bitmap, and raises HCR_EL2.VI.
+    # The service's irqchip driver (drivers/irqchip/irq-lantern.c) reads that
+    # bitmap.  So the GIC node goes away and the interrupt controller becomes
+    # a small MMIO node gatehouse traps, at the (now unused) distributor
+    # address.
+    gic = top_child(fdt, "intc")
+    if gic < 0:
+        sys.exit("service dtb: no GIC node to replace")
+    gic_ph = fdt.get_phandle(gic)
+    fdt.del_node(gic)
+
+    # A fresh phandle: the highest in the tree plus one.
+    max_ph = 0
+    off = fdt.first_subnode(0, quiet=_NF)
+    while off >= 0:
+        try:
+            max_ph = max(max_ph, fdt.get_phandle(off))
+        except libfdt.FdtException:
+            pass
+        off = fdt.next_subnode(off, quiet=_NF)
+    irq_ph = max_ph + 1
+
+    irq = fdt.add_subnode(0, "lantern-irq@8000000")
+    fdt.setprop(irq, "compatible", b"lantern,irqchip\0")
+    fdt.setprop(irq, "reg", struct.pack(">IIII", 0, 0x08000000, 0, 0x1000))
+    fdt.setprop(irq, "interrupt-controller", b"")
+    fdt.setprop(irq, "#interrupt-cells", struct.pack(">I", 3))
+    fdt.setprop(irq, "phandle", struct.pack(">I", irq_ph))
+
+    # Repoint every interrupt-parent that named the GIC; nodes that inherit
+    # the root's interrupt-parent come along for free.  Collect the offsets
+    # first: setprop() may move the struct block out from under the walk.
+    def walk(off):
+        yield off
+        child = fdt.first_subnode(off, quiet=_NF)
+        while child >= 0:
+            yield from walk(child)
+            child = fdt.next_subnode(child, quiet=_NF)
+
+    reparent = []
+    for off in walk(0):
+        po = fdt.first_property_offset(off, quiet=_NF)
+        while po >= 0:
+            prop = fdt.get_property_by_offset(po)
+            if (prop.name == "interrupt-parent" and
+                    len(prop) == 4 and
+                    prop.as_uint32() == gic_ph):
+                reparent.append(off)
+                break
+            po = fdt.next_property_offset(po, quiet=_NF)
+    for off in reparent:
+        fdt.setprop(off, "interrupt-parent", struct.pack(">I", irq_ph))
 
     # /chosen: the service's command line, and the initrd placeholders.
     chosen = top_child(fdt, "chosen")

@@ -124,6 +124,20 @@ void gh_stage2_init(void);
 #define GH_LANTERN_IRQ_GFX      0x31u
 
 /*
+ * The service's paravirtual interrupt controller (src/pvirq.c).  The service
+ * does not program the physical GIC; gatehouse owns it for XNU and forwards
+ * the service's own interrupts through this small MMIO window, at the (now
+ * unused) GIC distributor address, with HCR_EL2.VI as the doorbell.  The
+ * layout matches service/irqchip/irq-lantern.c.
+ */
+#define GH_PV_BASE              0x08000000ull
+#define GH_PV_SIZE              0x00001000ull
+#define GH_PV_WORDS             4u	/* 128 INTIDs */
+#define GH_PV_ACK               0x100u
+#define GH_PV_MASK              0x104u
+#define GH_PV_UNMASK            0x108u
+
+/*
  * SMP.
  *
  * XNU starts secondary CPUs through PSCI, which it calls with HVC, so CPU_ON
@@ -298,6 +312,18 @@ int  gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val);
 void gh_svgic_lend(void);
 void gh_svgic_yield(void);
 void gh_svgic_yield_ready(void);
+int  gh_svgic_owns_intid(u32 intid);
+void gh_svgic_configure(u32 intid);
+
+/* The service's paravirtual interrupt controller (src/pvirq.c). */
+void gh_pv_init(void);
+int  gh_pv_owns(u64 ipa);
+int  gh_pv_mmio(u64 ipa, u32 size, int wr, u64 *val);
+int  gh_pv_is_service(u32 intid);
+void gh_pv_phys_enable(u32 intid, int on);
+void gh_pv_post(u32 intid);
+void gh_pv_lend_enter(void);
+void gh_pv_lend_leave(void);
 void gh_sched_inject_pending(void);
 int  gh_handover_to_xnu(void);
 extern int gh_quantum_ms;

@@ -56,6 +56,11 @@ all: $(OUT)/service.img
 kernel: $(KERNEL_IMAGE)
 
 $(KERNEL_IMAGE): $(ROOT)/targets/$(TARGET)/kernel.fragment
+$(KERNEL_IMAGE): $(ROOT)/service/irqchip/irq-lantern.c
+	install -m 644 $(ROOT)/service/irqchip/irq-lantern.c \
+	    $(KERNEL_SRC)/drivers/irqchip/irq-lantern.c
+	grep -q 'irq-lantern' $(KERNEL_SRC)/drivers/irqchip/Makefile || \
+	    echo 'obj-y += irq-lantern.o' >> $(KERNEL_SRC)/drivers/irqchip/Makefile
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) tinyconfig
 	$(KERNEL_SRC)/scripts/kconfig/merge_config.sh -m -O $(KERNEL_SRC) \
 	    $(KERNEL_SRC)/.config $(ROOT)/targets/$(TARGET)/kernel.fragment

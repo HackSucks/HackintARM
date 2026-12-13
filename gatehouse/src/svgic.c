@@ -77,10 +77,40 @@ static void svgic_timer_on(void)
 
 	g[0x10080 / 4] |= m;				/* group 1 */
 	/* Priority must be below the CPU interface PMR or the interrupt is
-	 * never signalled -- the GIC reset value (0xff) is masked. */
+	 * never signalled -- the GIC reset value (0xff) is masked.  The
+	 * enable bits are the paravirtual driver's to set (see pvirq.c): the
+	 * guest unmasks an INTID when it is ready to receive it. */
 	for (i = 26; i <= 30; i++)
 		((volatile u8 *)g)[0x10400 + i] = 0x20;
-	g[0x10100 / 4] = m;				/* enable */
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void svgic_phys_cfg(u32 id);
+
+int gh_svgic_owns_intid(u32 id)
+{
+	return id < 256u && (sv_own[id / 32u] & (1u << (id % 32u))) != 0;
+}
+
+/* Apply one of the service's INTIDs to the physical distributor afresh.  The
+ * service's paravirtual driver does not go through this code (it never
+ * programs the GIC), so this is how a lend re-asserts the service's
+ * configuration after XNU has owned the distributor. */
+void gh_svgic_configure(u32 id)
+{
+	if (!sv_ok)
+		return;
+	if (id < 32u) {
+		volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+
+		g[0x10080 / 4] |= 1u << id;		/* group 1 */
+		((volatile u8 *)g)[0x10400 + id] = 0x20;
+	} else if (gh_svgic_owns_intid(id)) {
+		/* The service's SPIs are Group 1, so they arrive on the IRQ
+		 * vector and become plain vIRQs in the guest. */
+		sv_igroupr[id / 32u] |= 1u << (id % 32u);
+		svgic_phys_cfg(id);
+	}
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -123,6 +153,8 @@ static void svgic_parse_dtb(const u8 *dtb, u64 size)
 			while (p < end && *p)
 				p++;
 			p++;
+			/* Node names are padded to a 4-byte boundary. */
+			p = (const u8 *)(((u64)p + 3u) & ~3ull);
 		} else if (tok == 3) {		/* FDT_PROP */
 			u32 len, nameoff;
 			const char *name;
@@ -196,10 +228,12 @@ static u64 svgic_word(volatile u32 *reg, u32 byte, u32 size, int wr, u64 val)
 	    (byte * 8);
 	u32 v = *reg;
 
-	if (wr)
+	if (wr) {
 		v = (v & ~mask) | (((u32)val << (byte * 8)) & mask);
-	else
+		*reg = v;
+	} else {
 		v = (v >> (byte * 8)) & (mask >> (byte * 8));
+	}
 	return v;
 }
 
@@ -237,7 +271,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 	volatile u8 *db = (volatile u8 *)(u64)GH_GICD_BASE;
 	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
 	u64 off, base;
-	u32 byte, id, w, bit;
+	u32 byte, id, w;
 
 	if (!sv_ok)
 		return 0;
@@ -259,13 +293,19 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 			if (s < 0x80) {			/* IGROUPR0 */
 				*val = svgic_word(&sv_gicr_igroupr0, s & 3,
 				    size, wr, *val);
+				if (wr)
+					((volatile u32 *)(u64)GH_GICR0_BASE)
+					    [0x10080 / 4] = sv_gicr_igroupr0;
 				return 1;
 			}
 			if (s >= 0x100 && s < 0x180) {	/* ISENABLER0 */
 				*val = svgic_word(&sv_gicr_isen0,
 				    (s - 0x100) & 3, size, wr, *val);
-				if (wr)
+				if (wr) {
+					((volatile u32 *)(u64)GH_GICR0_BASE)
+					    [0x10100 / 4] = sv_gicr_isen0;
 					svgic_timer_on();
+				}
 				return 1;
 			}
 			if (s >= 0x180 && s < 0x200) {	/* ICENABLER0 */
@@ -273,6 +313,8 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 					u32 m = (u32)(((*val) & 0xffffffffu) <<
 					    (((s - 0x180) & 3) * 8));
 					sv_gicr_isen0 &= ~m;
+					((volatile u32 *)(u64)GH_GICR0_BASE)
+					    [0x10180 / 4] = m;
 				}
 				*val = 0;
 				return 1;
@@ -302,9 +344,14 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 				u32 i;
 
 				if (wr) {
-					for (i = 0; i < size; i++)
+					for (i = 0; i < size; i++) {
 						sv_gicr_ipri[b + i] =
 						    (u8)(*val >> (8 * i));
+						((volatile u8 *)
+						    (u64)GH_GICR0_BASE)
+						    [0x10400 + b + i] =
+						    sv_gicr_ipri[b + i];
+					}
 					return 1;
 				}
 				{

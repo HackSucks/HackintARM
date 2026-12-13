@@ -20,6 +20,11 @@ CONFIG_ARM_GIC=y
 CONFIG_ARM_GIC_V3=y
 CONFIG_ARM_GIC_V3_ITS=y
 CONFIG_ARM_ARCH_TIMER=y
+# The service does not use the physical GIC: gatehouse forwards its interrupts
+# through a shared pending bitmap and HCR_EL2.VI (see service/irqchip/
+# irq-lantern.c, installed into drivers/irqchip by the service Makefile and
+# built in with obj-y).  The GIC drivers stay enabled so the same kernel still
+# boots on real hardware; the service DTB simply carries no GIC node.
 CONFIG_PCI=y
 CONFIG_PCI_HOST_GENERIC=y
 CONFIG_PCI_MSI=y

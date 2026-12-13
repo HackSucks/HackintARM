@@ -1447,7 +1447,6 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 */
 		if (gh_overcommit && gh_sched_is_core0()) {
 			if (gh_vc_cur == GH_VC_SVC) {
-				gh_sched_inject_pending();
 				/* Service-first or lent: hand back to XNU (the
 				 * quantum timer does this when TWI is off). */
 				gh_handover_to_xnu();
@@ -1684,6 +1683,23 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			gh_lantern_deliver_irqs();
 			return elr + 4;
+		}
+
+		/*
+		 * The service's paravirtual interrupt controller lives at the
+		 * (unused) GIC distributor address.  The service's Linux has
+		 * no GIC driver, so this window is its only interrupt
+		 * hardware; check it before the software distributor.
+		 */
+		if ((iss & (1u << 24)) && gh_vc_cur == GH_VC_SVC &&
+		    gh_pv_owns(ipa)) {
+			u64 value = (srt == 31) ? 0 : regs[srt];
+
+			if (gh_pv_mmio(ipa, (u32)size, is_write, &value)) {
+				if (!is_write && srt != 31)
+					regs[srt] = value;
+				return elr + 4;
+			}
 		}
 
 		/*
