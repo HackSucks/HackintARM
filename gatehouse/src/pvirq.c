@@ -9,19 +9,24 @@
  * device tree carries a "lantern,irqchip" node instead, and gatehouse is the
  * only thing that ever touches the distributor on its behalf.
  *
- * When core 0 is lent to the service, gatehouse sets IMO/FMO so every
- * physical interrupt is taken at EL2.  There it decides, from ICC_HPPIR1_EL1:
+ * When core 0 is lent to the service, gatehouse runs it with IMO/FMO set so
+ * every physical interrupt is taken at EL2.  There it acknowledges, decides
+ * whose the interrupt is from the acked INTID, and then:
  *
- *   - the interrupt is XNU's: leave it pending and end the lend, so XNU gets
- *     it at EL1 as soon as the core is back;
- *   - the interrupt is the service's: acknowledge it, disable its source so a
- *     level interrupt cannot storm, record its number in the pending bitmap
- *     and raise HCR_EL2.VI.
+ *   - XNU's: put it back, leave it pending and end the lend, so XNU takes it
+ *     at EL1 as soon as the core is back;
+ *   - the service's: mask the source, record the number in the pending
+ *     bitmap and raise HCR_EL2.VI.
  *
- * The guest reads the bitmap in its IRQ entry and, when it has handled the
- * interrupt, writes the acknowledge register; that clears the bit and
- * re-enables the physical source.  mask/unmask are the guest's own
- * enable/disable, and map to the distributor's enable bits.
+ * The guest reads the bitmap in its IRQ entry and writes the acknowledge
+ * register when it has handled the interrupt; that clears the bit and
+ * unmasks the source.  mask/unmask are the guest's own enable/disable.
+ *
+ * PPIs (16..31) are shared, per-core state: XNU's PMU and the two guests'
+ * timers all live there.  A PPI is treated as the service's only when the
+ * service has unmasked it, its enable bit is never cleared here (that would
+ * take XNU's interrupt away), and the arch timer is masked through its own
+ * CTL.IMASK instead of the distributor.
  */
 #include "gh.h"
 
@@ -29,6 +34,13 @@
 static u32 pv_pending[GH_PV_WORDS];
 static u32 pv_masked[GH_PV_WORDS];
 static int pv_ready;
+
+/* The service's SPIs, built once from its device tree. */
+static u32 pv_list[GH_PV_WORDS * 32u];
+static u32 pv_nlist;
+
+/* The distributor configuration has been applied since XNU last owned it. */
+static int pv_configured;
 
 static inline int pv_test(const u32 *bm, u32 id)
 {
@@ -55,12 +67,25 @@ static int pv_any_pending(void)
 	return 0;
 }
 
+/* A pending interrupt the guest has not masked: the one case VI must be up. */
+static int pv_any_pending_unmasked(void)
+{
+	u32 i;
+
+	for (i = 0; i < GH_PV_WORDS; i++)
+		if (pv_pending[i] & ~pv_masked[i])
+			return 1;
+	return 0;
+}
+
 /*
- * HCR_EL2.VI injects a virtual IRQ at EL1.  With the physical interface routed
- * to EL2 and no virtual CPU interface (ICH_HCR_EL2.En == 0), this is the whole
- * delivery mechanism the service needs; the pending bitmap says which
- * interrupt it is.  The bit is level, so it must drop once the guest has
- * drained the bitmap or the guest would take the IRQ forever.
+ * HCR_EL2.VI injects a virtual IRQ at EL1.  With the physical interface
+ * routed to EL2 and no virtual CPU interface (ICH_HCR_EL2.En == 0), this is
+ * the whole delivery mechanism the service needs; the pending bitmap says
+ * which interrupt it is.  The bit is level, so it must drop once the guest has
+ * drained the bitmap, and must come back up when a lend starts with something
+ * still pending (an XNU interrupt can have ended the previous lend before the
+ * guest took it).
  */
 static void pv_set_vi(int on)
 {
@@ -70,7 +95,7 @@ static void pv_set_vi(int on)
 		return;
 	__asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
 	if (on)
-		hcr |= 1ull << 7;		/* VI */
+		hcr |= 1ull << 7;
 	else
 		hcr &= ~(1ull << 7);
 	__asm__ volatile("msr hcr_el2, %0\n\tisb" :: "r"(hcr));
@@ -91,37 +116,85 @@ void gh_pv_phys_enable(u32 id, int on)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-/*
- * Is this INTID one the service may receive?  Its own SPIs come from its
- * device tree (the software distributor already parsed them), and the arch
- * timer's PPIs are the service's too.  Everything else belongs to XNU.
- */
-int gh_pv_is_service(u32 intid)
+static int pv_phys_enabled(u32 id)
 {
-	/*
-	 * The core's PPIs belong to whoever is running: only the two guests'
-	 * timers and the PMU use them, and the timer registers are swapped
-	 * with the guest contexts.  The one exception is CNTHP, which is
-	 * gatehouse's own lend quantum.
-	 */
-	if (intid >= 16u && intid <= 31u)
-		return intid != GH_CNTHP_PPI;
-	return gh_svgic_owns_intid(intid);
+	if (id < 32u)
+		return (((volatile u32 *)(u64)GH_GICR0_BASE)[0x10100u / 4] >>
+		    id) & 1u;
+	return (((volatile u32 *)(u64)GH_GICD_BASE)[(0x100u / 4) + id / 32u] >>
+	    (id % 32u)) & 1u;
 }
 
 /*
- * The caller has already acknowledged the physical interrupt.  Disable the
- * source (so a level interrupt waits for the guest), remember it, and wake the
- * guest with a virtual IRQ.
+ * Mask or unmask the arch timer through its own control register.  Its PPI
+ * enable bit is shared with XNU's timer on this core, so clearing it here
+ * would stop XNU's timer too; IMASK is private to the guest whose CTL/CVAL
+ * gatehouse swapped in.
  */
+static void pv_timer_imask(u32 id, int on)
+{
+	u64 v;
+
+	if (id == 27u) {				/* CNTV */
+		__asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(v));
+		v = on ? (v | 2u) : (v & ~2ull);
+		__asm__ volatile("msr cntv_ctl_el0, %0\n\tisb" :: "r"(v));
+	} else if (id == 30u) {				/* CNTP */
+		__asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(v));
+		v = on ? (v | 2u) : (v & ~2ull);
+		__asm__ volatile("msr cntp_ctl_el0, %0\n\tisb" :: "r"(v));
+	}
+}
+
+static void pv_mask_source(u32 id)
+{
+	if (id == 27u || id == 30u)
+		pv_timer_imask(id, 1);
+	else if (id >= 32u)
+		gh_pv_phys_enable(id, 0);
+	/* Other PPIs are shared: leave the source alone. */
+}
+
+static void pv_unmask_source(u32 id)
+{
+	if (id == 27u || id == 30u)
+		pv_timer_imask(id, 0);
+	else if (id >= 32u)
+		gh_pv_phys_enable(id, 1);
+}
+
+/*
+ * Is this INTID the service's?  SGIs are XNU's, CNTHP is gatehouse's quantum,
+ * a PPI is the service's only once the service has unmasked it (the enable
+ * bit alone is shared with XNU), and the SPIs come from the service's tree.
+ */
+int gh_pv_is_service(u32 intid)
+{
+	if (intid < 16u)
+		return 0;
+	if (intid == GH_CNTHP_PPI)
+		return 0;
+	if (intid < 32u)
+		return !pv_test(pv_masked, intid);
+	return gh_svgic_owns_intid(intid);
+}
+
 void gh_pv_post(u32 intid)
 {
 	if (intid >= GH_PV_WORDS * 32u)
 		return;
-	gh_pv_phys_enable(intid, 0);
+	pv_mask_source(intid);
 	pv_set(pv_pending, intid);
 	if (!pv_test(pv_masked, intid))
 		pv_set_vi(1);
+}
+
+/* Not the service's and no XNU yet: mask it and drop it. */
+void gh_pv_silence(u32 intid)
+{
+	if (intid >= GH_PV_WORDS * 32u)
+		return;
+	pv_mask_source(intid);
 }
 
 /* The guest acknowledged through the "lantern,irqchip" window. */
@@ -131,7 +204,7 @@ static void pv_ack(u32 intid)
 		return;
 	pv_clr(pv_pending, intid);
 	if (!pv_test(pv_masked, intid))
-		gh_pv_phys_enable(intid, 1);
+		pv_unmask_source(intid);
 	if (!pv_any_pending())
 		pv_set_vi(0);
 }
@@ -141,7 +214,7 @@ static void pv_mask(u32 intid)
 	if (intid >= GH_PV_WORDS * 32u)
 		return;
 	pv_set(pv_masked, intid);
-	gh_pv_phys_enable(intid, 0);
+	pv_mask_source(intid);
 	pv_clr(pv_pending, intid);
 	if (!pv_any_pending())
 		pv_set_vi(0);
@@ -152,8 +225,15 @@ static void pv_unmask(u32 intid)
 	if (intid >= GH_PV_WORDS * 32u)
 		return;
 	pv_clr(pv_masked, intid);
-	gh_pv_phys_enable(intid, 1);
-	if (pv_any_pending())
+	/*
+	 * A PPI's enable bit is shared, but setting it only adds this core's
+	 * use of an INTID the guest asked for; clearing is what would hurt
+	 * XNU, and nothing here clears it.
+	 */
+	if (intid < 32u)
+		gh_pv_phys_enable(intid, 1);
+	pv_unmask_source(intid);
+	if (pv_any_pending_unmasked())
 		pv_set_vi(1);
 }
 
@@ -195,28 +275,55 @@ int gh_pv_mmio(u64 ipa, u32 size, int wr, u64 *val)
 }
 
 /*
- * Start a lend: the distributor is XNU's, so a guest that reset it may have
- * cleared the configuration and enables the service needs.  Re-assert the
- * service's INTIDs, then let the guest wake on its own interrupts.
+ * Start a lend.  The distributor belongs to XNU, so its configuration and
+ * enables for the service's SPIs are only (re)written when XNU has owned the
+ * GIC since the last time (its boot initialises everything).  After that the
+ * per-lend work is a handful of enable checks, keeping the lend cheap.
  */
 void gh_pv_lend_enter(void)
 {
 	u32 i;
 
-	pv_set_vi(0);
-	for (i = 0; i < GH_PV_WORDS * 32u; i++) {
-		if (!gh_pv_is_service(i))
-			continue;
-		gh_svgic_configure(i);
-		if (!pv_test(pv_masked, i))
-			gh_pv_phys_enable(i, 1);
+	if (!pv_configured) {
+		for (i = 0; i < pv_nlist; i++)
+			gh_svgic_configure(pv_list[i]);
+		for (i = 27u; i <= 30u; i++)
+			gh_svgic_configure(i);
+		pv_configured = 1;
 	}
-	__asm__ volatile("dsb sy" ::: "memory");
+
+	for (i = 0; i < pv_nlist; i++) {
+		u32 id = pv_list[i];
+		int want = !pv_test(pv_masked, id);
+
+		if (want != pv_phys_enabled(id))
+			gh_pv_phys_enable(id, want);
+	}
+
+	/*
+	 * A service interrupt can be posted and then stranded when an XNU
+	 * interrupt ends the lend before the guest takes it.  Its bit is still
+	 * set, so the lend must start with VI up or the service waits forever.
+	 */
+	if (pv_any_pending_unmasked())
+		pv_set_vi(1);
 }
 
 void gh_pv_lend_leave(void)
 {
+	u32 i;
+
 	pv_set_vi(0);
+	/* PPIs are shared and stay enabled; only the service's SPIs go away. */
+	for (i = 0; i < pv_nlist; i++)
+		if (pv_phys_enabled(pv_list[i]))
+			gh_pv_phys_enable(pv_list[i], 0);
+}
+
+/* XNU is about to own the GIC again; its init may rewrite the distributor. */
+void gh_pv_forget_config(void)
+{
+	pv_configured = 0;
 }
 
 void gh_pv_init(void)
@@ -228,20 +335,20 @@ void gh_pv_init(void)
 		/*
 		 * Everything starts masked.  The guest unmasks an INTID when
 		 * it starts that interrupt (request_irq / enable_percpu_irq);
-		 * only then is the physical source enabled.  A source the
-		 * guest has not asked for must stay quiet, or gatehouse would
-		 * post an interrupt the guest has no handler for and the
-		 * pending bit could never be cleared.
+		 * only then is it the service's, and only then is a source
+		 * enabled.  A source the guest has not asked for must stay
+		 * quiet, or gatehouse could post an interrupt the guest has no
+		 * handler for and whose bit could never be cleared.
 		 */
 		pv_masked[i] = 0xffffffffu;
 	}
+
+	pv_nlist = 0;
+	for (i = 32u; i < GH_PV_WORDS * 32u; i++)
+		if (gh_svgic_owns_intid(i))
+			pv_list[pv_nlist++] = i;
+
+	pv_configured = 0;
 	pv_ready = 1;
-	gh_log("pvirq: ready\n");
+	gh_loghex("pvirq: service INTIDs ", pv_nlist);
 }
-
-/* Called from the EL2 IRQ path for a service interrupt it just masked. */
-void gh_pv_service_irq(u32 intid)
-{
-	gh_pv_post(intid);
-}
-

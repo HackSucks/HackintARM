@@ -1392,6 +1392,7 @@ int gh_handover_to_xnu(void)
 	gh_log("sched: caches+TLB purged for XNU\n");
 	gh_xnu_booted = 1;
 	gh_svc_ready = 1;
+	gh_pv_forget_config();
 	gh_switch_next = &gh_vc[GH_VC_XNU];
 	return 1;
 }

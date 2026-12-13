@@ -247,9 +247,15 @@ fi
 # Input devices.  The guest's own AppleVirtIOInput driver classifies a
 # virtio-input device from its capabilities: EV_ABS with ABS_X/ABS_Y is a
 # "Trackpad", EV_REL a "Mouse", EV_KEY a "Keyboard".  So virtio-tablet is the
-# absolute pointer and virtio-keyboard the keyboard.  INPUT selects which are
-# attached (tablet, keyboard, both, none, usb) for bring-up experiments.
-case "${INPUT:-both}" in
+# absolute pointer and virtio-keyboard the keyboard.
+#
+# The default is the USB path, not virtio: it is the one shape that also
+# works on bare metal, where there is no virtio-input and the guest has to see
+# the pointer and the keyboard as USB HID devices.  `qemu-xhci` plus
+# `usb-tablet` and `usb-kbd` gives macOS exactly that, and it is a single PCIe
+# function, so it fits the one INTx line the layout above allows.  INPUT selects
+# the shape (usb, tablet, keyboard, both, mouse, none) for bring-up experiments.
+case "${INPUT:-usb}" in
 	tablet)   INPUT_ARGS=(-device "virtio-tablet-pci,disable-legacy=on,addr=0x3")
 		  ROOT_SLOT=0x4 ;;
 	mouse)    INPUT_ARGS=(-device "virtio-mouse-pci,disable-legacy=on,addr=0x3")

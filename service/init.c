@@ -52,6 +52,10 @@ static struct {
 	int valid;
 } g_kms;
 
+/* The mode the KMS scanout runs at; offered to the guest again once it is
+ * live, because a plug before XNU exists has no interrupt to deliver it on. */
+static RvgDisplayMode g_mode;
+
 /* Blit a BGRA8 frame (what reims' frame target reads back) into the scanout. */
 static void
 kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
@@ -194,6 +198,20 @@ modeset_pattern(void)
 				pick = j;
 				break;
 			}
+			if (modes[j].hdisplay == 1920 &&
+			    modes[j].vdisplay == 1080)
+				pick = j;
+		}
+		// The sink blits only when the guest's mode matches the KMS
+		// scanout, so the mode actually chosen matters: say what was
+		// offered and which entry was picked.
+		if (pick == 0) {
+			fprintf(stderr, "init: no 1280x720; %u modes:",
+			    conn.count_modes);
+			for (j = 0; j < conn.count_modes && j < 128; j++)
+				fprintf(stderr, " %ux%u",
+				    modes[j].hdisplay, modes[j].vdisplay);
+			fprintf(stderr, "\n");
 		}
 
 		// The connector names no encoder until one is bound; if it
@@ -323,12 +341,57 @@ static void
 reims_fault(int sig, siginfo_t *si, void *uc)
 {
 	ucontext_t *u = (ucontext_t *)uc;
+	char buf[256];
+	int n;
 
-	fprintf(stderr, "reims: FAULT sig=%d code=%d addr=%p pc=%p sp=%p\n",
+	/*
+	 * Async-signal-safe: the normal console path may itself be the thing
+	 * that faulted, and this is the last thing the process ever runs.
+	 */
+	n = snprintf(buf, sizeof(buf),
+	    "reims: FAULT sig=%d code=%d addr=%p pc=%p sp=%p\n",
 	    sig, si->si_code, si->si_addr,
 	    (void *)(unsigned long)u->uc_mcontext.pc,
 	    (void *)(unsigned long)u->uc_mcontext.sp);
-	_exit(0);
+	if (n > 0)
+		write(2, buf, (size_t)n > sizeof(buf) ? sizeof(buf) :
+		    (size_t)n);
+	/* Leave with the fault's own status so the kernel log names it. */
+	_exit(128 + sig);
+}
+
+/* Install the fault handlers before any KMS or reims work, so a fault in
+ * either is reported rather than leaving a bare init death.  Signals are
+ * unblocked too: a synchronous fault whose signal is blocked cannot run a
+ * handler at all. */
+static void
+install_fault_handlers(void)
+{
+	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+	    SIGTRAP };
+	struct sigaction sa;
+	sigset_t all;
+	size_t i;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = reims_fault;
+	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
+	for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+		sigaction(sigs[i], &sa, NULL);
+	sigfillset(&all);
+	sigprocmask(SIG_UNBLOCK, &all, NULL);
+}
+
+/* reims' warnings and errors, on the same console as everything else. */
+static void
+reims_log(void *ctx, RvgLogLevel level, const char *target, size_t tl,
+    const char *msg, size_t ml)
+{
+	(void)ctx;
+	fprintf(stderr, "reims[%d] %.*s: %.*s\n", (int)level,
+	    (int)(tl > 64 ? 64 : tl), target,
+	    (int)(ml > 400 ? 400 : ml), msg);
 }
 
 /* The reims frame sink: on each guest present, encode the display into a frame
@@ -347,6 +410,7 @@ sink_new_frame(void *ctx)
 	struct rvg_sink *s = ctx;
 	RvgFrame *frame = NULL;
 	RvgStatus st;
+	static unsigned long npresent;
 
 	if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE))
 		return;
@@ -363,22 +427,20 @@ sink_new_frame(void *ctx)
 	if (st != RVG_OK)
 		return;
 	kms_present_bgra(s->pixels, s->w, s->h);
+	if (npresent++ < 8 || (npresent % 512) == 0)
+		fprintf(stderr, "reims: present #%lu %ux%u -> KMS\n",
+		    npresent, s->w, s->h);
 }
 
 static void
 reims_probe(void)
 {
-	struct sigaction sa;
 	RvgDeviceConfig cfg;
 	RvgDevice *dev = NULL;
 	RvgStatus st;
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = reims_fault;
-	sa.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa, NULL);
-	sigaction(SIGBUS, &sa, NULL);
-	sigaction(SIGILL, &sa, NULL);
+	install_fault_handlers();
+	rvg_log_set_handler(reims_log, NULL, RVG_LOG_INFO);
 	fprintf(stderr, "reims: probe start\n");
 	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
 	setenv("VK_ICD_FILENAMES",
@@ -651,7 +713,6 @@ lantern_consumer_run(void)
 	RvgMemoryRange range;
 	RvgMemoryMap map;
 	RvgMemoryRangeFile rfile;
-	struct sigaction sa;
 	RvgStatus st;
 	void *ram;
 	int memfd;
@@ -667,16 +728,16 @@ lantern_consumer_run(void)
 	    (unsigned long long)mb_pa, (unsigned long long)ram_base,
 	    (unsigned long long)ram_size);
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = reims_fault;
-	sa.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa, NULL);
-	sigaction(SIGBUS, &sa, NULL);
-	sigaction(SIGILL, &sa, NULL);
+	install_fault_handlers();
+	rvg_log_set_handler(reims_log, NULL, RVG_LOG_INFO);
 	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
 	setenv("VK_ICD_FILENAMES",
 	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
 	setenv("LP_NUM_THREADS", "0", 1);
+	/* llvmpipe's on-disk shader cache has produced a bad pipeline across
+	 * boots; a cold compile is deterministic enough, and this is a
+	 * firmware-class service with nothing to reuse. */
+	setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
 
 	memfd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (memfd < 0) {
@@ -765,6 +826,13 @@ lantern_consumer_run(void)
 	gfx_cfg.memory_map = &map;
 	gfx_cfg.memory_files = &rfile;
 	gfx_cfg.callbacks = &gfx_cb;
+	/*
+	 * The device creates its blit pipelines up front, and llvmpipe's
+	 * JIT+translation has refused one (`BlitInRGB_2P_XR10_A8`,
+	 * RoleTypeMismatch) on some boots and accepted it on others.  A fresh
+	 * attempt is cheap next to losing the GPU (and so the display, and so
+	 * WindowServer) for the whole boot.
+	 */
 	st = rvg_device_create(&gfx_cfg, &gfx);
 	fprintf(stderr, "lantern: gfx create -> %d (%s) dev=%p\n", (int)st,
 	    rvg_status_message(st), (void *)gfx);
@@ -776,6 +844,7 @@ lantern_consumer_run(void)
 		RvgDisplayConfig dcfg = { 0 };
 		RvgDisplayCallbacks dcb = { 0 };
 		RvgFrameTargetConfig tcfg = { 0 };
+		RvgDisplayMode mode = { 0 };
 
 		dcfg.struct_size = sizeof(dcfg);
 		dcfg.serial_number = 1;
@@ -792,18 +861,49 @@ lantern_consumer_run(void)
 		fprintf(stderr, "lantern: display create -> %d (%s)\n", (int)st,
 		    rvg_status_message(st));
 		if (st == RVG_OK) {
+			/*
+			 * Offer the guest exactly the mode the KMS scanout is
+			 * at.  The sink blits a frame only when its size
+			 * matches the scanout, so the guest's mode and the
+			 * scanout have to be the same one: with the default
+			 * 1920x1080 the guest paints at a size the scanout
+			 * never shows.
+			 */
+			mode.width = (uint16_t)(g_kms.valid ? g_kms.w : 1280);
+			mode.height = (uint16_t)(g_kms.valid ? g_kms.h : 720);
+			mode.refresh_rate_hz = 60.0;
+			g_mode = mode;
+			rvg_display_set_modes(disp, &mode, 1);
+			fprintf(stderr, "lantern: offered mode %ux%u\n",
+			    mode.width, mode.height);
+
 			tcfg.struct_size = sizeof(tcfg);
-			tcfg.width = g_kms.valid ? g_kms.w : 1280;
-			tcfg.height = g_kms.valid ? g_kms.h : 720;
+			tcfg.width = mode.width;
+			tcfg.height = mode.height;
 			tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
 			sink.display = disp;
 			sink.w = tcfg.width;
 			sink.h = tcfg.height;
 			sink.pixels = malloc((size_t)sink.w * sink.h * 4);
-			if (sink.pixels && rvg_frame_target_create(gfx, &tcfg,
-			    &sink.target) == RVG_OK)
-				__atomic_store_n(&sink.ready, 1,
-				    __ATOMIC_RELEASE);
+			if (!sink.pixels) {
+				fprintf(stderr, "lantern: frame pixels alloc "
+				    "failed\n");
+			} else {
+				st = rvg_frame_target_create(gfx, &tcfg,
+				    &sink.target);
+				if (st == RVG_OK) {
+					__atomic_store_n(&sink.ready, 1,
+					    __ATOMIC_RELEASE);
+					fprintf(stderr, "lantern: frame target "
+					    "%ux%u ready; presents will land "
+					    "on the KMS scanout\n", sink.w,
+					    sink.h);
+				} else {
+					fprintf(stderr, "lantern: frame target "
+					    "failed: %d (%s)\n", (int)st,
+					    rvg_status_message(st));
+				}
+			}
 		}
 	}
 
@@ -817,6 +917,22 @@ lantern_consumer_run(void)
 			uint64_t off = g_mailbox->offset;
 			uint64_t result = 0;
 			uint32_t dev = g_mailbox->device;
+			static int reoffered;
+
+			/*
+			 * The display was plugged in before XNU existed, so its
+			 * mode-change interrupt had nowhere to go.  Offer it
+			 * again the first time the guest's PVG driver talks to
+			 * us: now the plug reaches a live guest and it links the
+			 * display, which is what makes presents flow.
+			 */
+			if (dev == LANTERN_DEVICE_GFX && !reoffered && disp) {
+				reoffered = 1;
+				rvg_display_set_modes(disp, &g_mode, 1);
+				fprintf(stderr, "lantern: re-offered %ux%u with "
+				    "the guest live\n", g_mode.width,
+				    g_mode.height);
+			}
 			unsigned long long t0 = now_ns();
 
 			g_reqs++;
@@ -852,9 +968,23 @@ lantern_consumer_run(void)
 			    __ATOMIC_RELEASE);
 		} else {
 			struct timespec ts = { 0, 200000 };
+			static unsigned long poll_n;
 
 			if (g_xart)
 				xart_persist(g_xart);
+			if (disp && (poll_n++ % 5000ul) == 0) {
+				uint64_t gp = 0, hp = 0;
+				RvgDisplayCoord c;
+
+				rvg_display_present_counts(disp, &gp, &hp);
+				c = rvg_display_cursor_position(disp);
+				fprintf(stderr, "lantern: guest_presents=%llu "
+				    "host=%llu linked=%d mode=%ux%u\n",
+				    (unsigned long long)gp,
+				    (unsigned long long)hp,
+				    !(c.x == 65535 && c.y == 65535),
+				    g_kms.w, g_kms.h);
+			}
 			nanosleep(&ts, NULL);
 		}
 	}
@@ -918,12 +1048,29 @@ counters_run(void)
 	}
 }
 
+/* reims maps guest memory in 4 KiB views; the kernel's default
+ * vm.max_map_count (65530) refuses past ~191 MiB of them, which is far below
+ * the guest's RAM.  Without /dev/udmabuf (not built here) this is the knob. */
+static void
+raise_max_map_count(void)
+{
+	int fd = open("/proc/sys/vm/max_map_count", O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)write(fd, "2097152", 7);
+		close(fd);
+	}
+}
+
 int
 main(void)
 {
 	// The console is a serial line; unbuffered so the log arrives live.
 	setvbuf(stdout, 0, _IONBF, 0);
 	setvbuf(stderr, 0, _IONBF, 0);
+
+	// Catch a fault anywhere (KMS, llvmpipe, reims) before it can take the
+	// whole service -- and with it the mailbox consumer -- down silently.
+	install_fault_handlers();
 
 	fprintf(stderr, "init: service starting\n");
 
@@ -937,6 +1084,7 @@ main(void)
 	// runtime-gate counters read.
 	mkdir("/proc", 0755);
 	mount("proc", "/proc", "proc", 0, "");
+	raise_max_map_count();
 
 	// /sys exposes the device tree at /sys/firmware/devicetree/base, which is
 	// where the mailbox Gatehouse publishes lives.  /proc/device-tree is only

@@ -533,6 +533,7 @@ static inline u32 icc_hppir1(void)
 	return (u32)v;
 }
 
+static inline u32 icc_hppir0(void) __attribute__((unused));
 static inline u32 icc_hppir0(void)
 {
 	u64 v;
@@ -802,17 +803,38 @@ void gh_sched_quantum_leave(void)
  * Group 0 on the FIQ vector.  CNTHP (Group 1) ends a symmetric slice when one
  * is armed; with the cooperative model it never is.
  */
+/* Put an interrupt we only acknowledged to inspect back into the pending
+ * state, so XNU sees it when the core returns.  A level interrupt re-pends by
+ * itself after its EOI; this is what makes an edge one (or an SGI) survive the
+ * handoff. */
+static void gh_irq_repend(u32 intid)
+{
+	if (intid < 32u)
+		((volatile u32 *)(u64)GH_GICR0_BASE)[0x200u / 4] = 1u << intid;
+	else
+		((volatile u32 *)(u64)GH_GICD_BASE)[(0x200u / 4) + intid / 32u] =
+		    1u << (intid % 32u);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
-	u32 intid = grp ? icc_hppir1() : icc_hppir0();
 	u32 p;
 
-	if (intid >= 1020u)
+	/*
+	 * Acknowledge first and decide from the acked number.  Reading
+	 * ICC_HPPIR1_EL1 and then acking with ICC_IAR1_EL1 races with an
+	 * interrupt that becomes pending in between: the two can name
+	 * different INTIDs.  Acting on the stale one fed CNTHP to the
+	 * paravirtual path, which both lost the quantum and disabled PPI 26.
+	 */
+	p = grp ? icc_iar1() : icc_iar0();
+	if (p >= 1020u)
 		return 0;
 
-	if (grp && intid == GH_CNTHP_PPI) {
+	if (grp && p == GH_CNTHP_PPI) {
 		/* The lend quantum expired (or the service boot poll ticked). */
-		icc_eoir1(icc_iar1());
+		icc_eoir1(p);
 		cntp_disarm();
 		if (gh_vc_cur == GH_VC_SVC && !gh_xnu_booted) {
 			/* Service-first: stay with it until it is really up. */
@@ -827,46 +849,36 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 		return 1;
 	}
 
-	/*
-	 * Only the service ever runs with IMO/FMO set, so a lower-EL IRQ or
-	 * FIQ reached EL2 only while the service holds core 0.  Decide whether
-	 * the interrupt is the service's own or XNU's from the INTID alone:
-	 * the service's SPIs come from its device tree and its arch-timer PPIs
-	 * are fixed.  XNU's are left pending -- gatehouse acks nothing -- and
-	 * the lend ends so XNU gets them the moment the core is back.
-	 */
-	if (gh_xnu_booted && !gh_pv_is_service(intid)) {
+	if (gh_xnu_booted && !gh_pv_is_service(p)) {
+		/*
+		 * XNU's interrupt, acknowledged only to find out whose it is.
+		 * Put it back and end the lend: XNU takes it at EL1 as soon as
+		 * the physical CPU interface is its again.
+		 */
+		gh_irq_repend(p);
+		if (grp)
+			icc_eoir1(p);
+		else
+			icc_eoir0(p);
 		gh_switch_next = &gh_vc[GH_VC_XNU];
 		gh_vcpu_switch(frame);
 		return 1;
 	}
 
 	/*
-	 * A service interrupt.  Acknowledge the physical source, mask it (so a
-	 * level interrupt cannot storm while the guest handles it), deactivate
-	 * it, and wake the guest with HCR_EL2.VI.  The guest's acknowledge
-	 * through the paravirtual window unmasks it again.
+	 * The service's own (or, before XNU has booted, anything that is not
+	 * CNTHP): mask the source so a level interrupt cannot storm while the
+	 * guest handles it, deactivate it, and wake the guest with
+	 * HCR_EL2.VI.  The guest's acknowledge unmasks it again.
 	 */
-	p = grp ? icc_iar1() : icc_iar0();
-	if (p >= 1020u)
-		return 0;
-
-	if (gh_pv_is_service(p) || !gh_xnu_booted) {
-		gh_pv_phys_enable(p, 0);
-		if (grp)
-			icc_eoir1(p);
-		else
-			icc_eoir0(p);
-		if (gh_pv_is_service(p))
-			gh_pv_post(p);
-	} else {
-		/* Not the service's and no XNU yet: just silence it. */
-		gh_pv_phys_enable(p, 0);
-		if (grp)
-			icc_eoir1(p);
-		else
-			icc_eoir0(p);
-	}
+	if (gh_pv_is_service(p))
+		gh_pv_post(p);
+	else
+		gh_pv_silence(p);
+	if (grp)
+		icc_eoir1(p);
+	else
+		icc_eoir0(p);
 	return 0;
 }
 
