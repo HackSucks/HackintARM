@@ -88,8 +88,20 @@ void gh_stage2_init(void);
 #define GH_AES0_BASE            0x0b020000ull
 #define GH_AES1_BASE            0x0b032000ull
 #define GH_AES_WINDOW_SIZE      0x00004000ull
-#define GH_AES_IRQ_ID           0x32u
-
+/*
+ * XNU's software-pended interrupts.  These must NOT overlap the service's
+ * own INTIDs: the service's DTB derives from QEMU's machine tree, whose
+ * virtio-mmio slots occupy raw GIC ids 0x30..0x51 (SPI 16 upwards).  The
+ * reference AVP tree uses 0x30/0x31/0x32, which are exactly the first three
+ * service devices; because both guests share one physical distributor,
+ * whatever the service owns gatehouse cannot also pend for XNU.  XNU's
+ * virtual devices therefore use the top of QEMU's 256-INTID space, clear of
+ * the virtio-mmio slots, the PCIe INTx lines (35..38) and the GICv2m MSI
+ * window.
+ */
+#define GH_AES_IRQ_ID           0xc2u
+#define GH_LANTERN_IRQ_GFX      0xc1u
+#define GH_LANTERN_IRQ_IOSFC    0xc0u
 /*
  * The GPU's VRAM carveout: the top of DRAM.  Apple's iBoot fills /vram with a
  * range like this, and IOSurfaceRoot::start registers the "PurpleGfxMem"
@@ -112,16 +124,16 @@ void gh_stage2_init(void);
  * GICD; the authentic VMApple machine places it at 0x10000000.  Machine
  * description, like the windows above. */
 #define GH_GICD_BASE            0x08000000ull
-/* GICv3 redistributor region; CPU 0's RD is the first 0x20000-byte frame.
- * The overcommit scheduler only time-shares core 0, so this is the one whose
- * per-core state has to move with the resident guest. */
+/* GICv3 redistributor region; CPU 0's RD is the first 0x20000-byte frame and
+ * each core's follows at GH_GICR_SIZE intervals.  Every core's frame holds
+ * per-core state (SGI/PPI enables, pending, active) that has to move with the
+ * guest resident on that core. */
 #define GH_GICR0_BASE           0x080a0000ull
 /* One core's redistributor frame.  Core 0's is trapped to Trestle so a guest's
  * GIC init cannot disable the EL2 preempt PPI. */
 #define GH_GICR_SIZE            0x00020000ull
 /* The EL2 physical timer's PPI (QEMU virt), the overcommit preempt source. */
 #define GH_CNTHP_PPI            26u
-#define GH_LANTERN_IRQ_GFX      0x31u
 
 /*
  * The service's paravirtual interrupt controller (src/pvirq.c).  The service
@@ -202,6 +214,22 @@ void gh_psci_bringup_secondaries(void);
 
 extern u32 gh_svc_core;         /* first physical core the service runs on */
 extern u32 gh_svc_cores;        /* service vCPUs (1 for the first slice) */
+/*
+ * Diagnostic pin for the overcommit scheduler: when >= 0, only that core may
+ * lend itself to the service (every other core re-executes its trapped access
+ * and retries).  -1 leaves the service free to migrate to any core.  Not part
+ * of the design -- the service is meant to run on any core -- but it isolates
+ * "the EL1 context does not survive a save/restore" from "it does not survive
+ * a change of core".
+ */
+extern int gh_svc_pin_core;
+/*
+ * The lent-service CNTHP budget, in milliseconds.  0 means the service is
+ * never time-sliced once XNU is up: it is only switched out at its own WFI
+ * (cooperative).  Before XNU is up the arm always runs, because it drives the
+ * handover poll.
+ */
+extern int gh_svc_quantum_ms;
 extern u64 gh_svc_entry;        /* Linux Image entry, physical */
 extern u64 gh_svc_dtb;          /* service device tree, physical */
 extern u64 gh_svc_win_base;     /* service RAM window, for the handover flush */
@@ -211,15 +239,18 @@ void gh_service_bringup(void);
 
 /*
  * The vCPU scheduler (docs/two-guest.md).  With `overcommit` the service is
- * not a separate physical core: Gatehouse time-shares it with XNU on core 0,
- * switching at the traps both guests already take to EL2 (WFI, and later the
+ * not a separate physical core: Gatehouse time-shares it with XNU on any
+ * core, switching at the traps both guests already take to EL2 (WFI and the
  * Lantern doorbell).  A switch saves the whole EL1 context of the running
  * guest and restores the other's, so each guest keeps its own MMU, vectors,
  * stack, FP/SIMD, PAC keys and physical timer while sharing the core.
  *
- * gh_vc[XNU] / gh_vc[SVC] hold the two contexts; gh_vc_cur is whoever runs on
- * core 0.  The trap path checks gh_switch_next after every trap and, when it
- * is set, switches instead of returning to the same guest.
+ * XNU keeps one context per physical core (gh_vc_xnu[]); the service is a
+ * uniprocessor guest, so it has a single context (gh_vc_svc) that only one
+ * core may run at a time (the scheduler's service lock).  gh_vc_cur[] and
+ * gh_switch_next[] are per-core.  The trap path checks the current core's
+ * gh_switch_next[] after every trap and, when it is set, switches instead of
+ * returning to the same guest.
  */
 #ifndef GH_VCPU_CTX_DEFINED
 #define GH_VCPU_CTX_DEFINED
@@ -232,6 +263,7 @@ struct gh_vcpu_ctx {
 	u64 fpcr, fpsr;
 	u64 cntp_ctl, cntp_cval;
 	u64 cntv_ctl, cntv_cval;	/* the virtual timer the service uses */
+	u64 cntkctl_el1;		/* per-core EL1 counter access control */
 	u64 elr_el1, spsr_el1;
 	/*
 	 * FEAT_S1PIE / FEAT_TCR2.  With permission indirection on (TCR2_EL1),
@@ -285,9 +317,10 @@ struct gh_vcpu_ctx {
 #endif
 #define GH_VC_XNU 0
 #define GH_VC_SVC 1
-extern struct gh_vcpu_ctx gh_vc[2];
-extern int gh_vc_cur;
-extern struct gh_vcpu_ctx *gh_switch_next;
+extern struct gh_vcpu_ctx gh_vc_svc;
+extern struct gh_vcpu_ctx gh_vc_xnu[GH_MAX_CPUS];
+extern int gh_vc_cur[GH_MAX_CPUS];
+extern struct gh_vcpu_ctx *gh_switch_next[GH_MAX_CPUS];
 extern int gh_overcommit;
 extern int gh_xnu_booted;
 extern int gh_svc_ready;
@@ -298,6 +331,10 @@ void gh_sched_start(void) __attribute__((noreturn));
 void gh_sched_start_frame(u64 *frame);
 void gh_vcpu_switch(u64 *frame);
 void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *frame);
+/* Per-core scheduler entry points (see src/sched.c). */
+int  gh_sched_guest(void);		/* guest running on this core */
+int  gh_sched_service_owner(void);	/* core running the service, or -1 */
+u64  gh_gicr_self(void);		/* this core's redistributor frame */
 /* el2.S: the boundary of the guest's bounded slice -- enters/leaves the state
  * where the EL2 physical timer preempts the service, and the EL2 IRQ body. */
 void gh_sched_quantum_enter(void);
@@ -314,6 +351,7 @@ void gh_svgic_yield(void);
 void gh_svgic_yield_ready(void);
 int  gh_svgic_owns_intid(u32 intid);
 void gh_svgic_configure(u32 intid);
+void gh_svgic_route_self(u32 intid);
 
 /* The service's paravirtual interrupt controller (src/pvirq.c). */
 void gh_pv_init(void);
@@ -375,10 +413,10 @@ void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc);
 int gh_lantern_mailbox_init(u64 phys);
 int gh_lantern_host_ready(void);
 /* Set by a Lantern MMIO access that needs the co-located service to run
- * before it can complete; the trap handler then lends core 0 to the service
- * and re-executes the access (the doorbell).  Per core: a secondary core
- * ringing the doorbell must not suppress core 0's own completed read (or make
- * it re-execute a read with device side effects). */
+ * before it can complete; the trap handler then lends this core to the
+ * service and re-executes the access (the doorbell).  Per core: each core
+ * retries its own access, and the service lock decides which core runs the
+ * service. */
 extern int gh_lantern_need_yield[GH_MAX_CPUS];
 static inline unsigned gh_core_index(void)
 {

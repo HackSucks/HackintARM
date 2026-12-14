@@ -236,6 +236,22 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 			applied += cfg_parse_bool(val, vlen, &c->service);
 		} else if (cfg_key_is(key, klen, "overcommit")) {
 			applied += cfg_parse_bool(val, vlen, &c->overcommit);
+		} else if (cfg_key_is(key, klen, "svc-pin") ||
+			   cfg_key_is(key, klen, "svc_pin")) {
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n < GH_MAX_CPUS) {
+				gh_svc_pin_core = (int)n;
+				applied++;
+			}
+		} else if (cfg_key_is(key, klen, "svc-quantum") ||
+			   cfg_key_is(key, klen, "svc_quantum")) {
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n <= 1000) {
+				gh_svc_quantum_ms = (int)n;
+				applied++;
+			}
 		} else if (cfg_key_is(key, klen, "xnu-first") ||
 			   cfg_key_is(key, klen, "xnu_first")) {
 			applied += cfg_parse_bool(val, vlen, &c->xnu_first);

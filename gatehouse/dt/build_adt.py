@@ -160,7 +160,11 @@ PL031_SIZE = 0x1000
 AES0_PHYS = 0x0B020000
 AES1_PHYS = 0x0B032000
 AES_SIZE = 0x4000
-AES_SPI = 0x32                     # raw GIC interrupt id, as the reference ADT
+# Raw GIC id for the virtual AES.  Kept at the top of QEMU virt's 256-INTID
+# space, clear of the service's virtio-mmio devices (raw ids 0x30 upwards):
+# both guests share one physical distributor, so the ids gatehouse pends for
+# XNU must not name an INTID the service owns.  Keep in step with gh.h.
+AES_SPI = 0xC2
 
 # The virtual platform's "sealed registers" (AppleVirtualPlatformSealedRegisters,
 # compatible "avp,sealed-registers").  AppleKeyStore's avp_late_init waits for
@@ -184,13 +188,16 @@ SEALED_SIZE = 0x100
 LANTERN_GFX_PHYS = 0x0B000000
 LANTERN_IOSFC_PHYS = 0x0B010000
 LANTERN_WINDOW_SIZE = 0x00010000
-# GIC ids, not SPI numbers: the authentic node carries 0x31 (SPI 17) and 0x30
-# (SPI 16), which is the raw id XNU's "interrupts" cells use.  The property is
-# two cells, <id 0>, because the GIC node says #interrupt-cells = 2: a single
-# cell holds no complete specifier, and a driver that registers its interrupt
-# in start() would give up before it ever touched a register.
-LANTERN_IRQ_GFX = 0x31
-LANTERN_IRQ_IOSFC = 0x30
+# GIC ids, not SPI numbers: the property holds the raw id XNU's "interrupts"
+# cells use.  The reference ADT carries 0x31/0x30 for these nodes, but since
+# both guests share the physical distributor those ids are exactly the
+# service's first two virtio-mmio devices (its virtio-gpu and xART disk), so
+# gatehouse could not pend them for XNU without also signalling the service's
+# hard IRQs.  Use the top of QEMU virt's 256-INTID space instead.  The
+# property is two cells, <id 0>, because the GIC node says
+# #interrupt-cells = 2: a single cell holds no complete specifier.
+LANTERN_IRQ_GFX = 0xC1
+LANTERN_IRQ_IOSFC = 0xC0
 
 # QEMU virt's PCIe host bridge (hw/pci-host/gpex.c + hw/arm/virt.c).  This one
 # *is* backed, and it is how the root disk attaches: XNU's storage stack is

@@ -6,10 +6,10 @@
  *
  * Without overcommit the service runs on a physical core of its own (started
  * through PSCI, see el2.S).  With it, the service is not a core at all: XNU
- * and the service share core 0, and Gatehouse switches between them at the
- * traps both already take to EL2.  That is what a real machine does -- XNU
- * keeps every core, and the service is an extra vCPU the hypervisor
- * multiplexes on top.
+ * and the service share whichever core lends itself, and Gatehouse switches
+ * between them at the traps both already take to EL2.  That is what a real
+ * machine does -- XNU keeps every core, and the service is an extra vCPU the
+ * hypervisor multiplexes on top.
  *
  * A switch has to preserve everything a guest owns at EL1, because both use
  * the one register bank: the GPRs (already saved in the trap frame), SP_EL0/
@@ -24,17 +24,42 @@
  */
 #include "gh.h"
 
-struct gh_vcpu_ctx gh_vc[2];
-int gh_vc_cur = GH_VC_XNU;
-struct gh_vcpu_ctx *gh_switch_next;
+/*
+ * XNU keeps one context per core.  The service is a uniprocessor guest, so it
+ * has one context that migrates between cores: exactly one core may run it at
+ * a time, which is what gh_svc_owner (the scheduler's service lock) enforces.
+ * A core that wants the service and finds the lock held re-executes the
+ * trapped access instead of switching (see gh_vcpu_switch).
+ */
+struct gh_vcpu_ctx gh_vc_xnu[GH_MAX_CPUS];
+struct gh_vcpu_ctx gh_vc_svc;
+int gh_vc_cur[GH_MAX_CPUS];
+struct gh_vcpu_ctx *gh_switch_next[GH_MAX_CPUS];
+static int gh_svc_owner = -1;
+int gh_svc_pin_core = -1;
 int gh_overcommit;
 int gh_xnu_booted;
 int gh_svc_ready;
 int gh_xnu_first;
 
 /* VMID 0 is XNU everywhere (the secondaries rely on it for broadcast TLBI);
- * the service, which only ever runs on core 0, gets its own. */
+ * the service gets its own, whichever core it happens to run on. */
 #define GH_SVC_VMID 1ull
+
+u64 gh_gicr_self(void)
+{
+	return GH_GICR0_BASE + (u64)gh_core_index() * GH_GICR_SIZE;
+}
+
+int gh_sched_guest(void)
+{
+	return gh_vc_cur[gh_core_index()];
+}
+
+int gh_sched_service_owner(void)
+{
+	return __atomic_load_n(&gh_svc_owner, __ATOMIC_ACQUIRE);
+}
 
 #define SAVE(dst, reg)  __asm__ volatile("mrs %0, " reg : "=r"(c->dst))
 #define LOAD(src, reg)  __asm__ volatile("msr " reg ", %0" :: "r"(c->src))
@@ -122,18 +147,29 @@ static void hcr_and(u64 bits);
 static void cntp_arm(u32 ms);
 static void cntp_disarm(void);
 
-/* A service-only slice timer: CNTHP bounds how long the service holds core 0.
- * It is armed only while the service runs, so it can never preempt XNU. */
+/* A service-only slice timer: CNTHP bounds how long the service holds a core.
+ * It is armed only while the service runs, so it can never preempt XNU.  The
+ * millisecond budget is a knob so a boot can run the service cooperatively
+ * (no EL2 preempt at an arbitrary guest instruction) once it is lent. */
 #define GH_SVC_QUANTUM_MS 2
+int gh_svc_quantum_ms = GH_SVC_QUANTUM_MS;
 static void svc_timer_arm(void)
 {
-	volatile u8 *rg = (volatile u8 *)(u64)GH_GICR0_BASE;
-	volatile u32 *g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+	volatile u8 *rg = (volatile u8 *)gh_gicr_self();
+	volatile u32 *g32 = (volatile u32 *)gh_gicr_self();
+	u32 ms = gh_xnu_booted ? (u32)gh_svc_quantum_ms : GH_SVC_QUANTUM_MS;
 
+	/*
+	 * Before XNU is up the arm is what drives the handover poll, so it
+	 * always runs; afterwards a zero budget means the service is only ever
+	 * switched out at its own WFI.
+	 */
+	if (!ms)
+		return;
 	rg[0x10400 + GH_CNTHP_PPI] = 0x20;
 	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);
 	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);
-	cntp_arm(GH_SVC_QUANTUM_MS);
+	cntp_arm(ms);
 }
 
 static u64 gh_rd_cntpct(void);
@@ -160,12 +196,12 @@ static void icc_load(struct gh_vcpu_ctx *c)
 	__asm__ volatile("isb");
 }
 
-/* Core 0's redistributor (SGIs/PPIs).  It is per-core, so swapping it
- * between guests cannot disturb XNU's secondaries.  Pending/active are live
+/* This core's redistributor (SGIs/PPIs).  It is per-core, so swapping it
+ * between guests cannot disturb XNU's other cores.  Pending/active are live
  * hardware state and are never rewritten. */
 static void gicr_save(struct gh_vcpu_ctx *c)
 {
-	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+	volatile u32 *g = (volatile u32 *)gh_gicr_self();
 	int i;
 
 	c->gicr_ctlr = g[0x0000 / 4];
@@ -179,7 +215,7 @@ static void gicr_save(struct gh_vcpu_ctx *c)
 
 static void gicr_load(struct gh_vcpu_ctx *c)
 {
-	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+	volatile u32 *g = (volatile u32 *)gh_gicr_self();
 	int i;
 
 	g[0x10080 / 4] = (u32)c->gicr_igroupr0;
@@ -201,18 +237,6 @@ static void ich_save(struct gh_vcpu_ctx *c)
 	c->ich_vmcr = ich_get_vmcr();
 	for (i = 0; i < gh_lr_count; i++)
 		c->ich_lr[i] = ich_get_lr(i);
-}
-
-static void ich_load(struct gh_vcpu_ctx *c) __attribute__((unused));
-static void ich_load(struct gh_vcpu_ctx *c)
-{
-	int i;
-
-	ich_set_hcr(1ull);
-	ich_set_vmcr(c->ich_vmcr);
-	for (i = 0; i < gh_lr_count; i++)
-		ich_set_lr(i, c->ich_lr[i]);
-	__asm__ volatile("isb");
 }
 
 static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
@@ -244,13 +268,15 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(cntp_cval, "cntp_cval_el0");
 	SAVE(cntv_ctl, "cntv_ctl_el0");
 	SAVE(cntv_cval, "cntv_cval_el0");
+	SAVE(cntkctl_el1, "cntkctl_el1");
+	SAVE(vttbr, "vttbr_el2");
 	__asm__ volatile("mrs %0, elr_el1" : "=r"(c->elr_el1));
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
 	/*
 	 * Per-guest GIC: XNU owns the physical CPU interface; the service owns
 	 * the virtual one.  Neither carries the distributor/redistributor.
 	 */
-	if (c == &gh_vc[GH_VC_SVC])
+	if (c == &gh_vc_svc)
 		ich_save(c);
 	else
 		icc_save(c);
@@ -301,6 +327,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	LOAD(cntp_cval, "cntp_cval_el0");
 	LOAD(cntv_ctl, "cntv_ctl_el0");
 	LOAD(cntv_cval, "cntv_cval_el0");
+	LOAD(cntkctl_el1, "cntkctl_el1");
 	__asm__ volatile("msr elr_el1, %0" :: "r"(c->elr_el1));
 	__asm__ volatile("msr spsr_el1, %0" :: "r"(c->spsr_el1));
 	__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
@@ -315,7 +342,7 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
 	LOAD_FP(c->v);
 	gicr_load(c);
-	if (c == &gh_vc[GH_VC_SVC]) {
+	if (c == &gh_vc_svc) {
 		/*
 		 * The service has no GIC driver: gatehouse owns the physical
 		 * GIC for XNU and the service receives its interrupts through
@@ -332,13 +359,16 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		gh_pv_lend_enter();
 		hcr_or(HCR_IMO | HCR_FMO);
 		/*
-		 * Let the service's own WFI really sleep: its timer must be
-		 * able to wake it.  The quantum timer, armed here, is what
-		 * brings core 0 back to XNU -- it bounds every lend and lets
-		 * the scheduler poll the mailbox while the service is the only
-		 * guest.
+		 * Trap the service's WFI: a service that has nothing to do
+		 * parks there, and catching it is what makes a doorbell lend
+		 * cheap -- the trapped access resumes as soon as the service
+		 * sleeps instead of waiting for the whole quantum.  During the
+		 * service-first boot the same trap is how the handover poll
+		 * runs; gh_handover_to_xnu just refuses until the service is
+		 * really up, so the WFI is skipped and the service keeps
+		 * running.
 		 */
-		hcr_and(HCR_TWI);
+		hcr_or(HCR_TWI);
 		svc_timer_arm();
 	} else {
 		/*
@@ -391,30 +421,46 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 void gh_vcpu_switch(u64 *frame)
 {
 	struct gh_vcpu_ctx *cur, *next;
-	u64 mpidr;
+	unsigned core = gh_core_index();
+	int cur_idx, next_idx;
 
-	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-	if ((mpidr & 0xffull) != 0) {
-		/*
-		 * The whole scheduler assumes only core 0 ever switches guests
-		 * (el2.S gates the sync trap on Aff0 == 0).  A secondary getting
-		 * here would run the single service context on a second core and
-		 * corrupt XNU; make it loud if that ever happens.
-		 */
-		gh_loghex("sched: SECONDARY SWITCH aff0=", mpidr & 0xffull);
-	}
-	if (!gh_switch_next)
+	next = gh_switch_next[core];
+	if (!next)
 		return;
+	gh_switch_next[core] = 0;
+	cur_idx = gh_vc_cur[core];
+	cur = (cur_idx == GH_VC_SVC) ? &gh_vc_svc : &gh_vc_xnu[core];
+	next_idx = (next == &gh_vc_svc) ? GH_VC_SVC : GH_VC_XNU;
+
+	/*
+	 * The service is one uniprocessor guest: only one core may run its
+	 * context at a time.  A core that wants it while another holds it
+	 * re-executes its trapped access (the trap handler already returned
+	 * ELR for a retry) and tries again after the owner yields.
+	 */
+	if (next_idx == GH_VC_SVC && cur_idx != GH_VC_SVC) {
+		int expect = -1;
+
+		/*
+		 * Diagnostic: with a pin set, only that core takes the
+		 * service.  Everyone else keeps re-executing its trapped
+		 * access; the pin is meant to prove where the service's EL1
+		 * world breaks, not to be a shipping mode.
+		 */
+		if (gh_svc_pin_core >= 0 && (int)core != gh_svc_pin_core)
+			return;
+		if (!__atomic_compare_exchange_n(&gh_svc_owner, &expect,
+		    (int)core, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return;
+	}
+
 	static int dbg;
 	static u64 switches;
-	next = gh_switch_next;
-	gh_switch_next = 0;
-	cur = &gh_vc[gh_vc_cur];
 	if (dbg < 24) {
 		dbg++;
-		gh_loghex("sched: switch to ", next == &gh_vc[GH_VC_SVC] ? 1 : 0);
-		gh_loghex("sched:   from     ", gh_vc_cur);
-		gh_loghex("sched:   core     ", mpidr & 0xffull);
+		gh_loghex("sched: switch to ", (u64)next_idx);
+		gh_loghex("sched:   from     ", (u64)cur_idx);
+		gh_loghex("sched:   core     ", (u64)core);
 		gh_loghex("sched:   resume   ", next->elr);
 	}
 	/*
@@ -426,13 +472,23 @@ void gh_vcpu_switch(u64 *frame)
 		gh_loghex("sched: switches   ", switches);
 	vcpu_save(cur, frame);
 	gh_vcpu_load(next, frame);
+	/*
+	 * The service context is fully saved now, and gh_vcpu_load(XNU) has
+	 * taken the service's SPIs back out of the distributor.  Release the
+	 * lock last so the next core to take the service sees both.
+	 */
+	if (cur_idx == GH_VC_SVC)
+		__atomic_store_n(&gh_svc_owner, -1, __ATOMIC_RELEASE);
+	gh_vc_cur[core] = next_idx;
 	gh_sched_quantum_enter();
-	gh_vc_cur = (next == &gh_vc[GH_VC_SVC]) ? GH_VC_SVC : GH_VC_XNU;
 }
 
 void gh_sched_start_frame(u64 *frame)
 {
-	gh_vcpu_load(&gh_vc[gh_vc_cur], frame);
+	unsigned core = gh_core_index();
+	int cur = gh_vc_cur[core];
+
+	gh_vcpu_load(cur == GH_VC_SVC ? &gh_vc_svc : &gh_vc_xnu[core], frame);
 	gh_sched_quantum_enter();
 }
 
@@ -461,9 +517,9 @@ int gh_sched_service_booted(void)
 
 /*
  * Fill both contexts for the overcommit handover.  The service runs first (so
- * its long boot never starves XNU, and XNU is not yet relying on core 0); once
- * it is ready the scheduler switches to XNU, which then owns core 0 and only
- * lends it to the service at doorbells.
+ * its long boot never starves XNU, and XNU is not yet relying on the core);
+ * once it is ready the scheduler switches to XNU, which then owns every core
+ * and lends one to the service at doorbells.
  */
 static u64 gh_rd_cntpct(void)
 {
@@ -480,7 +536,7 @@ static u64 gh_rd_cntfrq(void)
 }
 
 /*
- * The overcommit quantum.  The service must never hold core 0 so long that
+ * The overcommit quantum.  The service must never hold a core so long that
  * XNU's state drifts (a long slice resumes into a stack-guard fault, and it
  * starves XNU's other cores).  Arm the EL2 physical timer (CNTHP) and route
  * physical interrupts to EL2 while the service runs; the timer ends the slice
@@ -502,11 +558,13 @@ static u64 gh_rd_cntfrq(void)
  */
 int gh_quantum_ms = 0;                  /* symmetric preempt: parked */
 /*
- * Lend core 0 to the service at XNU's idle WFIs.  Off: doing it on every WFI
- * turns the idle loop into a switch storm (and the switch touches the shared
- * distributor).  The service still runs on Lantern doorbells.
+ * Lend a core to the service at XNU's idle WFIs.  This is what lets the
+ * service's asynchronous GPU work -- the reims worker threads -- make
+ * progress when no doorbell is outstanding.  Rate-limited per core in lib.c
+ * (one lend per millisecond): on every WFI it would turn idle into a switch
+ * storm during boot.
  */
-int gh_idle_lend = 0;
+int gh_idle_lend = 1;
 /*
  * Virtualize the GIC CPU interface for both guests: with ICH_HCR_EL2.En and
  * HCR_EL2.IMO set, a guest's ICC_* accesses are backed by ICH_VMCR/LRs, and
@@ -596,7 +654,7 @@ void gh_sched_inject_pending(void)
 			break;
 		}
 		g = (volatile u8 *)(u64)(p >= 32u ? gh_gicd_base() :
-		    GH_GICR0_BASE);
+		    gh_gicr_self());
 		prio = g[(p >= 32u ? 0x400u : 0x10400u) + p] & 0xffu;
 		ich_set_lr(n, (u64)p | ((u64)p << 32) | ((u64)prio << 48) |
 		    (1ull << 60) | (1ull << 61) | (1ull << 62));
@@ -732,8 +790,8 @@ void gh_quantum_rearm(void)
 
 	if (gh_quantum_ms <= 0)
 		return;
-	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
-	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+	rg = (volatile u8 *)gh_gicr_self();
+	g32 = (volatile u32 *)gh_gicr_self();
 	rg[0x10400 + GH_CNTHP_PPI] = 0;
 	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);
 	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);
@@ -760,8 +818,8 @@ void gh_sched_quantum_enter(void)
 	 */
 	if (gh_quantum_ms <= 0)
 		return;
-	rg = (volatile u8 *)(u64)GH_GICR0_BASE;
-	g32 = (volatile u32 *)(u64)GH_GICR0_BASE;
+	rg = (volatile u8 *)gh_gicr_self();
+	g32 = (volatile u32 *)gh_gicr_self();
 
 	if (gh_quantum_ms > 0) {
 		rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
@@ -810,7 +868,7 @@ void gh_sched_quantum_leave(void)
 static void gh_irq_repend(u32 intid)
 {
 	if (intid < 32u)
-		((volatile u32 *)(u64)GH_GICR0_BASE)[0x200u / 4] = 1u << intid;
+		((volatile u32 *)gh_gicr_self())[0x200u / 4] = 1u << intid;
 	else
 		((volatile u32 *)(u64)GH_GICD_BASE)[(0x200u / 4) + intid / 32u] =
 		    1u << (intid % 32u);
@@ -820,6 +878,7 @@ static void gh_irq_repend(u32 intid)
 static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
 	u32 p;
+	unsigned core = gh_core_index();
 
 	/*
 	 * Acknowledge first and decide from the acked number.  Reading
@@ -836,15 +895,15 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 		/* The lend quantum expired (or the service boot poll ticked). */
 		icc_eoir1(p);
 		cntp_disarm();
-		if (gh_vc_cur == GH_VC_SVC && !gh_xnu_booted) {
+		if (gh_vc_cur[core] == GH_VC_SVC && !gh_xnu_booted) {
 			/* Service-first: stay with it until it is really up. */
 			if (!gh_handover_to_xnu()) {
 				svc_timer_arm();
 				return 0;
 			}
 		}
-		gh_switch_next = (gh_vc_cur == GH_VC_SVC) ?
-		    &gh_vc[GH_VC_XNU] : &gh_vc[GH_VC_SVC];
+		gh_switch_next[core] = (gh_vc_cur[core] == GH_VC_SVC) ?
+		    &gh_vc_xnu[core] : &gh_vc_svc;
 		gh_vcpu_switch(frame);
 		return 1;
 	}
@@ -860,7 +919,7 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 			icc_eoir1(p);
 		else
 			icc_eoir0(p);
-		gh_switch_next = &gh_vc[GH_VC_XNU];
+		gh_switch_next[core] = &gh_vc_xnu[core];
 		gh_vcpu_switch(frame);
 		return 1;
 	}
@@ -894,8 +953,12 @@ u64 gh_el2_fiq_c(u64 *frame)
 
 void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 {
-	struct gh_vcpu_ctx *x = &gh_vc[GH_VC_XNU];
-	struct gh_vcpu_ctx *s = &gh_vc[GH_VC_SVC];
+	struct gh_vcpu_ctx *x = &gh_vc_xnu[0];
+	struct gh_vcpu_ctx *s = &gh_vc_svc;
+	unsigned i;
+	u64 cntkctl;
+
+	__asm__ volatile("mrs %0, cntkctl_el1" : "=r"(cntkctl));
 
 	/*
 	 * The number of list registers the virtual CPU interface implements.
@@ -929,6 +992,7 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	 */
 	icc_save(x);
 	gicr_save(x);
+	x->cntkctl_el1 = cntkctl;
 	/* Open virtual PMR, groups 0/1, acknowledge-on-EOI. */
 	x->ich_vmcr = (0xffull << 24) | (1ull << 9) | (1ull << 1) | (1ull << 0);
 
@@ -938,15 +1002,26 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	s->spsr = 0x3c5;
 	s->x[0] = gh_svc_dtb;
 	s->vttbr = gh_s2_vttbr_svc | (GH_SVC_VMID << 48);
+	s->cntkctl_el1 = cntkctl;
 	s->ich_vmcr = (0xffull << 24) | (1ull << 9) | (1ull << 1) | (1ull << 0);
 
-	gh_vc_cur = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
+	/* Every core starts as XNU; the service is only ever switched in. */
+	for (i = 0; i < GH_MAX_CPUS; i++) {
+		gh_vc_cur[i] = GH_VC_XNU;
+		gh_switch_next[i] = 0;
+	}
+	gh_vc_cur[0] = gh_xnu_first ? GH_VC_XNU : GH_VC_SVC;
+	/*
+	 * Service-first: the boot core already owns the service context.  Set
+	 * the lock to match so the first switch away releases it correctly and
+	 * no secondary can take the service while boot is in progress.
+	 */
+	gh_svc_owner = gh_xnu_first ? -1 : 0;
 	gh_xnu_booted = gh_xnu_first ? 1 : 0;
-	/* XNU-first: XNU owns core 0 from the start and the service is
+	/* XNU-first: XNU owns the cores from the start and the service is
 	 * scheduled onto it at XNU's idle WFIs.  Service-first: the service
 	 * runs alone until it is up, then hands the core to XNU. */
 	gh_svc_ready = gh_xnu_first ? 1 : 0;
-	gh_switch_next = 0;
 	gh_svc_wfis = 0;
 	{
 		u64 mmfr1;
@@ -955,7 +1030,7 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	}
 	/*
 	 * Trap only EL1 WFI (HCR_EL2.TWI): that is XNU's idle loop, the one
-	 * safe point to lend core 0 to the service.  Do NOT set TWE -- XNU's
+	 * safe point to lend a core to the service.  Do NOT set TWE -- XNU's
 	 * spinlocks wait with WFE, and preempting the guest inside a lock
 	 * critical section (while its other cores wait on that lock) corrupts
 	 * it.  With WFE untrapped those waits run natively and only a genuine
@@ -971,6 +1046,8 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	gh_loghex("sched xnu entry : ", xnu_entry);
 	gh_loghex("sched svc entry : ", gh_svc_entry);
 	gh_loghex("sched svc vttbr : ", s->vttbr);
-	/* Load the service's VTTBR at handover; its tables are gh_s2_vttbr's. */
-	__asm__ volatile("msr vttbr_el2, %0\n\tisb" :: "r"(s->vttbr));
+	gh_loghex("sched svc pin   : ", (u64)(u32)gh_svc_pin_core);
+	/* Start with the first guest's tables; gh_vcpu_load re-asserts them. */
+	__asm__ volatile("msr vttbr_el2, %0\n\tisb" ::
+	    "r"(gh_xnu_first ? x->vttbr : s->vttbr));
 }

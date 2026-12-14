@@ -52,7 +52,7 @@ static u64 lantern_window_base[2] = {
 static u64 lantern_window_size[2] = {
 	GH_LANTERN_WINDOW_SIZE, GH_LANTERN_WINDOW_SIZE
 };
-static u32 lantern_irq_id[2] = { GH_LANTERN_IRQ_GFX, 0x30u };
+static u32 lantern_irq_id[2] = { GH_LANTERN_IRQ_GFX, GH_LANTERN_IRQ_IOSFC };
 static u64 lantern_gicd = GH_GICD_BASE;
 
 void gh_lantern_set_window(u32 which, u64 phys, u64 size)
@@ -197,6 +197,9 @@ int gh_lantern_configure_adt(const u8 *dt, u64 size)
 #ifndef GH_LANTERN_TRACE
 #define GH_LANTERN_TRACE 0
 #endif
+
+/* Temporary doorbell-ownership tracing (remove after diagnosing). */
+#define GH_LANTERN_DBG 1
 
 /* Lines traced per device before only a periodic count is printed. */
 #define LANTERN_TRACE_LIMIT     96u
@@ -435,6 +438,26 @@ static void lantern_shadow_write(struct lantern_dev *dev, u32 off, u64 value)
 	}
 }
 
+#ifdef GH_LANTERN_DBG
+static void ldbg_line(const char *t, unsigned core, int me, int o, u32 st,
+    u64 off)
+{
+	gh_uart_puts("drb ");
+	gh_uart_puts(t);
+	gh_uart_puts(" core=");
+	gh_uart_puthex((u64)core);
+	gh_uart_puts(" me=");
+	gh_uart_puthex((u64)(u32)me);
+	gh_uart_puts(" o=");
+	gh_uart_puthex((u64)(u32)o);
+	gh_uart_puts(" st=");
+	gh_uart_puthex(st);
+	gh_uart_puts(" off=");
+	gh_uart_puthex(off);
+	gh_uart_putc('\n');
+}
+#endif
+
 static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
     u64 *out)
 {
@@ -464,6 +487,8 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		static int owner;
 		u64 mpidr;
 		int me, o;
+		unsigned core = gh_core_index();
+		u32 st;
 
 		__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
 		me = (int)((mpidr & 0xffu) + 1);
@@ -481,6 +506,25 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		}
 		if (o != me) {
 			/* Another core owns the slot: wait for it. */
+#ifdef GH_LANTERN_DBG
+			{
+				static u8 seen[GH_MAX_CPUS];
+				static u32 n[GH_MAX_CPUS];
+
+				if (!seen[core]) {
+					seen[core] = 1;
+					ldbg_line("wait", core, me, o,
+					    __atomic_load_n(&mailbox->state,
+					    __ATOMIC_ACQUIRE), offset);
+				} else if (((++n[core]) & ((1u << 20) - 1)) == 0) {
+					ldbg_line("STUCK", core, me,
+					    __atomic_load_n(&owner,
+					    __ATOMIC_ACQUIRE),
+					    __atomic_load_n(&mailbox->state,
+					    __ATOMIC_ACQUIRE), offset);
+				}
+			}
+#endif
 			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
@@ -489,8 +533,8 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
-		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
-		    LANTERN_REQ_EMPTY) {
+		st = __atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE);
+		if (st == LANTERN_REQ_EMPTY) {
 			mailbox->device = device;
 			mailbox->write = write;
 			mailbox->reg_size = size;
@@ -499,11 +543,39 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			__asm__ volatile("dmb sy" ::: "memory");
 			__atomic_store_n(&mailbox->state, LANTERN_REQ_READY,
 			    __ATOMIC_RELEASE);
+#ifdef GH_LANTERN_DBG
+			{
+				static u32 posts;
+
+				if (posts < 80) {
+					posts++;
+					ldbg_line("post", core, me, o,
+					    LANTERN_REQ_READY, offset);
+				}
+			}
+#endif
 			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
-		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) !=
-		    LANTERN_REQ_DONE) {
+		if (st != LANTERN_REQ_DONE) {
+#ifdef GH_LANTERN_DBG
+			{
+				static u8 seen[GH_MAX_CPUS];
+				static u32 n[GH_MAX_CPUS];
+
+				if (!seen[core]) {
+					seen[core] = 1;
+					ldbg_line("waitst", core, me, o, st,
+					    offset);
+				} else if (((++n[core]) & ((1u << 20) - 1)) == 0) {
+					ldbg_line("STUCK", core, me,
+					    __atomic_load_n(&owner,
+					    __ATOMIC_ACQUIRE),
+					    __atomic_load_n(&mailbox->state,
+					    __ATOMIC_ACQUIRE), offset);
+				}
+			}
+#endif
 			gh_lantern_need_yield[gh_core_index()] = 1;
 			return -1;
 		}
@@ -512,6 +584,17 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY,
 		    __ATOMIC_RELEASE);
 		__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
+#ifdef GH_LANTERN_DBG
+		{
+			static u32 dones;
+
+			if (dones < 80) {
+				dones++;
+				ldbg_line("done", core, me, o,
+				    LANTERN_REQ_DONE, offset);
+			}
+		}
+#endif
 		return 0;
 	}
 	if (!mailbox->host_ready &&

@@ -9,7 +9,7 @@
  * device tree carries a "lantern,irqchip" node instead, and gatehouse is the
  * only thing that ever touches the distributor on its behalf.
  *
- * When core 0 is lent to the service, gatehouse runs it with IMO/FMO set so
+ * When a core is lent to the service, gatehouse runs it with IMO/FMO set so
  * every physical interrupt is taken at EL2.  There it acknowledges, decides
  * whose the interrupt is from the acked INTID, and then:
  *
@@ -105,7 +105,7 @@ static void pv_set_vi(int on)
 void gh_pv_phys_enable(u32 id, int on)
 {
 	if (id < 32u) {
-		volatile u32 *r = (volatile u32 *)(u64)GH_GICR0_BASE;
+		volatile u32 *r = (volatile u32 *)gh_gicr_self();
 
 		r[(on ? 0x10100u : 0x10180u) / 4] = 1u << id;
 	} else if (id < 1020u) {
@@ -119,7 +119,7 @@ void gh_pv_phys_enable(u32 id, int on)
 static int pv_phys_enabled(u32 id)
 {
 	if (id < 32u)
-		return (((volatile u32 *)(u64)GH_GICR0_BASE)[0x10100u / 4] >>
+		return (((volatile u32 *)gh_gicr_self())[0x10100u / 4] >>
 		    id) & 1u;
 	return (((volatile u32 *)(u64)GH_GICD_BASE)[(0x100u / 4) + id / 32u] >>
 	    (id % 32u)) & 1u;
@@ -282,7 +282,16 @@ int gh_pv_mmio(u64 ipa, u32 size, int wr, u64 *val)
  */
 void gh_pv_lend_enter(void)
 {
+	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
 	u32 i;
+
+	/*
+	 * The service's SPIs are Group 1.  XNU enables Group 1 for itself, but
+	 * a fresh guest's distributor is not guaranteed to have it on when the
+	 * service is lent a core during early boot.
+	 */
+	if (!(d[0] & 1u))
+		d[0] |= 1u;
 
 	if (!pv_configured) {
 		for (i = 0; i < pv_nlist; i++)
@@ -296,6 +305,13 @@ void gh_pv_lend_enter(void)
 		u32 id = pv_list[i];
 		int want = !pv_test(pv_masked, id);
 
+		/*
+		 * The service may be running on any core, so its physical
+		 * interrupts have to follow it: route each SPI to the core
+		 * holding the lend, every lend.  A distributor-level IROUTER
+		 * write is enough for a level-triggered device line.
+		 */
+		gh_svgic_route_self(id);
 		if (want != pv_phys_enabled(id))
 			gh_pv_phys_enable(id, want);
 	}

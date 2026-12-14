@@ -1349,17 +1349,25 @@ static void gh_gic_quiesce(void)
 }
 
 /*
- * The overcommit scheduler owns exactly one core: the one the service shares
- * (core 0, the boot CPU).  XNU's secondaries take WFI traps here too, so
- * without this gate they would race on the scheduler's globals and hijack the
- * service onto a second core -- two cores running one guest's context.  Those
- * cores take the ordinary polling path instead.
+ * Idle-time borrowing throttle.  XNU's idle loop traps every WFI; lending the
+ * core to the service on every one of those turns idle into a switch storm.
+ * One lend per core per millisecond is enough for the service's asynchronous
+ * work (its reims worker threads) to make progress, and cheap enough to leave
+ * on during boot.
  */
-static int gh_sched_is_core0(void)
+#define GH_IDLE_LEND_MS 1
+static int gh_idle_lend_due(unsigned core)
 {
-	u64 mpidr;
-	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-	return (mpidr & 0xffu) == 0;
+	static u64 last[GH_MAX_CPUS];
+	u64 freq, now, period;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
+	period = (freq / 1000ull) * GH_IDLE_LEND_MS;
+	if (last[core] && now - last[core] < period)
+		return 0;
+	last[core] = now;
+	return 1;
 }
 
 /* The service has reached its /init idle loop: from then on it is a
@@ -1368,9 +1376,9 @@ static int gh_sched_is_core0(void)
 static int gh_svc_up;
 
 /*
- * Service-first handover: once the service reports it is really up, give core
- * 0 to XNU.  Called from the service WFI path (TWI on) and from the service
- * quantum timer (TWI off).  Returns 1 once the switch is queued.
+ * Service-first handover: once the service reports it is really up, give the
+ * lending core back to XNU.  Called from the service WFI path (TWI on) and
+ * from the service quantum timer.  Returns 1 once XNU may run again.
  */
 int gh_handover_to_xnu(void)
 {
@@ -1393,7 +1401,7 @@ int gh_handover_to_xnu(void)
 	gh_xnu_booted = 1;
 	gh_svc_ready = 1;
 	gh_pv_forget_config();
-	gh_switch_next = &gh_vc[GH_VC_XNU];
+	gh_switch_next[gh_core_index()] = &gh_vc_xnu[gh_core_index()];
 	return 1;
 }
 
@@ -1435,23 +1443,38 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			gh_uart_puts("wfi: trapping guest WFI\n");
 		}
 		/*
-		 * Overcommit: both guests share core 0, so a WFI is where the
-		 * scheduler decides who runs next.
+		 * Overcommit: the two guests share a core, so a WFI is where
+		 * the scheduler decides who runs next.  Any core may lend
+		 * itself; the scheduler serializes the single service context
+		 * with a lock.
 		 *
 		 *  - The service runs first, alone, until it has booted (its
-		 *    long boot must never stall XNU).  Its WFIs during boot are
-		 *    simply skipped.  Once it is up, hand core 0 to XNU.
-		 *  - After that the service is idle: any WFI of its own gives
-		 *    the core straight back to XNU.  XNU's idle WFIs lend the
-		 *    core to the service occasionally, which proves the round
-		 *    trip and (in Slice B) is where the doorbell is serviced.
+		 *    long boot must never stall XNU).  Its WFIs during boot
+		 *    really sleep (TWI is clear); the quantum polls for the
+		 *    handover.  Once it is up, hand the core to XNU.
+		 *  - After that a service WFI gives the core straight back to
+		 *    XNU, so a doorbell lend ends as soon as the service
+		 *    parks.  XNU's idle WFIs lend a core to the service
+		 *    occasionally (throttled) for its asynchronous work.
 		 */
-		if (gh_overcommit && gh_sched_is_core0()) {
-			if (gh_vc_cur == GH_VC_SVC) {
-				/* Service-first or lent: hand back to XNU (the
-				 * quantum timer does this when TWI is off). */
-				gh_handover_to_xnu();
-				gh_switch_next = &gh_vc[GH_VC_XNU];
+		if (gh_overcommit) {
+			unsigned core = gh_core_index();
+
+			if (gh_vc_cur[core] == GH_VC_SVC) {
+				/*
+				 * The service parked.  While it is still the
+				 * boot guest, gh_handover_to_xnu refuses until
+				 * it is really up; then this is just a skipped
+				 * WFI and the service keeps running.  Once XNU
+				 * has booted, the service is only ever a lent
+				 * guest: give the core straight back so the
+				 * trapped Lantern access that lent it
+				 * re-executes, and an idle lend costs one round
+				 * trip instead of a full quantum.
+				 */
+				if (gh_xnu_booted || gh_handover_to_xnu())
+					gh_switch_next[core] =
+					    &gh_vc_xnu[core];
 				return elr + 4;
 			}
 			/* XNU idle: Lantern polling, plus a service slice now
@@ -1472,19 +1495,13 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			 * threads the guest's arm64 driver waits on -- make
 			 * progress; a doorbell alone only covers the synchronous
 			 * MMIO.  The service hands the core straight back at its
-			 * next park if it has nothing to do.
-			 *
-			 * OFF by default: lending on every idle WFI makes core 0
-			 * ping-pong through the switch millions of times during
-			 * boot, swapping the shared distributor and broadcasting a
-			 * TLB flush each time -- and that is what starves the
-			 * storage bring-up even when the service is inert.  The
-			 * service is still scheduled on Lantern doorbells (and on
-			 * the first service-first handover).  Re-enable once the
-			 * switch no longer touches state XNU's other cores own.
+			 * next WFI (TWI is set for it), so an idle service costs
+			 * one round trip.  Throttled per core: lending on every
+			 * idle WFI would turn the boot into a switch storm.
 			 */
-			if (gh_idle_lend && gh_svc_up)
-				gh_switch_next = &gh_vc[GH_VC_SVC];
+			if (gh_idle_lend && gh_xnu_booted &&
+			    gh_idle_lend_due(core))
+				gh_switch_next[core] = &gh_vc_svc;
 			return elr + 4;
 		}
 		/*
@@ -1675,11 +1692,13 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			if (gh_lantern_need_yield[core]) {
 				/*
 				 * Doorbell: only the co-located service can
-				 * answer, so lend it core 0 and re-execute this
-				 * access (leave ELR) -- we return here once its
-				 * answer is in the mailbox.
+				 * answer, so lend it this core and re-execute
+				 * this access (leave ELR) -- we return here once
+				 * its answer is in the mailbox.  If another core
+				 * is running the service, the switch is refused
+				 * and this re-executes until it is free.
 				 */
-				gh_switch_next = &gh_vc[GH_VC_SVC];
+				gh_switch_next[core] = &gh_vc_svc;
 				return elr;
 			}
 			gh_lantern_deliver_irqs();
@@ -1692,7 +1711,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 * no GIC driver, so this window is its only interrupt
 		 * hardware; check it before the software distributor.
 		 */
-		if ((iss & (1u << 24)) && gh_vc_cur == GH_VC_SVC &&
+		if ((iss & (1u << 24)) && gh_sched_guest() == GH_VC_SVC &&
 		    gh_pv_owns(ipa)) {
 			u64 value = (srt == 31) ? 0 : regs[srt];
 
@@ -1707,9 +1726,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 * The service's stage-2 leaves the GIC absent, so its
 		 * distributor/redistributor accesses land here and are served
 		 * from the software vGIC.  XNU's stage-2 maps the GIC, so it
-		 * never faults here, and only core 0 runs the service.
+		 * never faults here, and only the core that holds the service
+		 * lock runs the service.
 		 */
-		if ((iss & (1u << 24)) && gh_vc_cur == GH_VC_SVC &&
+		if ((iss & (1u << 24)) && gh_sched_guest() == GH_VC_SVC &&
 		    gh_svgic_owns(ipa)) {
 			u64 value = (srt == 31) ? 0 : regs[srt];
 

@@ -135,22 +135,18 @@ gh_el2_sync:
 	msr	elr_el2, x0
 
 	/*
-	 * Only the scheduler core (core 0) may switch guests.  gh_switch_next
-	 * is global, and every core's traps arrive here, so without this gate a
-	 * secondary core would consume the switch core 0 queued and hijack the
-	 * service onto itself.  Every other core resumes its own guest.
+	 * The scheduler may want another guest on this core (overcommit).  Each
+	 * core keeps its own pending switch: any core may lend itself to the
+	 * service, and the C side serializes the service context with a lock.
+	 * If the switch is taken, it saves this guest's EL1 world and fills the
+	 * frame, ELR_EL2 and SPSR_EL2 with the other's; the restore below then
+	 * returns into it.
 	 */
 	mrs	x2, mpidr_el1
 	and	x2, x2, #0xff
-	cbnz	x2, .Lgh_sync_resume
-
-	/*
-	 * The scheduler may want another guest instead (overcommit).  If so the
-	 * switch saves this guest's EL1 world and fills the frame, ELR_EL2 and
-	 * SPSR_EL2 with the other's; the restore below then returns into it.
-	 */
 	adrp	x1, gh_switch_next
-	ldr	x1, [x1, :lo12:gh_switch_next]
+	add	x1, x1, :lo12:gh_switch_next
+	ldr	x1, [x1, x2, lsl #3]
 	cbz	x1, .Lgh_sync_resume
 	mov	x0, sp
 	bl	gh_vcpu_switch
@@ -348,6 +344,25 @@ gh_secondary_park:				/* x0 = CPU index */
 	mov	x4, #3
 	msr	cnthctl_el2, x4
 	msr	cntvoff_el2, xzr
+
+	/*
+	 * HCRX_EL2: the same set jump.S programs for the boot CPU and
+	 * gh_service_park for the OCC=0 service core.  A secondary that skips
+	 * it leaves FEAT_MOPS (CPY and SET) undefined at EL1: the lent
+	 * service's patched memcpy then takes an undefined-instruction
+	 * exception on that core, and die() re-enters itself on die_lock.  It
+	 * also traps the EL1 TCR2_EL1/SCTLR2_EL1/FPMR writes these cores'
+	 * guests expect to make.  Guarded by FEAT_HCX like the other two
+	 * sites.
+	 */
+	mrs	x4, id_aa64mmfr1_el1
+	ubfx	x4, x4, #40, #4		/* ID_AA64MMFR1_EL1.HCX */
+	cbz	x4, 9f
+	movz	x4, #0xca00		/* CMOW|MSCEn|TCR2En|SCTLR2En */
+	movk	x4, #0x00a2, lsl #16	/* D128En|EnIDCP128|EnFPM */
+	msr	s3_4_c1_c2_2, x4	/* HCRX_EL2 */
+	isb
+9:
 
 	adrp	x4, gh_el2_vectors
 	add	x4, x4, :lo12:gh_el2_vectors

@@ -60,7 +60,7 @@ static int sv_ok;
  * redistributor has it enabled and Group 1 whichever guest programmed it. */
 static void svgic_timer_on(void)
 {
-	volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+	volatile u32 *g = (volatile u32 *)gh_gicr_self();
 	int i;
 
 	/* Wake the redistributor: a sleeping one forwards no PPIs at all. */
@@ -101,7 +101,7 @@ void gh_svgic_configure(u32 id)
 	if (!sv_ok)
 		return;
 	if (id < 32u) {
-		volatile u32 *g = (volatile u32 *)(u64)GH_GICR0_BASE;
+		volatile u32 *g = (volatile u32 *)gh_gicr_self();
 
 		g[0x10080 / 4] |= 1u << id;		/* group 1 */
 		((volatile u8 *)g)[0x10400 + id] = 0x20;
@@ -260,10 +260,23 @@ static void svgic_phys_cfg(u32 id)
 	v = *cfgr;
 	v = (v & ~(3u << sh)) | (sv_icfgr[id / 16] & (3u << sh));
 	*cfgr = v;
-	/* routing (SPIs only) */
+	/*
+	 * Routing (SPIs only).  The service is one uniprocessor guest that may
+	 * be lent any core, so its device interrupts must follow it: always
+	 * target the core applying this configuration.  sv_irouter keeps what
+	 * the guest wrote for read-back.
+	 */
 	if (id >= 32)
 		((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
-		    sv_irouter[id - 32];
+		    (u64)gh_core_index();
+}
+
+void gh_svgic_route_self(u32 id)
+{
+	if (id < 32u || id >= 1020u)
+		return;
+	((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
+	    (u64)gh_core_index();
 }
 
 int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
