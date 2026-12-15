@@ -1210,21 +1210,36 @@ lantern_consumer_run(void)
 			uint64_t off = g_mailbox->offset;
 			uint64_t result = 0;
 			uint32_t dev = g_mailbox->device;
-			static int reoffered;
+			static int reoffers;
 
 			/*
 			 * The display was plugged in before XNU existed, so its
-			 * mode-change interrupt had nowhere to go.  Offer it
-			 * again the first time the guest's PVG driver talks to
-			 * us: now the plug reaches a live guest and it links the
-			 * display, which is what makes presents flow.
+			 * mode-change interrupt had nowhere to go.  Offer the
+			 * mode again once the guest's driver is actually ready
+			 * to hear it: it writes FIFO_ENABLE when it is about to
+			 * block on the FIFO, and it unmasks the display
+			 * interrupt just before that.  Offering on the first
+			 * request is too early -- that is the version probe,
+			 * before the handler exists, so the notification is
+			 * masked or consumed by nobody and the guest never
+			 * links.  Repeat while the cursor still reads unlinked,
+			 * in case one offer is still missed.
 			 */
-			if (dev == LANTERN_DEVICE_GFX && !reoffered && disp) {
-				reoffered = 1;
-				rvg_display_set_modes(disp, &g_mode, 1);
-				fprintf(stderr, "lantern: re-offered %ux%u with "
-				    "the guest live\n", g_mode.width,
-				    g_mode.height);
+			if (dev == LANTERN_DEVICE_GFX && disp && reoffers < 8 &&
+			    g_mailbox->write &&
+			    ((off == 0x1000 && (uint32_t)value == 1u) ||
+			     (off == 0x1014 && (uint32_t)value != 0u))) {
+				RvgDisplayCoord c =
+				    rvg_display_cursor_position(disp);
+
+				if (c.x == 65535 && c.y == 65535) {
+					reoffers++;
+					rvg_display_set_modes(disp, &g_mode, 1);
+					fprintf(stderr, "lantern: re-offered %ux%u "
+					    "with the guest live (#%d, off=0x%llx)\n",
+					    g_mode.width, g_mode.height, reoffers,
+					    (unsigned long long)off);
+				}
 			}
 			unsigned long long t0 = now_ns();
 
