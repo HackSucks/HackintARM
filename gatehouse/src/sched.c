@@ -64,29 +64,18 @@ int gh_sched_service_owner(void)
 #define SAVE(dst, reg)  __asm__ volatile("mrs %0, " reg : "=r"(c->dst))
 #define LOAD(src, reg)  __asm__ volatile("msr " reg ", %0" :: "r"(c->src))
 
-#define SAVE_FP(dst)							\
-	__asm__ volatile(						\
-	    "stp q0,q1,[%0,#0]\n\tstp q2,q3,[%0,#32]\n\t"		\
-	    "stp q4,q5,[%0,#64]\n\tstp q6,q7,[%0,#96]\n\t"		\
-	    "stp q8,q9,[%0,#128]\n\tstp q10,q11,[%0,#160]\n\t"		\
-	    "stp q12,q13,[%0,#192]\n\tstp q14,q15,[%0,#224]\n\t"		\
-	    "stp q16,q17,[%0,#256]\n\tstp q18,q19,[%0,#288]\n\t"		\
-	    "stp q20,q21,[%0,#320]\n\tstp q22,q23,[%0,#352]\n\t"		\
-	    "stp q24,q25,[%0,#384]\n\tstp q26,q27,[%0,#416]\n\t"		\
-	    "stp q28,q29,[%0,#448]\n\tstp q30,q31,[%0,#480]\n\t"		\
-	    :: "r"(dst) : "memory")
-
-#define LOAD_FP(src)							\
-	__asm__ volatile(						\
-	    "ldp q0,q1,[%0,#0]\n\tldp q2,q3,[%0,#32]\n\t"		\
-	    "ldp q4,q5,[%0,#64]\n\tldp q6,q7,[%0,#96]\n\t"		\
-	    "ldp q8,q9,[%0,#128]\n\tldp q10,q11,[%0,#160]\n\t"		\
-	    "ldp q12,q13,[%0,#192]\n\tldp q14,q15,[%0,#224]\n\t"		\
-	    "ldp q16,q17,[%0,#256]\n\tldp q18,q19,[%0,#288]\n\t"		\
-	    "ldp q20,q21,[%0,#320]\n\tldp q22,q23,[%0,#352]\n\t"		\
-	    "ldp q24,q25,[%0,#384]\n\tldp q26,q27,[%0,#416]\n\t"		\
-	    "ldp q28,q29,[%0,#448]\n\tldp q30,q31,[%0,#480]\n\t"		\
-	    :: "r"(src) : "memory")
+/*
+ * Trap frame layout, shared with el2.S (784 bytes): GPRs at 0..247 (words
+ * 0..30), q0..q31 at 256..767, FPCR/FPSR at 768/776 (words 96/97).  The
+ * EL2 vectors capture FP/SIMD on entry and restore it on exit, so the C
+ * handler is free to use vector registers; a context switch must move the
+ * guest's q0..q31 between the frame and the vCPU context without relying on
+ * whatever the handler left in the live registers.
+ */
+#define GH_FRAME_FPCR_WORD 96
+#define GH_FRAME_FPSR_WORD 97
+extern void gh_fp_frame_to_ctx(u64 *ctx_v, const u64 *frame);
+extern void gh_fp_ctx_to_frame(u64 *frame, const u64 *ctx_v);
 
 /* FEAT_TCR2 / FEAT_S1PIE slots.  Read once: when the machine lacks FEAT_HCX
  * these registers are UNDEFINED, so their access is guarded (the same guard
@@ -262,8 +251,12 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(tpidr_el0, "tpidr_el0");
 	SAVE(tpidr_el1, "tpidr_el1");
 	SAVE(tpidrro_el0, "tpidrro_el0");
-	SAVE(fpcr, "fpcr");
-	SAVE(fpsr, "fpsr");
+	/*
+	 * FP/SIMD was saved in the EL2 trap frame on entry; the C handler may
+	 * have clobbered the live vector registers and FPCR/FPSR.
+	 */
+	c->fpcr = f[GH_FRAME_FPCR_WORD];
+	c->fpsr = f[GH_FRAME_FPSR_WORD];
 	SAVE(cntp_ctl, "cntp_ctl_el0");
 	SAVE(cntp_cval, "cntp_cval_el0");
 	SAVE(cntv_ctl, "cntv_ctl_el0");
@@ -272,6 +265,8 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(vttbr, "vttbr_el2");
 	__asm__ volatile("mrs %0, elr_el1" : "=r"(c->elr_el1));
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(c->esr_el1));
+	__asm__ volatile("mrs %0, far_el1" : "=r"(c->far_el1));
 	/*
 	 * Per-guest GIC: XNU owns the physical CPU interface; the service owns
 	 * the virtual one.  Neither carries the distributor/redistributor.
@@ -297,7 +292,7 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("mrs %0, s3_0_c2_c2_3" : "=r"(c->pac[7]));
 	__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(c->pac[8]));
 	__asm__ volatile("mrs %0, s3_0_c2_c3_1" : "=r"(c->pac[9]));
-	SAVE_FP(c->v);
+	gh_fp_frame_to_ctx(c->v, f);
 }
 
 void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
@@ -306,6 +301,8 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 
 	for (i = 0; i < 31; i++)
 		f[i] = c->x[i];
+	f[GH_FRAME_FPCR_WORD] = c->fpcr;
+	f[GH_FRAME_FPSR_WORD] = c->fpsr;
 	__asm__ volatile("msr sp_el0, %0" :: "r"(c->sp_el0));
 	__asm__ volatile("msr sp_el1, %0" :: "r"(c->sp_el1));
 	LOAD(sctlr, "sctlr_el1");
@@ -321,8 +318,6 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	LOAD(tpidr_el0, "tpidr_el0");
 	LOAD(tpidr_el1, "tpidr_el1");
 	LOAD(tpidrro_el0, "tpidrro_el0");
-	LOAD(fpcr, "fpcr");
-	LOAD(fpsr, "fpsr");
 	LOAD(cntp_ctl, "cntp_ctl_el0");
 	LOAD(cntp_cval, "cntp_cval_el0");
 	LOAD(cntv_ctl, "cntv_ctl_el0");
@@ -330,6 +325,8 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	LOAD(cntkctl_el1, "cntkctl_el1");
 	__asm__ volatile("msr elr_el1, %0" :: "r"(c->elr_el1));
 	__asm__ volatile("msr spsr_el1, %0" :: "r"(c->spsr_el1));
+	__asm__ volatile("msr esr_el1, %0" :: "r"(c->esr_el1));
+	__asm__ volatile("msr far_el1, %0" :: "r"(c->far_el1));
 	__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
 	__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
 	__asm__ volatile("msr s3_0_c2_c1_2, %0" :: "r"(c->pac[2]));
@@ -340,7 +337,12 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr s3_0_c2_c2_3, %0" :: "r"(c->pac[7]));
 	__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
 	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
-	LOAD_FP(c->v);
+	/*
+	 * Put the incoming guest's q0..q31 in the trap frame; the EL2
+	 * epilogue (or gh_sched_start) restores them immediately before eret.
+	 * C code between here and that restore may freely use vector regs.
+	 */
+	gh_fp_ctx_to_frame(f, c->v);
 	gicr_load(c);
 	if (c == &gh_vc_svc) {
 		/*

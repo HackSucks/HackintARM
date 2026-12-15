@@ -266,6 +266,17 @@ struct gh_vcpu_ctx {
 	u64 cntkctl_el1;		/* per-core EL1 counter access control */
 	u64 elr_el1, spsr_el1;
 	/*
+	 * The syndrome/address a guest's EL1 exception handler is about to
+	 * read.  Hardware writes them on entry to EL1, but a lend may end
+	 * before the handler reads them (the service preempts at arbitrary
+	 * instructions, including the first of its sync vector), and the
+	 * other guest's exceptions overwrite the one register bank.  Without
+	 * these the resuming guest decodes its syscall with the other guest's
+	 * DABT syndrome and delivers a bogus SIGSEGV at the other guest's
+	 * fault address.
+	 */
+	u64 esr_el1, far_el1;
+	/*
 	 * FEAT_S1PIE / FEAT_TCR2.  With permission indirection on (TCR2_EL1),
 	 * a PTE's AP field indexes PIR_EL1/PIRE0_EL1 rather than naming the
 	 * permission, so these MUST move with the guest -- otherwise the other

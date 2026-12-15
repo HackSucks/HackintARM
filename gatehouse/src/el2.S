@@ -20,6 +20,80 @@
 	.text
 
 /*
+ * Guest trap frame, shared with sched.c's vcpu_save/gh_vcpu_load:
+ *
+ *   0..247    x0..x30 (8 bytes each)
+ *   248..255  padding
+ *   256..767  q0..q31 (16 bytes each)
+ *   768       FPCR
+ *   776       FPSR
+ *
+ * The C handlers run with the guest's EL1/EL0 world live in the register
+ * file, and the C compiler is free to use the FP/SIMD registers for ordinary
+ * struct copies and vectorised loops.  Saving and restoring the full FP/SIMD
+ * state around every lower-EL entry keeps the guest's registers intact.
+ * On a guest switch vcpu_save copies the outgoing state out of these frame
+ * slots and gh_vcpu_load writes the incoming guest's state into them, so the
+ * epilogue below restores whichever guest we are returning to.
+ */
+#define GH_EL2_FRAME_SIZE	784
+#define GH_EL2_FP_OFFSET	256
+#define GH_EL2_FPCR_OFFSET	768
+#define GH_EL2_FPSR_OFFSET	776
+
+.macro gh_el2_save_fp
+	mrs	x9, fpcr
+	mrs	x10, fpsr
+	str	x9, [sp, #GH_EL2_FPCR_OFFSET]
+	str	x10, [sp, #GH_EL2_FPSR_OFFSET]
+	stp	q0, q1, [sp, #256]
+	stp	q2, q3, [sp, #288]
+	stp	q4, q5, [sp, #320]
+	stp	q6, q7, [sp, #352]
+	stp	q8, q9, [sp, #384]
+	stp	q10, q11, [sp, #416]
+	stp	q12, q13, [sp, #448]
+	stp	q14, q15, [sp, #480]
+	stp	q16, q17, [sp, #512]
+	stp	q18, q19, [sp, #544]
+	stp	q20, q21, [sp, #576]
+	stp	q22, q23, [sp, #608]
+	stp	q24, q25, [sp, #640]
+	stp	q26, q27, [sp, #672]
+	stp	q28, q29, [sp, #704]
+	stp	q30, q31, [sp, #736]
+	/* Run the C handler with a neutral FP environment; the guest's
+	 * FPCR/FPSR are restored from the frame before its instructions resume. */
+	msr	fpcr, xzr
+	msr	fpsr, xzr
+	isb
+.endm
+
+.macro gh_el2_restore_fp
+	ldr	x9, [sp, #GH_EL2_FPCR_OFFSET]
+	ldr	x10, [sp, #GH_EL2_FPSR_OFFSET]
+	msr	fpcr, x9
+	msr	fpsr, x10
+	isb
+	ldp	q0, q1, [sp, #256]
+	ldp	q2, q3, [sp, #288]
+	ldp	q4, q5, [sp, #320]
+	ldp	q6, q7, [sp, #352]
+	ldp	q8, q9, [sp, #384]
+	ldp	q10, q11, [sp, #416]
+	ldp	q12, q13, [sp, #448]
+	ldp	q14, q15, [sp, #480]
+	ldp	q16, q17, [sp, #512]
+	ldp	q18, q19, [sp, #544]
+	ldp	q20, q21, [sp, #576]
+	ldp	q22, q23, [sp, #608]
+	ldp	q24, q25, [sp, #640]
+	ldp	q26, q27, [sp, #672]
+	ldp	q28, q29, [sp, #704]
+	ldp	q30, q31, [sp, #736]
+.endm
+
+/*
  * VBAR_EL2 requires 2 KiB alignment; each of the 16 entries is 128 bytes.
  *
  * Trestle runs with HCR_EL2.E2H == 0, so the offset groups are the plain
@@ -75,12 +149,13 @@ gh_el2_vectors:
  * addresses, the preferred return address and a pointer to the saved frame,
  * then resume the guest at the address it returns.
  *
- * Frame (16-byte aligned, 256 bytes): x0..x30 at 8-byte slots 0..30.
+ * Frame (16-byte aligned, 784 bytes, layout above): x0..x30 at 8-byte slots
+ * 0..30, q0..q31 at 256..767, FPCR/FPSR at 768/776.
  *   ^ regs[0] is the value the handler leaves as the guest's x0; MMIO
  *     emulation indexes the same frame by the syndrome's Rt field.
  */
 gh_el2_sync:
-	sub	sp, sp, #256
+	sub	sp, sp, #GH_EL2_FRAME_SIZE
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
 	stp	x4, x5, [sp, #32]
@@ -97,6 +172,7 @@ gh_el2_sync:
 	stp	x26, x27, [sp, #208]
 	stp	x28, x29, [sp, #224]
 	str	x30, [sp, #240]
+	gh_el2_save_fp
 
 	/*
 	 * gh_el1_smc's stub returns by executing `hvc #0x4e00`, which arrives
@@ -121,8 +197,8 @@ gh_el2_sync:
 	msr	elr_el2, x10
 	mov	x10, #0x3c9			/* EL2h, D|A|I|F */
 	msr	spsr_el2, x10
-	isb
-	add	sp, sp, #256			/* discard the saved frame */
+	gh_el2_restore_fp
+	add	sp, sp, #GH_EL2_FRAME_SIZE	/* discard the saved frame */
 	eret
 
 .Lgh_sync_call:
@@ -152,6 +228,7 @@ gh_el2_sync:
 	bl	gh_vcpu_switch
 
 .Lgh_sync_resume:
+	gh_el2_restore_fp
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -168,7 +245,7 @@ gh_el2_sync:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #GH_EL2_FRAME_SIZE
 	eret
 
 /*
@@ -180,7 +257,7 @@ gh_el2_sync:
  * switch).
  */
 gh_el2_irq:
-	sub	sp, sp, #256
+	sub	sp, sp, #GH_EL2_FRAME_SIZE
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
 	stp	x4, x5, [sp, #32]
@@ -197,8 +274,10 @@ gh_el2_irq:
 	stp	x26, x27, [sp, #208]
 	stp	x28, x29, [sp, #224]
 	str	x30, [sp, #240]
+	gh_el2_save_fp
 	mov	x0, sp
 	bl	gh_el2_irq_c
+	gh_el2_restore_fp
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -215,7 +294,7 @@ gh_el2_irq:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #GH_EL2_FRAME_SIZE
 	eret
 
 /*
@@ -224,7 +303,7 @@ gh_el2_irq:
  * groups virtualized, so it takes the Group-0 path.
  */
 gh_el2_fiq:
-	sub	sp, sp, #256
+	sub	sp, sp, #GH_EL2_FRAME_SIZE
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
 	stp	x4, x5, [sp, #32]
@@ -241,8 +320,10 @@ gh_el2_fiq:
 	stp	x26, x27, [sp, #208]
 	stp	x28, x29, [sp, #224]
 	str	x30, [sp, #240]
+	gh_el2_save_fp
 	mov	x0, sp
 	bl	gh_el2_fiq_c
+	gh_el2_restore_fp
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -259,7 +340,7 @@ gh_el2_fiq:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #GH_EL2_FRAME_SIZE
 	eret
 
 gh_el2_unexpected:
@@ -433,10 +514,11 @@ gh_secondary_park:				/* x0 = CPU index */
 	.text
 	.globl gh_sched_start
 gh_sched_start:
-	sub	sp, sp, #256
+	sub	sp, sp, #GH_EL2_FRAME_SIZE
 	mov	x0, sp
 	bl	gh_sched_start_frame
 
+	gh_el2_restore_fp
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -453,8 +535,89 @@ gh_sched_start:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #GH_EL2_FRAME_SIZE
 	eret
+
+/*
+ * void gh_fp_frame_to_ctx(u64 *ctx_v, const u64 *frame)
+ * void gh_fp_ctx_to_frame(u64 *frame, const u64 *ctx_v)
+ *
+ * Move q0..q31 across the trap frame's FP area (frame + 256) and a vCPU
+ * context's aligned `v[64]` field.  Only caller-saved q0/q1 are touched so
+ * these remain valid AAPCS64 calls from C (v8-v15 stay untouched).
+ */
+	.text
+	.globl gh_fp_frame_to_ctx
+gh_fp_frame_to_ctx:
+	ldp	q0, q1, [x1, #256]
+	stp	q0, q1, [x0, #0]
+	ldp	q0, q1, [x1, #288]
+	stp	q0, q1, [x0, #32]
+	ldp	q0, q1, [x1, #320]
+	stp	q0, q1, [x0, #64]
+	ldp	q0, q1, [x1, #352]
+	stp	q0, q1, [x0, #96]
+	ldp	q0, q1, [x1, #384]
+	stp	q0, q1, [x0, #128]
+	ldp	q0, q1, [x1, #416]
+	stp	q0, q1, [x0, #160]
+	ldp	q0, q1, [x1, #448]
+	stp	q0, q1, [x0, #192]
+	ldp	q0, q1, [x1, #480]
+	stp	q0, q1, [x0, #224]
+	ldp	q0, q1, [x1, #512]
+	stp	q0, q1, [x0, #256]
+	ldp	q0, q1, [x1, #544]
+	stp	q0, q1, [x0, #288]
+	ldp	q0, q1, [x1, #576]
+	stp	q0, q1, [x0, #320]
+	ldp	q0, q1, [x1, #608]
+	stp	q0, q1, [x0, #352]
+	ldp	q0, q1, [x1, #640]
+	stp	q0, q1, [x0, #384]
+	ldp	q0, q1, [x1, #672]
+	stp	q0, q1, [x0, #416]
+	ldp	q0, q1, [x1, #704]
+	stp	q0, q1, [x0, #448]
+	ldp	q0, q1, [x1, #736]
+	stp	q0, q1, [x0, #480]
+	ret
+
+	.globl gh_fp_ctx_to_frame
+gh_fp_ctx_to_frame:
+	ldp	q0, q1, [x1, #0]
+	stp	q0, q1, [x0, #256]
+	ldp	q0, q1, [x1, #32]
+	stp	q0, q1, [x0, #288]
+	ldp	q0, q1, [x1, #64]
+	stp	q0, q1, [x0, #320]
+	ldp	q0, q1, [x1, #96]
+	stp	q0, q1, [x0, #352]
+	ldp	q0, q1, [x1, #128]
+	stp	q0, q1, [x0, #384]
+	ldp	q0, q1, [x1, #160]
+	stp	q0, q1, [x0, #416]
+	ldp	q0, q1, [x1, #192]
+	stp	q0, q1, [x0, #448]
+	ldp	q0, q1, [x1, #224]
+	stp	q0, q1, [x0, #480]
+	ldp	q0, q1, [x1, #256]
+	stp	q0, q1, [x0, #512]
+	ldp	q0, q1, [x1, #288]
+	stp	q0, q1, [x0, #544]
+	ldp	q0, q1, [x1, #320]
+	stp	q0, q1, [x0, #576]
+	ldp	q0, q1, [x1, #352]
+	stp	q0, q1, [x0, #608]
+	ldp	q0, q1, [x1, #384]
+	stp	q0, q1, [x0, #640]
+	ldp	q0, q1, [x1, #416]
+	stp	q0, q1, [x0, #672]
+	ldp	q0, q1, [x1, #448]
+	stp	q0, q1, [x0, #704]
+	ldp	q0, q1, [x1, #480]
+	stp	q0, q1, [x0, #736]
+	ret
 
 /*
  * Clean and invalidate the whole data cache by set/way, then invalidate the
