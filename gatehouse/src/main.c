@@ -15,6 +15,7 @@
 #include "version.h"
 #include "trestle_version.h"
 #include "lantern_version.h"
+#include "gh_logo_ascii.h"
 #ifdef GH_TREE_FROM_TRESTLE
 #include "trestle.h"
 #include "machines.h"
@@ -185,6 +186,8 @@ static void banner(void)
 {
 	char ver[8], tver[8], lver[8];
 
+	puts_("\n");
+	puts_(gh_logo_ascii);
 	puts_("\n");
 	puts_("================================================================\n");
 	puts_("  HackintARM\n");
@@ -1793,6 +1796,7 @@ static int load_and_jump(void)
 				gh_loghex("video width     : ", video.width);
 				gh_loghex("video height    : ", video.height);
 				gh_loghex("video row bytes : ", video.row_bytes);
+				gh_logo_draw(&video);
 			} else {
 				gh_uart_puts("boot-logo: no GOP framebuffer; "
 				    "keeping -noprogress\n");

@@ -584,6 +584,9 @@ struct gh_video {
 	u64 depth;      /* bits per pixel */
 };
 
+/* gh_logo.c - the HackintARM mark, white on black, centred on a 32-bit GOP. */
+void gh_logo_draw(const struct gh_video *v);
+
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
     u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline,
     const struct gh_video *video);
