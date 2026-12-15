@@ -1472,9 +1472,22 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				 * re-executes, and an idle lend costs one round
 				 * trip instead of a full quantum.
 				 */
-				if (gh_xnu_booted || gh_handover_to_xnu())
+				if (gh_xnu_booted ||
+				    gh_handover_to_xnu()) {
 					gh_switch_next[core] =
 					    &gh_vc_xnu[core];
+					/*
+					 * The service raised the guest's GPU
+					 * and display interrupts while it
+					 * held the core.  Hand them to XNU
+					 * as it comes back: otherwise a lend
+					 * that ends at the service's WFI
+					 * leaves the mailbox bits pending
+					 * until some unrelated trap.
+					 */
+					if (gh_xnu_booted)
+						gh_lantern_deliver_irqs();
+				}
 				return elr + 4;
 			}
 			/* XNU idle: Lantern polling, plus a service slice now

@@ -458,83 +458,118 @@ static void ldbg_line(const char *t, unsigned core, int me, int o, u32 st,
 }
 #endif
 
+/*
+ * One trapped Lantern access is one step of a mailbox transaction: the trap
+ * handler re-executes the access until it completes.  The caller therefore has
+ * to tell "not yet" (change nothing, the instruction runs again) from "the
+ * transport is gone" (use the local register file).  A single -1 for both made
+ * every unfinished step also run the local model, which counted doorbells the
+ * host never saw and pended a synthetic GPU interrupt per retry.
+ */
+#define LANTERN_RPC_DONE	0
+#define LANTERN_RPC_RETRY	1
+#define LANTERN_RPC_FAIL	(-1)
+
+/*
+ * The in-flight transaction.  The mailbox slot says what to do, but not who
+ * asked, and a core can take an interrupt at EL1 between posting and
+ * re-executing its access: the handler's own Lantern access then finds the
+ * earlier answer in DONE and takes it as its own.  A write is silently
+ * dropped and a read answers another register's value.  So remember the
+ * request and the core that posted it; only that core, re-running that exact
+ * access, may consume the answer.  A different access on the same core means
+ * the earlier one can no longer be running, so its answer is stale.
+ */
+static u32 xact_claim;		/* 0 free, 1 publish/discard in progress */
+static u32 xact_seq;		/* 0 none, else the posted transaction */
+static u32 xact_core;
+static u32 xact_device, xact_write, xact_size;
+static u64 xact_offset, xact_value;
+static u64 xact_posted_ms;
+static u32 xact_next_seq;
+
+/*
+ * How long an answer may wait for a poster that never comes back.  Long
+ * enough for a slow llvmpipe request, short enough that one abandoned access
+ * cannot wedge the other cores for the rest of the boot.
+ */
+#define LANTERN_XACT_STALE_MS	2000ull
+
+static u64 lantern_now_ms(void)
+{
+	u64 frq, ct;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(ct));
+	if (frq < 1000ull)
+		frq = 1000ull;
+	return ct / (frq / 1000ull);
+}
+
+static void lantern_yield(void)
+{
+	gh_lantern_need_yield[gh_core_index()] = 1;
+}
+
 static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
     u64 *out)
 {
 	if (lantern_host_dead)
-		return -1;
+		return LANTERN_RPC_FAIL;
 	if (!mailbox || mailbox->magic != LANTERN_MAILBOX_MAGIC) {
 		lantern_host_dead = 1;
 		gh_log("lantern: no host mailbox, using the register file\n");
-		return -1;
+		return LANTERN_RPC_FAIL;
 	}
 	if (gh_overcommit) {
 		/*
 		 * Doorbell.  The co-located service owns the mailbox, and
-		 * Gatehouse must never spin at EL2 waiting for it -- that would
-		 * stop the very guest that answers.  Take one step per call and
-		 * ask the caller to lend core 0 to the service; it re-executes the
-		 * access until the answer is in.
+		 * Gatehouse must never spin at EL2 waiting for it -- that
+		 * would stop the very guest that answers.  Take one step per
+		 * call and ask the caller to lend the core to the service; it
+		 * re-executes the access until the answer is in.
 		 *
-		 * The mailbox is one slot shared by every vCPU, so only one core
-		 * may own a transaction at a time: two cores posting at once would
-		 * interleave the request fields and hand the service (and then the
-		 * guest) a corrupt answer.  `owner` is an atomic claim (0 free,
-		 * else CPU id + 1); a core that is not the owner just asks to yield
-		 * again and re-executes, so the owner's transaction completes
-		 * first.
+		 * The mailbox is one slot shared by every vCPU, so `xact_claim`
+		 * serializes publishers: two cores posting at once would
+		 * interleave the request fields and hand the service (and then
+		 * the guest) a corrupt answer.
 		 */
-		static int owner;
-		u64 mpidr;
-		int me, o;
 		unsigned core = gh_core_index();
 		u32 st;
 
-		__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-		me = (int)((mpidr & 0xffu) + 1);
-
-		o = __atomic_load_n(&owner, __ATOMIC_ACQUIRE);
-		if (o == 0) {
-			int expect = 0;
-
-			if (!__atomic_compare_exchange_n(&owner, &expect, me,
-			    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				gh_lantern_need_yield[gh_core_index()] = 1;	/* lost the race */
-				return -1;
-			}
-			o = me;
-		}
-		if (o != me) {
-			/* Another core owns the slot: wait for it. */
-#ifdef GH_LANTERN_DBG
-			{
-				static u8 seen[GH_MAX_CPUS];
-				static u32 n[GH_MAX_CPUS];
-
-				if (!seen[core]) {
-					seen[core] = 1;
-					ldbg_line("wait", core, me, o,
-					    __atomic_load_n(&mailbox->state,
-					    __ATOMIC_ACQUIRE), offset);
-				} else if (((++n[core]) & ((1u << 20) - 1)) == 0) {
-					ldbg_line("STUCK", core, me,
-					    __atomic_load_n(&owner,
-					    __ATOMIC_ACQUIRE),
-					    __atomic_load_n(&mailbox->state,
-					    __ATOMIC_ACQUIRE), offset);
-				}
-			}
-#endif
-			gh_lantern_need_yield[gh_core_index()] = 1;
-			return -1;
-		}
-		if (!mailbox->host_ready) {
-			__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
-			gh_lantern_need_yield[gh_core_index()] = 1;
-			return -1;
+		if (!__atomic_load_n(&mailbox->host_ready, __ATOMIC_ACQUIRE)) {
+			/* The service is still booting: lend it the core. */
+			lantern_yield();
+			return LANTERN_RPC_RETRY;
 		}
 		st = __atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE);
 		if (st == LANTERN_REQ_EMPTY) {
+			int expect = 0;
+			u32 seq;
+
+			if (!__atomic_compare_exchange_n(&xact_claim, &expect,
+			    1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				lantern_yield();
+				return LANTERN_RPC_RETRY;
+			}
+			if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE)
+			    != LANTERN_REQ_EMPTY) {
+				__atomic_store_n(&xact_claim, 0,
+				    __ATOMIC_RELEASE);
+				lantern_yield();
+				return LANTERN_RPC_RETRY;
+			}
+			seq = ++xact_next_seq;
+			if (!seq)
+				seq = ++xact_next_seq;
+			xact_core = core;
+			xact_device = device;
+			xact_write = write;
+			xact_size = size;
+			xact_offset = offset;
+			xact_value = value;
+			xact_posted_ms = lantern_now_ms();
+			xact_seq = seq;
 			mailbox->device = device;
 			mailbox->write = write;
 			mailbox->reg_size = size;
@@ -543,69 +578,75 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			__asm__ volatile("dmb sy" ::: "memory");
 			__atomic_store_n(&mailbox->state, LANTERN_REQ_READY,
 			    __ATOMIC_RELEASE);
-#ifdef GH_LANTERN_DBG
-			{
-				static u32 posts;
-
-				if (posts < 80) {
-					posts++;
-					ldbg_line("post", core, me, o,
-					    LANTERN_REQ_READY, offset);
-				}
-			}
-#endif
-			gh_lantern_need_yield[gh_core_index()] = 1;
-			return -1;
+			__atomic_store_n(&xact_claim, 0, __ATOMIC_RELEASE);
+			lantern_yield();
+			return LANTERN_RPC_RETRY;
 		}
-		if (st != LANTERN_REQ_DONE) {
-#ifdef GH_LANTERN_DBG
-			{
-				static u8 seen[GH_MAX_CPUS];
-				static u32 n[GH_MAX_CPUS];
+		if (st == LANTERN_REQ_DONE) {
+			u32 seq = __atomic_load_n(&xact_seq, __ATOMIC_ACQUIRE);
+			int mine = seq != 0 && xact_core == core &&
+			    xact_device == device && xact_write == write &&
+			    xact_size == size && xact_offset == offset &&
+			    xact_value == value;
 
-				if (!seen[core]) {
-					seen[core] = 1;
-					ldbg_line("waitst", core, me, o, st,
-					    offset);
-				} else if (((++n[core]) & ((1u << 20) - 1)) == 0) {
-					ldbg_line("STUCK", core, me,
-					    __atomic_load_n(&owner,
-					    __ATOMIC_ACQUIRE),
+			if (mine) {
+				__asm__ volatile("dmb sy" ::: "memory");
+				*out = mailbox->result;
+				__atomic_store_n(&mailbox->state,
+				    LANTERN_REQ_EMPTY, __ATOMIC_RELEASE);
+				__atomic_store_n(&xact_seq, 0, __ATOMIC_RELEASE);
+				return LANTERN_RPC_DONE;
+			}
+			/*
+			 * Not this access's answer.  A different access on the
+			 * posting core proves the poster is no longer running
+			 * (it was an interrupt handler's access, and this one
+			 * took its place), so its answer can be dropped.  A
+			 * different core drops it only once it is clearly
+			 * stale, because the poster may still be coming back.
+			 */
+			if (seq != 0 && (xact_core == core ||
+			    lantern_now_ms() - xact_posted_ms >
+			    LANTERN_XACT_STALE_MS)) {
+				int expect = 0;
+
+				if (__atomic_compare_exchange_n(&xact_claim,
+				    &expect, 1, 0, __ATOMIC_ACQ_REL,
+				    __ATOMIC_ACQUIRE)) {
+					if (__atomic_load_n(&xact_seq,
+					    __ATOMIC_ACQUIRE) == seq &&
 					    __atomic_load_n(&mailbox->state,
-					    __ATOMIC_ACQUIRE), offset);
+					    __ATOMIC_ACQUIRE) ==
+					    LANTERN_REQ_DONE) {
+						__atomic_store_n(&mailbox->state,
+						    LANTERN_REQ_EMPTY,
+						    __ATOMIC_RELEASE);
+						__atomic_store_n(&xact_seq, 0,
+						    __ATOMIC_RELEASE);
+					}
+					__atomic_store_n(&xact_claim, 0,
+					    __ATOMIC_RELEASE);
 				}
 			}
-#endif
-			gh_lantern_need_yield[gh_core_index()] = 1;
-			return -1;
+			lantern_yield();
+			return LANTERN_RPC_RETRY;
 		}
-		__asm__ volatile("dmb sy" ::: "memory");
-		*out = mailbox->result;
-		__atomic_store_n(&mailbox->state, LANTERN_REQ_EMPTY,
-		    __ATOMIC_RELEASE);
-		__atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
-#ifdef GH_LANTERN_DBG
-		{
-			static u32 dones;
-
-			if (dones < 80) {
-				dones++;
-				ldbg_line("done", core, me, o,
-				    LANTERN_REQ_DONE, offset);
-			}
-		}
-#endif
-		return 0;
+		/*
+		 * READY (the service has not taken it yet) or a state we do
+		 * not know: leave the slot alone and come back after a lend.
+		 */
+		lantern_yield();
+		return LANTERN_RPC_RETRY;
 	}
 	if (!mailbox->host_ready &&
 	    lantern_wait(&mailbox->host_ready, 1, LANTERN_WAIT_FIRST_NS) != 0) {
 		lantern_host_dead = 1;
 		gh_log("lantern: host did not start, using the register file\n");
-		return -1;
+		return LANTERN_RPC_FAIL;
 	}
 	/* One mailbox: serialize the transaction across vCPUs. */
 	if (lantern_lock() != 0)
-		return -1;
+		return LANTERN_RPC_FAIL;
 	if (lantern_wait(&mailbox->state, LANTERN_REQ_EMPTY,
 	    LANTERN_WAIT_NS) != 0)
 		goto lost;
@@ -627,7 +668,7 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 	lantern_unlock();
 	if (++lantern_rpc_count == 1)
 		gh_log("lantern: host answered its first request\n");
-	return 0;
+	return LANTERN_RPC_DONE;
 
 lost:
 	lantern_unlock();
@@ -640,7 +681,7 @@ lost:
 	gh_loghex("lantern: host stopped answering after rpcs: ", lantern_rpc_count);
 	gh_loghex("lantern: stuck at offset                    : ", offset);
 	gh_log("lantern: using the register file for the rest of the boot\n");
-	return -1;
+	return LANTERN_RPC_FAIL;
 }
 
 /* Has the co-located service finished bringing the consumer up? */
@@ -791,11 +832,21 @@ u64 gh_lantern_mmio_read(u64 ipa, u32 size, u64 pc)
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	{
 		u64 host_value;
+		int rpc;
 
 		(void)pc;
-		if (lantern_rpc(dev == &lantern_gfx ? LANTERN_DEVICE_GFX :
-		    LANTERN_DEVICE_IOSFC, 0, size, off, 0, &host_value) == 0)
+		rpc = lantern_rpc(dev == &lantern_gfx ? LANTERN_DEVICE_GFX :
+		    LANTERN_DEVICE_IOSFC, 0, size, off, 0, &host_value);
+		if (rpc == LANTERN_RPC_DONE)
 			return host_value;
+		/*
+		 * Unfinished: the caller sees need_yield and re-executes the
+		 * load, so its destination register is never written and the
+		 * value returned here is unused.  Only FAIL (the transport is
+		 * gone) falls through to the local register file.
+		 */
+		if (rpc == LANTERN_RPC_RETRY)
+			return 0;
 	}
 #endif
 
@@ -835,15 +886,24 @@ void gh_lantern_mmio_write(u64 ipa, u32 size, u64 value, u64 pc)
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	{
 		u64 ignored;
+		int rpc;
 
 		(void)pc;
-		if (lantern_rpc(dev == &lantern_gfx ? LANTERN_DEVICE_GFX :
-		    LANTERN_DEVICE_IOSFC, 1, size, off, value, &ignored) == 0) {
+		rpc = lantern_rpc(dev == &lantern_gfx ? LANTERN_DEVICE_GFX :
+		    LANTERN_DEVICE_IOSFC, 1, size, off, value, &ignored);
+		if (rpc == LANTERN_RPC_DONE) {
 			/* Keep the local fallback coherent with what the guest
 			 * wrote, in case the host disappears later. */
 			lantern_shadow_write(dev, off, value);
 			return;
 		}
+		/*
+		 * Unfinished: re-executed by the caller.  Applying the write
+		 * to the local model here would count a doorbell the service
+		 * never saw, and fake a GPU interrupt per retry.
+		 */
+		if (rpc == LANTERN_RPC_RETRY)
+			return;
 	}
 #endif
 
