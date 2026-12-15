@@ -692,6 +692,7 @@ impl<P: Platform> GuestDisplay<P> {
                 )
             );
         }
+        log::info!("DIAG guest display port {}: ack {}", self.port, ack);
         self.page(&l).w32(sp::LAST_ACK, ack);
         self.page(&l).w8(sp::ACK_PENDING, 0);
         let keep = self.client_core();
@@ -782,6 +783,8 @@ impl<P: Platform> GuestDisplay<P> {
                 }
             }
         };
+        log::info!("DIAG guest display port {}: state {} interrupt {}", self.port,
+            state, interrupt);
         if interrupt != 0 {
             /*
              * arm64 VMApple bring-up: AppleParavirtDisplay enables its

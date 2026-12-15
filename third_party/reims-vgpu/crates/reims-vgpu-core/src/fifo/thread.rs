@@ -183,6 +183,15 @@ impl<P: Platform> Fifo<P> {
                 continue;
             }
             let command: FifoCommand = zerocopy::transmute!(header);
+            {
+                static N: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 48 {
+                    log::info!("DIAG fifo cmd#{} id={} len={}", n,
+                        command.command_id, command.length);
+                }
+            }
             let (barrier_count, barrier_len, payload_len) = match self.frame(&command, ring_length)
             {
                 Framing::Skip => continue,

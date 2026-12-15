@@ -413,6 +413,7 @@ impl<P: Platform> DeviceCore<P> {
         port: u64,
         restoring: bool,
     ) -> RaiseResult<()> {
+        log::info!("DIAG display page change: port={port} page={page:#010x} restoring={restoring}");
         let count = self.display_port_count.load(Ordering::Relaxed);
         if port >= u64::from(count) {
             return Err(out_of_range(port, count));

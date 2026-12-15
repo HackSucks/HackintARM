@@ -99,6 +99,7 @@ impl<P: Platform> TaskThreads<P> {
             }
         };
         conn.serve(service);
+        log::warn!("DIAG launch_task: service thread serving");
         (Arc::new(link::Link(conn)), life)
     }
 }

@@ -71,7 +71,9 @@ impl<P: Platform> GpuTask<P> {
         let p = &*self.platform;
         let _lock = self.handshake_lock.lock();
         let pid = std::process::id().cast_signed();
+        log::warn!("DIAG handshake task {task_id}: entry, registry {:#x}", configuration.registry_id);
         let device = p.open_device(configuration.registry_id).map(Arc::new);
+        log::warn!("DIAG handshake task {task_id}: device {}", if device.is_some() { "opened" } else { "absent" });
         *self.device.lock() = device.as_deref().map(Handle::clone_ref);
         if device.is_none() {
             log::error!(
@@ -201,6 +203,7 @@ impl<P: Platform> GpuTask<P> {
         });
         // A second handshake keeps the first core, and releases the new one's parts here
         let _ = self.core.set(core);
+        log::warn!("DIAG handshake task {task_id}: replying 1");
         reply.call((1, pid));
         Ok(())
     }

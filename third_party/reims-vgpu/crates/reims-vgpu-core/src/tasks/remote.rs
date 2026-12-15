@@ -297,8 +297,10 @@ impl<P: Platform> RemoteTask<P> {
             memory_map,
             reply,
         });
+        log::warn!("DIAG remote task {task_id}: handshake sent, waiting");
         // The FIFO thread blocks until the reply or a crash.
         if token.wait() != ExecStatus::OK {
+            log::warn!("DIAG remote task {task_id}: handshake did not complete");
             // The reply may still hold the task, which then goes when the link releases it.
             return None;
         }
