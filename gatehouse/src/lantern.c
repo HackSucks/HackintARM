@@ -351,7 +351,7 @@ static u32 lantern_rpc_count;
 /* A host that never comes up costs one boot delay, not a hang.  The first
  * wait is generous because the host may still be creating its Vulkan device;
  * later requests are local calls and should be immediate. */
-#define LANTERN_WAIT_FIRST_NS   (30ull * 1000 * 1000 * 1000)
+#define LANTERN_WAIT_FIRST_NS   (600ull * 1000 * 1000 * 1000)
 /*
  * Once the host has answered, a slow request is a busy host, not a dead one.
  * The consumer is single-threaded and a doorbell can run work (first device

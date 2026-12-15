@@ -351,6 +351,11 @@ u64  gh_gicr_self(void);		/* this core's redistributor frame */
 void gh_sched_quantum_enter(void);
 void gh_sched_quantum_leave(void);
 void gh_quantum_rearm(void);
+/* The Stevedore HVC: lend this core to the service at a known kernel point.
+ * Returns the PC to resume XNU at. */
+u64  gh_svc_hvc(u32 imm, u64 elr, u64 *regs);
+/* The service parked at its WFI during an HVC lend (the slice is idle). */
+void gh_svc_note_park(void);
 u64  gh_el2_irq_c(u64 *frame);
 u64  gh_el2_fiq_c(u64 *frame);
 /* svgic.c - software GIC distributor for the service. */
@@ -451,6 +456,14 @@ void gh_lantern_deliver_irqs(void);
 #define GH_XART_PART_MAX    0x23000u
 #define GH_XART_STATE_SIZE  0x48000ull
 #define GH_XART_HVC         0x4f00u
+/*
+ * The service's scheduling entry point (HVC immediate).  The Stevedore kext's
+ * kernel thread calls it to lend its core to the lantern-service; Gatehouse
+ * switches at this known point and returns when the service parks, its slice
+ * ends, or an XNU interrupt is pending.  x0 in: reserved.  x0 out: 0 nothing
+ * ran, 1 ran (work may remain), bit 1 also set when the service parked.
+ */
+#define GH_SVC_HVC          0x5e00u
 /* EAN entry points in the kernel collection (KC 12377.121.6). */
 #define GH_EAN_VA           0xfffffe0008aa0478ull  /* AppleVirtualPlatformXART::ean */
 #define GH_EANGETSIZE_VA    0xfffffe0008a7b33cull  /* AppleNVMeEAN::eanGetSize */

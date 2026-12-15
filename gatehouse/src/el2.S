@@ -741,14 +741,21 @@ gh_service_park:				/* x0 = core index */
 	msr	spsel, #1
 	mov	sp, x2
 
-	/* HCR_EL2: RW | API/APK | VM.  No TWI (WFI may halt), no IMO/FMO
-	 * (physical IRQs go straight to the service at EL1). */
+	/* HCR_EL2: RW | API/APK | VM | IMO/FMO.  IMO/FMO route the service's
+	 * physical interrupts to EL2, where the paravirtual controller
+	 * (src/pvirq.c) masks the source and wakes the guest with HCR_EL2.VI;
+	 * the service's "GIC" window is emulated at EL2.  Without IMO/FMO its
+	 * interrupts go straight to EL1 and nothing ever acknowledges them,
+	 * so its Linux stalls before it reaches init.  No TWI: a WFI may
+	 * halt the core until an interrupt arrives. */
 	mov	x4, #1
 	lsl	x4, x4, #31
 	mov	x5, #3
 	lsl	x5, x5, #40
 	orr	x4, x4, x5
 	orr	x4, x4, #(1 << 0)
+	orr	x4, x4, #(1 << 3)		/* HCR_EL2.IMO */
+	orr	x4, x4, #(1 << 4)		/* HCR_EL2.FMO */
 	msr	hcr_el2, x4
 	isb
 	msr	cptr_el2, xzr
@@ -790,6 +797,22 @@ gh_service_park:				/* x0 = core index */
 	tlbi	vmalls12e1is
 	dsb	ish
 	isb
+
+	/*
+	 * Open the physical CPU interface for EL2 and hand the service's
+	 * interrupts to the paravirtual controller: with IMO/FMO set, a
+	 * physical interrupt is taken at EL2, src/pvirq.c masks the source and
+	 * raises HCR_EL2.VI, and the service's emulated distributor window (its
+	 * "GIC") is how it acknowledges.  The service has no real GIC driver.
+	 */
+	mov	x4, #0xff
+	msr	s3_0_c4_c6_0, x4		/* ICC_PMR_EL1 */
+	mov	x4, #1
+	msr	s3_0_c12_c12_6, x4		/* ICC_IGRPEN0_EL1 */
+	msr	s3_0_c12_c12_7, x4		/* ICC_IGRPEN1_EL1 */
+	dsb	sy
+	isb
+	bl	gh_pv_lend_enter
 
 	/* Linux arm64 boot protocol: x0 = device tree, x1..x3 = 0, MMU and
 	 * D-cache off, and the preferred return address is the Image entry. */

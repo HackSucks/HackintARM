@@ -252,6 +252,18 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 				gh_svc_quantum_ms = (int)n;
 				applied++;
 			}
+		} else if (cfg_key_is(key, klen, "quantum")) {
+			/*
+			 * Symmetric time slice, in milliseconds: one core is
+			 * preempted every N ms and lent to the service.  0 (the
+			 * default) keeps the cooperative model.
+			 */
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n <= 1000) {
+				gh_quantum_ms = (int)n;
+				applied++;
+			}
 		} else if (cfg_key_is(key, klen, "xnu-first") ||
 			   cfg_key_is(key, klen, "xnu_first")) {
 			applied += cfg_parse_bool(val, vlen, &c->xnu_first);

@@ -1423,6 +1423,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			/* HVC's preferred return address is the next insn. */
 			return elr;
 		}
+		if ((imm & 0xff00u) == GH_SVC_HVC)
+			return gh_svc_hvc(imm, elr, regs);
 	}
 
 	/*
@@ -1472,6 +1474,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				 * re-executes, and an idle lend costs one round
 				 * trip instead of a full quantum.
 				 */
+				gh_svc_note_park();
 				if (gh_xnu_booted ||
 				    gh_handover_to_xnu()) {
 					gh_switch_next[core] =

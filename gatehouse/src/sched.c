@@ -42,9 +42,44 @@ int gh_xnu_booted;
 int gh_svc_ready;
 int gh_xnu_first;
 
+/*
+ * With the symmetric slice on (gh_quantum_ms > 0) exactly one core
+ * time-shares between XNU and the service: CNTHP preempts that core every
+ * quantum, so the service is guaranteed a share even while XNU is busy.  Every
+ * other core runs XNU natively on the physical GIC, un-preempted.  One core is
+ * enough -- the service is a uniprocessor guest -- and it keeps the slice from
+ * turning into a four-way switch storm.  `svc-pin` picks a different core.
+ */
+static unsigned gh_sym_core(void)
+{
+	return gh_svc_pin_core >= 0 ? (unsigned)gh_svc_pin_core : 0u;
+}
+
+/*
+ * HVC-initiated lends (the Stevedore kext).  A kernel thread calls GH_SVC_HVC
+ * and Gatehouse runs the service on that core, so the switch is taken at a
+ * known kernel point instead of asynchronously.  Per core: whether this core's
+ * HVC took the service lock, the PC XNU should resume at (the HVC's next
+ * instruction), whether an HVC lend is in progress, and whether the service
+ * parked (idle) during it.
+ */
+static int gh_hvc_owner[GH_MAX_CPUS];
+static u64 gh_hvc_ret[GH_MAX_CPUS];
+static int gh_hvc_lend[GH_MAX_CPUS];
+static int gh_hvc_parked[GH_MAX_CPUS];
+
 /* VMID 0 is XNU everywhere (the secondaries rely on it for broadcast TLBI);
  * the service gets its own, whichever core it happens to run on. */
 #define GH_SVC_VMID 1ull
+
+/*
+ * A fresh virtual CPU interface for XNU under the symmetric slice: VPMR
+ * allows all priorities, both groups enabled, EOI mode 0 (the guest's one
+ * write drops priority and deactivates, matching the physical default).  XNU
+ * overwrites these with its own ICC_* writes as it boots.  Same value the
+ * first symmetric implementation used.
+ */
+#define GH_VMCR_DEFAULT	0xff000007ull
 
 u64 gh_gicr_self(void)
 {
@@ -270,8 +305,11 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	/*
 	 * Per-guest GIC: XNU owns the physical CPU interface; the service owns
 	 * the virtual one.  Neither carries the distributor/redistributor.
+	 * Under the symmetric slice XNU's interface is virtual too, on the core
+	 * that time-shares, so its VMCR/LRs are what have to move.
 	 */
-	if (c == &gh_vc_svc)
+	if (c == &gh_vc_svc || (gh_quantum_ms > 0 &&
+	    gh_core_index() == gh_sym_core()))
 		ich_save(c);
 	else
 		icc_save(c);
@@ -372,6 +410,31 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		 */
 		hcr_or(HCR_TWI);
 		svc_timer_arm();
+	} else if (gh_quantum_ms > 0 && gh_core_index() == gh_sym_core()) {
+		/*
+		 * Symmetric slice.  XNU's interrupts are taken at EL2 now, so
+		 * its CPU interface is the virtual one: restore its VMCR and
+		 * list registers and forward physical interrupts into them.
+		 * CNTHP is armed so the slice ends and the service gets its
+		 * share even while XNU never idles.
+		 */
+		u64 vmcr = c->ich_vmcr;
+
+		if (!vmcr)
+			vmcr = GH_VMCR_DEFAULT;
+		__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
+		__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
+		__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
+		__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+		ich_set_vmcr(vmcr);
+		for (i = 0; i < gh_lr_count; i++)
+			ich_set_lr(i, c->ich_lr[i]);
+		ich_set_hcr(1ull);	/* En: XNU's ICC_* become virtual */
+		gh_pv_lend_leave();
+		hcr_or(HCR_IMO | HCR_FMO);
+		hcr_or(HCR_TWI);
+		__asm__ volatile("isb");
+		cntp_arm((u32)gh_quantum_ms);
 	} else {
 		/*
 		 * XNU runs natively on the physical GIC: no virtual CPU
@@ -449,11 +512,23 @@ void gh_vcpu_switch(u64 *frame)
 		 * access; the pin is meant to prove where the service's EL1
 		 * world breaks, not to be a shipping mode.
 		 */
-		if (gh_svc_pin_core >= 0 && (int)core != gh_svc_pin_core)
+		if (gh_hvc_owner[core]) {
+			/* gh_svc_hvc already took the service lock. */
+			gh_hvc_owner[core] = 0;
+		} else if (gh_svc_pin_core >= 0 &&
+		    (int)core != gh_svc_pin_core) {
+			gh_quantum_rearm();
 			return;
-		if (!__atomic_compare_exchange_n(&gh_svc_owner, &expect,
-		    (int)core, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		} else if (!__atomic_compare_exchange_n(&gh_svc_owner, &expect,
+		    (int)core, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			/*
+			 * Another core owns the service.  With the symmetric
+			 * slice the CNTHP that requested this switch is already
+			 * disarmed, so re-arm it or this core stops preempting.
+			 */
+			gh_quantum_rearm();
 			return;
+		}
 	}
 
 	static int dbg;
@@ -473,6 +548,21 @@ void gh_vcpu_switch(u64 *frame)
 	if ((++switches & 0xfffffull) == 0)
 		gh_loghex("sched: switches   ", switches);
 	vcpu_save(cur, frame);
+	/*
+	 * An HVC-initiated lend must resume XNU just after the HVC, not at it,
+	 * or the kext thread would re-run the HVC from the top.  And when the
+	 * lend ends, hand the caller a status: bit 0 ran, bit 1 the service
+	 * parked (idle), so the thread can sleep instead of spinning.
+	 */
+	if (cur_idx == GH_VC_XNU && gh_hvc_ret[core]) {
+		cur->elr = gh_hvc_ret[core];
+		gh_hvc_ret[core] = 0;
+	}
+	if (next_idx == GH_VC_XNU && cur_idx == GH_VC_SVC && gh_hvc_lend[core]) {
+		gh_vc_xnu[core].x[0] = 1u | (gh_hvc_parked[core] ? 2u : 0u);
+		gh_hvc_lend[core] = 0;
+		gh_hvc_parked[core] = 0;
+	}
 	gh_vcpu_load(next, frame);
 	/*
 	 * The service context is fully saved now, and gh_vcpu_load(XNU) has
@@ -494,6 +584,51 @@ void gh_sched_start_frame(u64 *frame)
 	gh_sched_quantum_enter();
 }
 
+/*
+ * The Stevedore HVC.  XNU's kext runs a kernel thread that calls this at a
+ * known point; Gatehouse lends the core to the service for a bounded slice.
+ * Because the switch happens here and only here (never asynchronously), XNU is
+ * saved and restored exactly where its own scheduler put the thread -- no live
+ * PIR/TCR2 state or held lock is frozen mid-instruction, and a lock holder is
+ * never suspended while the other cores spin.  The service yields at its WFI,
+ * the CNTHP slice ends it, or a pending XNU interrupt ends it; all three come
+ * back through gh_vcpu_switch, which resumes the thread just after the HVC.
+ *
+ * x0 out: 0 nothing ran (no service, no lock, or already the service here);
+ *         1 a slice ran; bit 1 also set if the service parked (idle).
+ */
+u64 gh_svc_hvc(u32 imm, u64 elr, u64 *regs)
+{
+	unsigned core = gh_core_index();
+	int expect = -1;
+
+	(void)imm;
+	regs[0] = 0;
+	if (!gh_overcommit || !gh_xnu_booted || !gh_svc_ready)
+		return elr + 4;
+	if (gh_vc_cur[core] != GH_VC_XNU)
+		return elr + 4;
+	if (gh_svc_pin_core >= 0 && (int)core != gh_svc_pin_core)
+		return elr + 4;
+	if (!__atomic_compare_exchange_n(&gh_svc_owner, &expect, (int)core,
+	    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return elr + 4;		/* another core runs the service */
+	gh_hvc_owner[core] = 1;
+	gh_hvc_lend[core] = 1;
+	gh_hvc_parked[core] = 0;
+	gh_hvc_ret[core] = elr + 4;
+	regs[0] = 1;
+	gh_switch_next[core] = &gh_vc_svc;
+	return elr;
+}
+
+void gh_svc_note_park(void)
+{
+	unsigned core = gh_core_index();
+
+	if (gh_hvc_lend[core])
+		gh_hvc_parked[core] = 1;
+}
 /*
  * Boot-first readiness: the service runs alone until it reaches /init's idle
  * loop.  Count its idle WFIs rather than sitting on wall-clock: the service
@@ -548,17 +683,18 @@ static u64 gh_rd_cntfrq(void)
  * unlike a wall-clock delay.
  */
 /*
- * The symmetric time slice is PARKED.  Driving one core with a CNTHP preempt
- * that can land anywhere inside XNU made XNU's early-boot S1PIE/stack state
- * inconsistent (it panicked once the service ran concurrently).  The adopted
- * model is cooperative: the service runs only when XNU lends it the core -- at
- * a Lantern doorbell or an idle WFI -- and yields back when the service parks.
- * With this 0, Gatehouse never enables IMO, the GICv3 virtual interface or the
- * CNTHP arming; physical IRQs go straight to whichever guest is at EL1, which
- * is exactly the native (non-overcommit) path for XNU.  Kept behind a knob so
- * the old slice can be re-tested in isolation.
+ * The symmetric time slice.  Driving one core with a CNTHP preempt that can
+ * land anywhere inside XNU was reverted once: XNU panicked early in boot when
+ * the service ran concurrently.  That failure mode is what the EL2
+ * register-preservation fixes since then addressed (handlers clobbered the
+ * live guest's FP/SIMD, and ESR_EL1/FAR_EL1 bled between guests), so the slice
+ * is re-testable.  With it on (config `quantum=N`), one core -- see
+ * gh_sym_core() -- alternates between XNU (whose interrupts are forwarded
+ * through the virtual CPU interface) and the service every N ms, so the
+ * service gets CPU even while XNU never idles.  Every other core runs XNU
+ * natively on the physical GIC.  0 keeps the cooperative model.
  */
-int gh_quantum_ms = 0;                  /* symmetric preempt: parked */
+int gh_quantum_ms = 0;                  /* symmetric preempt, off by default */
 /*
  * Lend a core to the service at XNU's idle WFIs.  This is what lets the
  * service's asynchronous GPU work -- the reims worker threads -- make
@@ -813,35 +949,29 @@ void gh_sched_quantum_enter(void)
 	volatile u32 *g32;
 
 	/*
-	 * Only the symmetric slice uses this hook.  In the cooperative model
-	 * the per-guest GIC mode (physical for XNU, virtual for the service) is
-	 * set up in gh_vcpu_load, so doing it here would re-enable the virtual
-	 * interface right after XNU was switched to the physical one.
+	 * The symmetric slice runs on one core only.  There the physical CPU
+	 * interface is opened for EL2 (both groups), CNTHP is made deliverable
+	 * whatever the guest's own masks are, and the slice is armed.  The
+	 * per-guest virtual interface (XNU's ICH, the service's paravirtual
+	 * one) is selected in gh_vcpu_load.  Other cores never arm anything:
+	 * they run XNU natively.
 	 */
 	if (gh_quantum_ms <= 0)
+		return;
+	if (gh_core_index() != gh_sym_core())
 		return;
 	rg = (volatile u8 *)gh_gicr_self();
 	g32 = (volatile u32 *)gh_gicr_self();
 
-	if (gh_quantum_ms > 0) {
-		rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
-		g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
-		g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);	/* enable PPI 26 */
-	}
+	rg[0x10400 + GH_CNTHP_PPI] = 0;			/* priority 0 */
+	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);	/* group 1 */
+	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);	/* enable PPI 26 */
 	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
 	__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
 	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
-	/*
-	 * Enable the virtual CPU interface: VPMR allows all priorities, groups
-	 * 0/1 enabled, acknowledge-on-EOI mode so the guest's ICV_EOIR
-	 * deactivates the LR and (HW bit) the physical interrupt.
-	 */
-	ich_set_hcr(1ull);		/* En: the guest's ICC_* become virtual */
-	__asm__ volatile("isb");
 	hcr_or(HCR_IMO | HCR_FMO);
-	if (gh_quantum_ms > 0)
-		cntp_arm((u32)gh_quantum_ms);
+	cntp_arm((u32)gh_quantum_ms);
 }
 
 /* Leave the service slice: stop the timer, take physical IRQs back to EL1. */
@@ -877,6 +1007,31 @@ static void gh_irq_repend(u32 intid)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+/*
+ * Move an already-acknowledged physical interrupt into a free list register
+ * with the HW bit set, so the guest's ICC_IAR1 reads it and its EOI
+ * deactivates the physical source.  Returns -1 when no LR is free.
+ */
+static int gh_inject_lr(u32 intid)
+{
+	u64 elrsr = ich_elrsr();
+	volatile u8 *g;
+	u32 prio;
+	int n;
+
+	for (n = 0; n < gh_lr_count && !(elrsr & (1ull << n)); n++)
+		;
+	if (n >= gh_lr_count)
+		return -1;
+	g = (volatile u8 *)(u64)(intid >= 32u ? gh_gicd_base() :
+	    gh_gicr_self());
+	prio = g[(intid >= 32u ? 0x400u : 0x10400u) + intid] & 0xffu;
+	ich_set_lr(n, (u64)intid | ((u64)intid << 32) |
+	    ((u64)prio << 48) | (1ull << 60) | (1ull << 61) | (1ull << 62));
+	__asm__ volatile("isb");
+	return 0;
+}
+
 static u64 gh_el2_irq_common(u64 *frame, int grp)
 {
 	u32 p;
@@ -893,6 +1048,25 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 	if (p >= 1020u)
 		return 0;
 
+	/*
+	 * The dedicated service core (no overcommit): every physical interrupt
+	 * is the service's.  Mask the source and wake the guest through
+	 * HCR_EL2.VI; the service's emulated distributor window is how it
+	 * acknowledges.  There is no XNU on this core to switch to.
+	 */
+	if (!gh_overcommit && gh_svc_cores &&
+	    gh_core_index() == gh_svc_core) {
+		if (gh_pv_is_service(p))
+			gh_pv_post(p);
+		else
+			gh_pv_silence(p);
+		if (grp)
+			icc_eoir1(p);
+		else
+			icc_eoir0(p);
+		return 0;
+	}
+
 	if (grp && p == GH_CNTHP_PPI) {
 		/* The lend quantum expired (or the service boot poll ticked). */
 		icc_eoir1(p);
@@ -908,6 +1082,24 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 		    &gh_vc_xnu[core] : &gh_vc_svc;
 		gh_vcpu_switch(frame);
 		return 1;
+	}
+
+	/*
+	 * Symmetric slice: XNU's interrupts are taken at EL2.  Move the
+	 * physical interrupt into one of XNU's list registers; XNU's ICC_IAR1
+	 * reads it from there and its EOI deactivates the physical source.
+	 * With no free LR, put it back and let it re-fire.
+	 */
+	if (gh_quantum_ms > 0 && gh_xnu_booted &&
+	    gh_vc_cur[core] == GH_VC_XNU) {
+		if (gh_inject_lr(p) == 0)
+			return 0;
+		gh_irq_repend(p);
+		if (grp)
+			icc_eoir1(p);
+		else
+			icc_eoir0(p);
+		return 0;
 	}
 
 	if (gh_xnu_booted && !gh_pv_is_service(p)) {
