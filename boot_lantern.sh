@@ -137,6 +137,7 @@ if [ "${SVC}" = 1 ]; then
 	[ "${OCC}" = 1 ] && echo "overcommit=1" >> "$CFG_TMP"
 	[ -n "${SVCPIN:-}" ] && echo "svc-pin=$SVCPIN" >> "$CFG_TMP"
 	[ -n "${SVCSLICE:-}" ] && echo "svc-quantum=$SVCSLICE" >> "$CFG_TMP"
+	[ -n "${QUANTUM:-}" ] && echo "quantum=$QUANTUM" >> "$CFG_TMP"
 	[ "${XNUTF:-0}" = 1 ] && echo "xnu-first=1" >> "$CFG_TMP"
 	SVC_EXTRA=""
 	[ "$HOST" = 0 ] && SVC_EXTRA=" lantern_mailbox=1"
@@ -163,6 +164,15 @@ if [ "${SVC}" = 1 ]; then
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-initramfs (enlarge it)" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$ROOT/build/run/service.dtb" ::/gatehouse/service.dtb \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service.dtb" >&2; exit 1; }
+	# Gatehouse injects every \gatehouse\*.kext, so stage the ones the service
+	# path needs: HackintARMFixup (already on the ESP) and Stevedore, the kext
+	# that schedules the service on XNU's own cores over the GH_SVC_HVC.
+	for k in "$ROOT"/kexts/*.kext; do
+		[ -f "$k" ] || continue
+		mcopy -o -i "$ROOT/build/esp.img" "$k" \
+			::/gatehouse/"$(basename "$k")" >/dev/null 2>&1 || \
+			{ echo "service: ESP too small for $(basename "$k")" >&2; exit 1; }
+	done
 	echo "service: $([ "${OCC}" = 1 ] && echo "overcommit on core 0" || echo "core $SVC_CPU"), kernel $(stat -c %s "$SK") bytes, initramfs $(stat -c %s "$SI") bytes"
 fi
 

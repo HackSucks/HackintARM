@@ -61,6 +61,7 @@ static RvgDisplayMode g_mode;
 static void
 kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
 {
+	struct drm_mode_fb_dirty_cmd dirty;
 	unsigned y;
 
 	if (!g_kms.valid || w != g_kms.w || h != g_kms.h)
@@ -68,7 +69,16 @@ kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
 	for (y = 0; y < h; y++)
 		memcpy(g_kms.mem + (size_t)y * g_kms.pitch,
 		    src + (size_t)y * w * 4, (size_t)w * 4);
-	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &g_kms.fbc);
+	/*
+	 * DIRTYFB takes drm_mode_fb_dirty_cmd, not the drm_mode_fb_cmd that
+	 * created the fb: passing the latter made num_clips = pitch and
+	 * clips_ptr the handle, so the flush was rejected and the scanout kept
+	 * showing the bring-up test pattern.  No clip rects flushes the whole
+	 * framebuffer.
+	 */
+	memset(&dirty, 0, sizeof(dirty));
+	dirty.fb_id = g_kms.fbc.fb_id;
+	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &dirty);
 }
 
 static int
@@ -281,7 +291,13 @@ modeset_pattern(void)
 			continue;
 		}
 		// Nudge the display after the first scanout.
-		dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &fbc);
+		{
+			struct drm_mode_fb_dirty_cmd dirty;
+
+			memset(&dirty, 0, sizeof(dirty));
+			dirty.fb_id = fbc.fb_id;
+			dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &dirty);
+		}
 		g_kms.mem = fb;
 		g_kms.w = dumb.width;
 		g_kms.h = dumb.height;
