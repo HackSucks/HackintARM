@@ -326,6 +326,7 @@ qemu-system-aarch64 \
 	-m "$MEM" \
 	-smp "$TOTAL_CPUS" \
 	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
+	-device ramfb \
 	"${DISK_ARGS[@]}" \
 	"${INPUT_ARGS[@]}" \
 	"${NIC_ARGS[@]}" \

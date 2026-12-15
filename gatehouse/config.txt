@@ -33,8 +33,8 @@ boot-log=1
 # Gatehouse publishes the firmware GOP framebuffer for this.  A firmware with
 # no GOP (QEMU `-display none` without a display device) leaves the boot
 # unchanged and logs `boot-logo: no GOP framebuffer; keeping -noprogress`.
-# Give QEMU one with QEMU_EXTRA="-device ramfb".
-boot-logo=0
+# boot_lantern.sh gives QEMU a `-device ramfb` GOP for this.
+boot-logo=1
 
 # XNU serial console mode (`serial=`): 0 none, 1 output, 2 input,
 # 3 output+input.  3 is what exposes hw.serialdebugmode to launchd.
