@@ -22,6 +22,7 @@ machine, a stock virtio-gpu, and the service as PID 1.
 
 ```sh
 service/fetch-deps.sh          # Linux 6.18 LTS + an aarch64 musl sysroot
+lantern/build-reims-aarch64.sh # cross-build the reims-vgpu fork for the service
 make -C service kernel         # tinyconfig + targets/<target>/kernel.fragment
 make -C service                # the static /init and its initramfs
 make -C service check-sizes    # the on-disk gates in targets/<target>/budget.json
@@ -47,9 +48,12 @@ with `targets/$TARGET/kernel.fragment`.
 - [x] musl `/init` owns KMS scanout through virtio-gpu
 - [x] the service runs as a **second EL1 guest under Gatehouse beside XNU** in
       one QEMU VM (its own core, a shared stage-2, KMS on the QEMU display);
-      see [`docs/two-guest.md`](../docs/two-guest.md).  The overcommit
-      scheduler and the Lantern mailbox consumer come next.
-- [ ] the Lantern shared-memory mailbox and the reims-vgpu backend in `/init`
+      see [`docs/two-guest.md`](../docs/two-guest.md).
+- [x] the Lantern shared-memory mailbox, the reims-vgpu backend in `/init` and
+      the overcommit scheduler: the service serves the GPU mailbox, brings the
+      guest's GPU device up and presents to its KMS scanout while XNU keeps
+      every core (lent at a doorbell, an idle WFI or the `Stevedore` kext's
+      `GH_SVC_HVC`).
 - [ ] the per-target Vulkan ICD (pi5 V3DV, rk3588 PanVK)
 - [x] the service counter page: `struct service_counters` (service/counters.h),
       updated once per interval and printed as a `service-counters {...}` line

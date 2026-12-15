@@ -73,12 +73,12 @@ keybag, `gui/501`, WindowServer and the display link.
 | Apple Image4, platform expert, GICv3, IOKit, BSD init | ✅ |
 | Storage transport, APFS System/Data/Preboot mount | ✅ |
 | EL2, stage 2, Lantern MMIO/FIFO, SMP via PSCI | ✅ |
-| Guest GPU + IOSurface drivers, WindowServer, display link | ✅ via the Lantern host |
+| Guest GPU + IOSurface drivers, WindowServer, display link | ✅ via the Lantern host or the co-located service |
 | First-boot OOBE, account creation, login keybag, `gui/501` | ✅ |
 | Desktop through Lantern | ✅ |
 | Machine identity (`model`, `chip`, `serial`) and full `hw.memsize` | ✅ |
 | D-key / UIK (activation, iCloud, App Store, iMessage) | 🟡 XART seeds persist across reboots; the D-key itself needs the AVP identity/PKA host device |
-| Co-located GPU service, no host process | 🚧 service boots and serves the GPU mailbox; the guest GPU device and display link are still being brought up |
+| Co-located GPU service, no host process | ✅ service owns the GPU and scanout; guest presents land on KMS and input works |
 | Bare metal AArch64 | ⏳ next |
 
 **Known good:** macOS 27.0 `26A428`. Gatehouse's in-memory compatibility patches are matched to
@@ -98,8 +98,8 @@ interrupt the first session while APFS and the per-user caches are being built.
   virtio-input is supported for bring-up experiments.
 - **A configurable machine.** `model=`, `chip=`, `serial-number=`, boot-logo, serial log level,
   debug flags and boot arguments all live in `\gatehouse\config.txt` on the ESP.
-- **A co-located GPU service** (in progress): a tiny Linux guest that owns the GPU and scanout so
-  XNU keeps the whole SoC, time-shared onto a core with no pinning.
+- **A co-located GPU service**: a tiny Linux guest that owns the GPU and scanout so XNU keeps the
+  whole SoC, time-shared onto a core with no pinning.
 
 ## Architecture
 
@@ -114,8 +114,8 @@ host (x86-64 Linux, QEMU virt + TCG)
   │    IOKit, BSD, APFS, launchd, WindowServer
   │
   └─ Lantern / reims-vgpu
-       VMApple PVG protocol → Vulkan → host window
-       (today)  or the co-located service's KMS scanout (in progress)
+       VMApple PVG protocol → Vulkan → host window,
+       or the co-located service's KMS scanout
 ```
 
 On bare metal the same EL2 layer supplies the platform descriptions and traps that QEMU supplies
@@ -226,7 +226,9 @@ export PKG_CONFIG_PATH="$PWD/build/reims-dist-2/lib/pkgconfig"
 make -C lantern/host
 ```
 
-The co-located service is built separately: `make -C service kernel && make -C service`.
+The co-located service is built separately: `./lantern/build-reims-aarch64.sh` cross-builds the
+reims-vgpu fork for it (and patches the fetched `metal2vulkan`), then
+`make -C service kernel && make -C service`.
 
 ### 4. Boot
 
@@ -280,8 +282,8 @@ All writes go to the overlay; the base image stays byte-identical.
 - **Serial log:** `build/run/serial-$TAG.log`. Gatehouse, XNU, launchd and the service all print
   there. The first GPU access, APFS mount, keybag unlock and session creation are visible.
 - **Host screen:** with the Lantern host, `grim` captures the window and QEMU `screendump` is
-  blank. With the co-located service, the service's KMS output is QEMU's scanout, so `screendump`
-  shows it (the test pattern until the guest presents).
+  blank. With the co-located service, the service's KMS output is QEMU's scanout (the boot-logo
+  `ramfb` is a separate display), so the guest desktop appears there.
 - **Input automation:** QMP `sendkey` and `input-send-event` drive the guest directly.
 - **Offline image inspection:** `apfs-fuse` reads the System/Data volumes read-only;
   `tools/mkcombined/cmd/inspectflags` prints the BSD flags on both sides of every firmlink;

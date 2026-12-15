@@ -16,7 +16,7 @@
 #define GATEHOUSE_VERSION_H
 
 /* "", "a" (alpha) or "b" (beta).  Empty means a release build. */
-#define GH_VERSION_STAGE "a"
+#define GH_VERSION_STAGE "b"
 
 #define GH_STR_(x) #x
 #define GH_STR(x)  GH_STR_(x)
