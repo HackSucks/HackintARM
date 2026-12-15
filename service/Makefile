@@ -47,6 +47,9 @@ CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 \
 LDFLAGS := -nostdlib -Wl,-dynamic-linker=/lib/ld-musl-aarch64.so.1
 
 KERNEL_IMAGE := $(KERNEL_SRC)/arch/arm64/boot/Image
+# Fixes to the fetched kernel tree.  The tree is a build input, not checked
+# in, so they are applied here and only once (a second make is a no-op).
+KERNEL_PATCHES := $(ROOT)/service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch
 
 .PHONY: all kernel headers initramfs check-sizes boot clean deps
 
@@ -57,6 +60,20 @@ kernel: $(KERNEL_IMAGE)
 
 $(KERNEL_IMAGE): $(ROOT)/targets/$(TARGET)/kernel.fragment
 $(KERNEL_IMAGE): $(ROOT)/service/irqchip/irq-lantern.c
+$(KERNEL_IMAGE): $(KERNEL_PATCHES)
+	for p in $(KERNEL_PATCHES); do \
+	    if patch -d $(KERNEL_SRC) -p1 -R --dry-run -f < $$p \
+	        >/dev/null 2>&1; then \
+	        :; \
+	    elif patch -d $(KERNEL_SRC) -p1 --dry-run -f < $$p \
+	        >/dev/null 2>&1; then \
+	        echo "service: applying $$(basename $$p)"; \
+	        patch -d $(KERNEL_SRC) -p1 -f < $$p || exit 1; \
+	    else \
+	        echo "service: $$(basename $$p) does not apply" >&2; \
+	        exit 1; \
+	    fi; \
+	done
 	install -m 644 $(ROOT)/service/irqchip/irq-lantern.c \
 	    $(KERNEL_SRC)/drivers/irqchip/irq-lantern.c
 	grep -q 'irq-lantern' $(KERNEL_SRC)/drivers/irqchip/Makefile || \

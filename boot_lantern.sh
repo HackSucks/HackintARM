@@ -138,6 +138,9 @@ if [ "${SVC}" = 1 ]; then
 	[ -n "${SVCPIN:-}" ] && echo "svc-pin=$SVCPIN" >> "$CFG_TMP"
 	[ -n "${SVCSLICE:-}" ] && echo "svc-quantum=$SVCSLICE" >> "$CFG_TMP"
 	[ "${XNUTF:-0}" = 1 ] && echo "xnu-first=1" >> "$CFG_TMP"
+	SVC_EXTRA=""
+	[ "$HOST" = 0 ] && SVC_EXTRA=" lantern_mailbox=1"
+	[ -n "${SVCBOOTARGS:-}" ] && SVC_EXTRA=" $SVCBOOTARGS"
 	mcopy -o -i "$ROOT/build/esp.img" "$CFG_TMP" ::/gatehouse/config.txt \
 		>/dev/null 2>&1 || { echo "service: ESP too small for the config" >&2; exit 1; }
 	# QEMU's machine tree for this exact machine (-S: dump and stop).
@@ -153,7 +156,7 @@ if [ "${SVC}" = 1 ]; then
 	fi
 	python3 "$ROOT/gatehouse/dt/build_service_dtb.py" --in "$DUMP" \
 		--out "$ROOT/build/run/service.dtb" --cpu "$SVC_CPU" \
-		--bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 rdinit=/init loglevel=7$([ "$HOST" = 0 ] && echo ' lantern_mailbox=1')" >/dev/null
+		--bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 rdinit=/init loglevel=7$SVC_EXTRA" >/dev/null
 	mcopy -o -i "$ROOT/build/esp.img" "$SK" ::/gatehouse/service-kernel \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-kernel" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$SI" ::/gatehouse/service-initramfs \

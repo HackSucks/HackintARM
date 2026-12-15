@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
 #include <signal.h>
@@ -332,32 +333,248 @@ counters_enabled(void)
 	return cmdline_has("service_counters=1");
 }
 
+/* `<name>=<decimal>` on the kernel command line, or `dflt` when absent. */
+static unsigned
+cmdline_u32(const char *name, unsigned dflt)
+{
+	char buf[512], *p;
+	int fd, n;
+
+	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return dflt;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return dflt;
+	buf[n] = 0;
+	p = strstr(buf, name);
+	if (!p)
+		return dflt;
+	p += strlen(name);
+	if (*p != '=')
+		return dflt;
+	return (unsigned)strtoul(p + 1, NULL, 10);
+}
+
 /*
  * Probe Lantern's reims-vgpu fork on this target: does its Vulkan platform come
  * up (lavapipe on the QEMU shelf)?  The rest of the device bring-up is the
  * guest's own MMIO, which arrives by the Lantern mailbox on a target.
  */
+/* The last request the consumer handed reims, for the fault report. */
+static volatile unsigned long g_last_req[4];
+
+/*
+ * A fault's paper trail.  The report names the object file and offset each of
+ * the faulting pc, lr and address falls in, so a fault inside a shared library
+ * (the Vulkan loader, lavapipe's llvmpipe, its LLVM JIT) can be symbolized off
+ * the boot log without a second run: /proc/self/maps is read once, in the
+ * handler, and its lines are matched.  The instruction at pc and the stack's
+ * top are read through /proc/self/mem, whose reads cannot fault the process a
+ * second time.
+ */
+static char g_fx_maps[192 * 1024];
+static size_t g_fx_maps_len;
+
+static void
+fx_snapshot_maps(void)
+{
+	ssize_t r;
+	size_t n = 0;
+	int fd;
+
+	fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	while (n < sizeof(g_fx_maps) - 1 &&
+	    (r = read(fd, g_fx_maps + n, sizeof(g_fx_maps) - 1 - n)) > 0)
+		n += (size_t)r;
+	close(fd);
+	g_fx_maps[n] = 0;
+	g_fx_maps_len = n;
+}
+
+/* The hexadecimal number at *pp, advancing it past it. */
+static unsigned long
+fx_hex(const char **pp, const char *end)
+{
+	const char *p = *pp;
+	unsigned long v = 0;
+
+	for (; p < end; p++) {
+		unsigned d;
+
+		if (*p >= '0' && *p <= '9')
+			d = (unsigned)(*p - '0');
+		else if (*p >= 'a' && *p <= 'f')
+			d = (unsigned)(*p - 'a' + 10);
+		else
+			break;
+		v = (v << 4) | d;
+	}
+	*pp = p;
+	return v;
+}
+
+static void
+fx_spaces(const char **pp, const char *end)
+{
+	while (*pp < end && **pp == ' ')
+		(*pp)++;
+}
+
+/*
+ * "<object>+<file offset>" for `addr`, or "<none>", into `out`, with
+ * `*exec` set when the mapping is executable.  A /proc maps line is
+ * "lo-hi perms offset dev inode path", the path empty for an anonymous
+ * mapping.
+ */
+static void
+fx_region(unsigned long addr, int *exec, char *out, size_t outlen)
+{
+	const char *p = g_fx_maps, *end = g_fx_maps + g_fx_maps_len;
+
+	*exec = 0;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		const char *le = nl ? nl : end;
+		const char *q = p;
+		const char *perms, *path;
+		size_t plen, off;
+		unsigned long lo, hi;
+
+		lo = fx_hex(&q, le);
+		if (q < le && *q == '-')
+			q++;
+		hi = fx_hex(&q, le);
+		fx_spaces(&q, le);
+		perms = q;				/* rwxp */
+		while (q < le && *q != ' ')
+			q++;
+		fx_spaces(&q, le);
+		off = (size_t)fx_hex(&q, le);		/* file offset */
+		while (q < le && *q != ' ')		/* dev */
+			q++;
+		fx_spaces(&q, le);
+		while (q < le && *q != ' ')		/* inode */
+			q++;
+		fx_spaces(&q, le);
+		path = q;
+		plen = (size_t)(le - path);
+		if (addr >= lo && addr < hi) {
+			int i;
+
+			for (i = 0; i < 4 && perms + i < le &&
+			    perms[i] != ' '; i++)
+				if (perms[i] == 'x')
+					*exec = 1;
+			snprintf(out, outlen, "%.*s+0x%zx",
+			    (int)plen, plen ? path : "[anon]", addr - lo + off);
+			return;
+		}
+		p = nl ? nl + 1 : end;
+	}
+	snprintf(out, outlen, "<none>");
+}
+
 static void
 reims_fault(int sig, siginfo_t *si, void *uc)
 {
 	ucontext_t *u = (ucontext_t *)uc;
-	char buf[256];
-	int n;
+	unsigned long *r = u->uc_mcontext.regs;
+	unsigned long pc = u->uc_mcontext.pc;
+	char a[192], b[192], c[192], comm[16];
+	/* Static, and written with one write(2): the console is shared with
+	 * the other guest, and a report split over several writes arrives
+	 * interleaved with its lines and unreadable. */
+	static char out[8192];
+	size_t n = 0;
+	int fd, ex = 0;
+	unsigned i;
+
+#define FX_ADD(...)						\
+	do {							\
+		if (n < sizeof(out) - 1) {			\
+			int _w = snprintf(out + n, sizeof(out) - n,	\
+			    __VA_ARGS__);			\
+			if (_w > 0)				\
+				n += (size_t)_w;		\
+			if (n > sizeof(out) - 1)		\
+				n = sizeof(out) - 1;		\
+		}						\
+	} while (0)
 
 	/*
 	 * Async-signal-safe: the normal console path may itself be the thing
 	 * that faulted, and this is the last thing the process ever runs.
 	 */
-	n = snprintf(buf, sizeof(buf),
-	    "reims: FAULT sig=%d code=%d addr=%p pc=%p sp=%p\n",
-	    sig, si->si_code, si->si_addr,
-	    (void *)(unsigned long)u->uc_mcontext.pc,
-	    (void *)(unsigned long)u->uc_mcontext.sp);
-	if (n > 0)
-		write(2, buf, (size_t)n > sizeof(buf) ? sizeof(buf) :
-		    (size_t)n);
+	fx_snapshot_maps();
+	fx_region(pc, &ex, a, sizeof(a));
+	fx_region(r[30], &ex, b, sizeof(b));
+	fx_region((unsigned long)si->si_addr, &ex, c, sizeof(c));
+	comm[0] = 0;
+	snprintf(out, sizeof(out), "/proc/self/task/%ld/comm",
+	    (long)syscall(SYS_gettid));
+	fd = open(out, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, comm, sizeof(comm) - 1) < 0)
+			comm[0] = 0;
+		close(fd);
+		comm[sizeof(comm) - 1] = 0;
+	}
+	for (i = 0; comm[i]; i++)
+		if (comm[i] == '\n')
+			comm[i] = 0;
+
+	FX_ADD("reims: FAULT tid=%ld (%s) sig=%d code=%d addr=%p pc=%p sp=%p "
+	    "lr=%p fp=%p pstate=%#lx self=%p last(dev,wr,off,val)=(%lu,%lu,%#lx,"
+	    "%#lx)\n",
+	    (long)syscall(SYS_gettid), comm, sig, si->si_code, si->si_addr,
+	    (void *)pc, (void *)u->uc_mcontext.sp, (void *)r[30], (void *)r[29],
+	    (unsigned long)u->uc_mcontext.pstate,
+	    (void *)(uintptr_t)&reims_fault,
+	    g_last_req[0], g_last_req[1], g_last_req[2], g_last_req[3]);
+	FX_ADD("  pc=%s\n  lr=%s\n  addr=%s\n", a, b, c);
+	FX_ADD("  x0=%p x1=%p x2=%p x3=%p x4=%p x5=%p x6=%p x7=%p x8=%p "
+	    "x9=%p\n",
+	    (void *)r[0], (void *)r[1], (void *)r[2], (void *)r[3],
+	    (void *)r[4], (void *)r[5], (void *)r[6], (void *)r[7],
+	    (void *)r[8], (void *)r[9]);
+
+	/*
+	 * The pc's instruction and the stack's words, read through
+	 * /proc/self/mem: the frame pointer equalled sp, so the chain the
+	 * handler above could walk is empty, and the only lead to the caller is
+	 * a return address in the stack, named against /proc/self/maps.
+	 */
+	fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		unsigned int insn[4];
+		unsigned long stk[192];
+
+		if (pread(fd, insn, sizeof(insn), (off_t)pc) ==
+		    (ssize_t)sizeof(insn))
+			FX_ADD("  insn %08x %08x %08x %08x\n",
+			    insn[0], insn[1], insn[2], insn[3]);
+		if (pread(fd, stk, sizeof(stk), (off_t)u->uc_mcontext.sp) ==
+		    (ssize_t)sizeof(stk)) {
+			for (i = 0; i < sizeof(stk) / sizeof(stk[0]); i++) {
+				char rgn[192];
+
+				if (!stk[i])
+					continue;
+				fx_region(stk[i], &ex, rgn, sizeof(rgn));
+				if (ex)
+					FX_ADD("  bt %s\n", rgn);
+			}
+		}
+		close(fd);
+	}
+	write(2, out, n);
 	/* Leave with the fault's own status so the kernel log names it. */
 	_exit(128 + sig);
+#undef FX_ADD
 }
 
 /* Install the fault handlers before any KMS or reims work, so a fault in
@@ -739,7 +956,15 @@ lantern_consumer_run(void)
 	 * firmware-class service with nothing to reuse. */
 	setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
 
-	memfd = open("/dev/mem", O_RDWR | O_SYNC);
+	/*
+	 * Guest RAM is Normal write-back memory in XNU and in the service's
+	 * own kernel, so the /dev/mem view must be too: a write-combined or
+	 * Device mapping would not share XNU's caches (and Device memory
+	 * forbids the unaligned accesses reims makes in guest structures).
+	 * The service kernel classifies the Lantern DRAM window published in
+	 * /chosen as Normal memory; MMIO outside it stays Device.
+	 */
+	memfd = open("/dev/mem", O_RDWR);
 	if (memfd < 0) {
 		perror("lantern: open /dev/mem");
 		return -1;
@@ -759,12 +984,43 @@ lantern_consumer_run(void)
 		return -1;
 	}
 	ram_top = ram_base + ram_size;
-	ram = mmap(NULL, (size_t)ram_top, PROT_READ | PROT_WRITE, MAP_SHARED,
-	    memfd, 0);
-	if (ram == MAP_FAILED) {
-		perror("lantern: mmap guest RAM");
-		return -1;
+	/*
+	 * reims gives each isolated task its own view of the guest's memory and
+	 * requires every range to start and end on an Apple page (16 KiB).
+	 * The service kernel uses 4 KiB pages, so a plain mmap() is only 4 KiB
+	 * aligned.  Ask for the mapping at a fixed, 16 KiB-aligned address far
+	 * above the process's own mappings; the address must be the *start* of
+	 * the mapping, because reims resolves a guest address g to
+	 * host_address + g (physical 0 is the mapping's first byte).
+	 */
+	{
+		size_t span = (size_t)ram_top;
+		uintptr_t hint;
+		int tries;
+
+		ram = MAP_FAILED;
+		for (hint = 0x1000000000ULL, tries = 0; tries < 16;
+		    hint += 0x40000000ULL, tries++) {
+			void *m = mmap((void *)hint, span,
+			    PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+
+			if (m == MAP_FAILED)
+				continue;
+			if (((uintptr_t)m & 0x3fffu) != 0) {
+				munmap(m, span);
+				continue;
+			}
+			ram = m;
+			break;
+		}
+		if (ram == MAP_FAILED) {
+			perror("lantern: mmap guest RAM");
+			return -1;
+		}
 	}
+	fprintf(stderr, "lantern: ram at %p..%p (16k host=%d len=%d)\n", ram,
+	    (void *)((uint8_t *)ram + ram_top),
+	    ((uintptr_t)ram & 0x3fffu) == 0, (ram_top & 0x3fffu) == 0);
 	if (mb_pa >= ram_top) {
 		fprintf(stderr, "lantern: mailbox outside RAM\n");
 		return -1;
@@ -821,6 +1077,13 @@ lantern_consumer_run(void)
 	gfx_cfg.display_port_count = 1;
 	gfx_cfg.feature_level = 0;
 	gfx_cfg.use_iosurface_mapper = true;
+	/*
+	 * Isolate guest tasks other than task 0.  The arm64 driver needs the
+	 * isolated-task semantics (argument buffers are offered only with
+	 * isolation); without it the driver stops after the ABI handshake and
+	 * never starts the GPU.  The path is kept and the crash in it is fixed
+	 * rather than sidestepped.
+	 */
 	gfx_cfg.process_isolation = true;
 	gfx_cfg.process_isolation_follows_guest = true;
 	gfx_cfg.memory_map = &map;
@@ -831,11 +1094,18 @@ lantern_consumer_run(void)
 	 * JIT+translation has refused one (`BlitInRGB_2P_XR10_A8`,
 	 * RoleTypeMismatch) on some boots and accepted it on others.  A fresh
 	 * attempt is cheap next to losing the GPU (and so the display, and so
-	 * WindowServer) for the whole boot.
+	 * WindowServer) for the whole boot, so retry a refusal a few times.
 	 */
-	st = rvg_device_create(&gfx_cfg, &gfx);
-	fprintf(stderr, "lantern: gfx create -> %d (%s) dev=%p\n", (int)st,
-	    rvg_status_message(st), (void *)gfx);
+	for (int attempt = 0; attempt < 6; attempt++) {
+		st = rvg_device_create(&gfx_cfg, &gfx);
+		fprintf(stderr, "lantern: gfx create -> %d (%s) dev=%p "
+		    "(attempt %d)\n", (int)st, rvg_status_message(st),
+		    (void *)gfx, attempt + 1);
+		if (st == RVG_OK)
+			break;
+		gfx = NULL;
+		usleep(200000);
+	}
 	if (st != RVG_OK)
 		return -1;
 
@@ -907,6 +1177,29 @@ lantern_consumer_run(void)
 		}
 	}
 
+	/*
+	 * A stress knob: `service_gfxloop=<n>` makes the consumer's exact
+	 * device n more times before the mailbox is announced, so a fault that
+	 * only some device configurations or heap layouts reach shows its rate
+	 * without a whole guest boot each time.
+	 */
+	{
+		unsigned loops = cmdline_u32("service_gfxloop", 0);
+		unsigned k;
+
+		for (k = 0; k < loops; k++) {
+			RvgDevice *d2 = NULL;
+			RvgStatus s2;
+
+			fprintf(stderr, "lantern: gfx loop %u/%u\n", k + 1,
+			    loops);
+			s2 = rvg_device_create(&gfx_cfg, &d2);
+			fprintf(stderr, "lantern: gfx loop %u -> %d (%s) "
+			    "dev=%p\n", k + 1, (int)s2,
+			    rvg_status_message(s2), (void *)d2);
+		}
+	}
+
 	__atomic_store_n(&g_mailbox->host_ready, 1, __ATOMIC_RELEASE);
 	fprintf(stderr, "lantern: consumer ready; host_ready=1, mailbox live\n");
 
@@ -943,6 +1236,10 @@ lantern_consumer_run(void)
 				    (unsigned long long)off,
 				    (unsigned long long)value);
 
+			g_last_req[0] = dev;
+			g_last_req[1] = g_mailbox->write;
+			g_last_req[2] = (unsigned long)off;
+			g_last_req[3] = (unsigned long)value;
 			if (dev == LANTERN_DEVICE_GFX) {
 				if (g_mailbox->write)
 					rvg_device_mmio_write(gfx, off,
@@ -1109,8 +1406,21 @@ main(void)
 		fprintf(stderr, "init: display owned; service idle\n");
 	}
 
-	if (cmdline_has("service_reims=1"))
-		reims_probe();
+	/*
+	 * A stress knob: `service_reims=<n>` runs the probe n times back to
+	 * back, so a fault that only some heap layouts reach shows its rate
+	 * without waiting for a whole guest boot each time.
+	 */
+	{
+		unsigned probes = cmdline_u32("service_reims", 0);
+		unsigned k;
+
+		for (k = 0; k < probes; k++) {
+			fprintf(stderr, "init: reims probe %u/%u\n", k + 1,
+			    probes);
+			reims_probe();
+		}
+	}
 
 	if (counters_enabled())
 		counters_run();	/* never returns; prints the gate line */

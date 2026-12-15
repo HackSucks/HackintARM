@@ -110,3 +110,9 @@ CONFIG_MEMBARRIER=y
 # shared-memory filesystem, which tinyconfig leaves off.
 CONFIG_SHMEM=y
 CONFIG_MEMFD_CREATE=y
+# udmabuf shares a scatter-gather list of guest pages with the GPU.  Without
+# it reims can only build a view over a *contiguous run* of pages, and a guest
+# buffer that is scattered then yields a view over the wrong pages -- llvmpipe's
+# JIT dereferences a bogus pointer on the guest's first GPU command.  This is
+# the module reims names when it falls back ("load the udmabuf module").
+CONFIG_UDMABUF=y

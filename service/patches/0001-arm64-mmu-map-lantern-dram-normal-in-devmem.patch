@@ -1,0 +1,74 @@
+From: HackintARM contributors <contributors@hackintarm.invalid>
+Subject: [PATCH] arm64: mm: map Lantern guest DRAM in /dev/mem as Normal memory
+
+The co-located service kernel's /memory node describes only its own
+window.  The service reaches XNU's RAM through /dev/mem to follow the
+guest's memory for reims, and Gatehouse publishes that DRAM window in
+/chosen as lantern,ram-base and lantern,ram-size.  Because the window is
+outside this kernel's memblock, pfn_is_map_memory() is false and
+phys_mem_access_prot() falls back to pgprot_noncached(): Device-nGnRnE.
+Device memory forbids unaligned accesses, so reims's views of guest
+memory take alignment faults (SIGBUS/BUS_ADRALN) on the first unaligned
+field write.  It is also the wrong cacheability for memory XNU maps
+Normal write-back.
+
+Classify the published Lantern DRAM window as Normal memory in
+phys_mem_access_prot(): Normal write-back when mapped without O_SYNC,
+Normal non-cacheable with it.  MMIO outside the window stays
+Device-nGnRnE.
+
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -27,6 +27,7 @@
+ #include <linux/kfence.h>
+ #include <linux/pkeys.h>
+ #include <linux/mm_inline.h>
++#include <linux/of.h>
+ #include <linux/pagewalk.h>
+ #include <linux/stop_machine.h>
+ 
+@@ -101,10 +102,43 @@
+ 	spin_unlock(&swapper_pgdir_lock);
+ }
+ 
++/*
++ * The Lantern service kernel's /memory node covers only the service's own
++ * window, while the service reaches the host's (XNU's) DRAM through
++ * /dev/mem.  Gatehouse publishes that DRAM window in /chosen as
++ * lantern,ram-base and lantern,ram-size.  Without it pfn_is_map_memory() is
++ * false for that DRAM and /dev/mem maps it Device-nGnRnE: unaligned accesses
++ * fault, and the service would not share XNU's cacheable Normal memory view.
++ * Treat that window as Normal memory; MMIO outside it stays Device.
++ */
++#ifdef CONFIG_OF
++static bool lantern_devmem_is_ram(phys_addr_t start, phys_addr_t end)
++{
++	u64 base, size;
++
++	if (!of_chosen ||
++	    of_property_read_u64(of_chosen, "lantern,ram-base", &base) ||
++	    of_property_read_u64(of_chosen, "lantern,ram-size", &size) ||
++	    !size || end <= base)
++		return false;
++	if (start >= base)
++		return start - base < size;
++	return true;
++}
++#else
++static inline bool lantern_devmem_is_ram(phys_addr_t start, phys_addr_t end)
++{
++	return false;
++}
++#endif
++
+ pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,
+ 			      unsigned long size, pgprot_t vma_prot)
+ {
+-	if (!pfn_is_map_memory(pfn))
++	phys_addr_t start = (phys_addr_t)pfn << PAGE_SHIFT;
++
++	if (!pfn_is_map_memory(pfn) &&
++	    !lantern_devmem_is_ram(start, start + size))
+ 		return pgprot_noncached(vma_prot);
+ 	else if (file->f_flags & O_SYNC)
+ 		return pgprot_writecombine(vma_prot);
