@@ -683,6 +683,7 @@ reims_probe(void)
 	 * overflow it.  Single-threaded proves the stack hypothesis on the shelf
 	 * (a hardware ICD needs none of this). */
 	setenv("LP_NUM_THREADS", "0", 1);
+	setenv("METAL2VULKAN_STANDARD_DEADLINE_SECS", "120", 1);
 	fprintf(stderr, "reims: env set; rvg_device_create\n");
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.struct_size = sizeof(cfg);
@@ -967,6 +968,12 @@ lantern_consumer_run(void)
 	setenv("VK_ICD_FILENAMES",
 	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
 	setenv("LP_NUM_THREADS", "0", 1);
+	/* A WindowServer shader needs longer than metal2vulkan's fixed 20 s
+	 * deadline to translate under emulation with a share of a core, and the
+	 * translator ends the process when the deadline passes, so the service
+	 * raises it (the build patches metal2vulkan to read this; see
+	 * lantern/build-reims-aarch64.sh and service/patches/). */
+	setenv("METAL2VULKAN_STANDARD_DEADLINE_SECS", "120", 1);
 	/* llvmpipe's on-disk shader cache has produced a bad pipeline across
 	 * boots; a cold compile is deterministic enough, and this is a
 	 * firmware-class service with nothing to reuse. */

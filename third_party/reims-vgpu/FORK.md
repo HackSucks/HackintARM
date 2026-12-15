@@ -20,3 +20,21 @@ Divergences from upstream:
   LSE2.
 
 Build the service copy with `lantern/build-reims-aarch64.sh`.
+
+## metal2vulkan: the AIR translator's attempt deadline
+
+`metal2vulkan` is a git dependency, not vendored, so Lantern's one divergence
+there is a `service/patches/` patch the build script applies to the checkout
+`cargo fetch` makes (`lantern/build-reims-aarch64.sh`), as the service Makefile
+patches its fetched kernel tree:
+
+- **`0002-metal2vulkan-air-attempt-deadline.patch`**:
+  `Budget::standard()` gives every Metal(AIR) to SPIR-V translation a fixed 20 s
+  wall-clock deadline.  On the co-located service the translator runs under
+  emulation with a share of a core, where a WindowServer shader takes longer
+  than that; the deadline passes, `Budget(Time)` comes back, and reims-vgpu
+  treats the failed `newRenderPipelineStateWithDescriptor…` on its FIFO thread
+  as fatal: the process aborts, `/init` dies, the service's Linux panics and the
+  display goes quiet.  The patch makes the deadline follow
+  `METAL2VULKAN_STANDARD_DEADLINE_SECS` (unset: the 20 s default), which
+  `service/init.c` sets to 120 s.

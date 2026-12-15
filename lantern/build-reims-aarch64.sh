@@ -41,6 +41,44 @@ export CARGO_PROFILE_RELEASE_DEBUG=false
 export CARGO_PROFILE_RELEASE_PANIC=abort
 export RUSTFLAGS="-C link-arg=--target=$TARGET -C link-arg=--sysroot=$SYSROOT -C link-arg=-static"
 
+# ---- fetched-source patches ------------------------------------------------
+# metal2vulkan is a git dependency, not vendored like the reims-vgpu fork, so
+# its one Lantern divergence is applied to the checkout Cargo makes, as the
+# service Makefile patches its fetched kernel tree.  The patch makes the AIR
+# translator's per-attempt wall-clock deadline (a fixed 20 s) follow
+# METAL2VULKAN_STANDARD_DEADLINE_SECS: under emulation, with a share of a core,
+# 20 s is not enough for a WindowServer shader, and the process ends when the
+# deadline passes.  Idempotent -- a checkout already carrying the patch is left
+# alone -- and the fetch recreates a missing checkout to patch it again.
+M2V_PATCHES=("$ROOT/service/patches/0002-metal2vulkan-air-attempt-deadline.patch")
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+(cd "$SRC" && cargo fetch --target "$TARGET" >/dev/null)
+applied=0
+for chk in "$CARGO_HOME_DIR"/git/checkouts/metal2vulkan-*/*; do
+	[ -d "$chk/crates/metal2vulkan-air" ] || continue
+	for p in "${M2V_PATCHES[@]}"; do
+		if patch -d "$chk" -p1 -R --dry-run -f <"$p" >/dev/null 2>&1; then
+			:
+		elif patch -d "$chk" -p1 --dry-run -f <"$p" >/dev/null 2>&1; then
+			echo "reims: applying $(basename "$p") to $chk"
+			patch -d "$chk" -p1 -f <"$p" || exit 1
+			applied=1
+		else
+			echo "reims: $(basename "$p") does not apply to $chk" >&2
+			exit 1
+		fi
+	done
+done
+# Cargo fingerprints a git dependency by its pinned revision and never stats
+# the checkout's files, so a patch applied here is invisible to it and the
+# crates would stay "Fresh".  Drop their fingerprints and artifacts so the
+# patched chain recompiles (the removal above only happens once per patch).
+if [ "$applied" = 1 ]; then
+	echo "reims: the metal2vulkan patch is new; forcing its crates to rebuild"
+	rm -rf "$SRC/target/$TARGET/release/.fingerprint"/metal2vulkan-*
+	rm -f "$SRC/target/$TARGET/release/deps"/*metal2vulkan*
+fi
+
 echo "building reims-vgpu (Lantern fork) for $TARGET"
 (cd "$SRC" && cargo build -p reims-vgpu-c --no-default-features \
     --features "vulkan sdl-no-link" --release --target "$TARGET")

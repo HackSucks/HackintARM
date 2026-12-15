@@ -1,0 +1,37 @@
+diff --git a/crates/metal2vulkan-air/src/budget/mod.rs b/crates/metal2vulkan-air/src/budget/mod.rs
+index e70a9f13..a42856f9 100644
+--- a/crates/metal2vulkan-air/src/budget/mod.rs
++++ b/crates/metal2vulkan-air/src/budget/mod.rs
+@@ -199,10 +199,30 @@ pub struct Budget {
+     pub cancel: Option<CancelToken>,
+ }
+ 
++/// The standard attempt deadline: [`STANDARD_DEADLINE`], or the seconds
++/// `METAL2VULKAN_STANDARD_DEADLINE_SECS` names, read once.
++///
++/// Lantern's divergence: on the co-located lantern-service the translator runs
++/// under emulation with a share of a core, where one 20 s wall-clock attempt is
++/// not enough to translate a WindowServer shader; the deadline the service sets
++/// there is longer, so the attempt finishes instead of the process ending.
++fn standard_deadline() -> Duration {
++    use std::sync::OnceLock;
++
++    static DEADLINE: OnceLock<Duration> = OnceLock::new();
++    *DEADLINE.get_or_init(|| {
++        std::env::var("METAL2VULKAN_STANDARD_DEADLINE_SECS")
++            .ok()
++            .and_then(|value| value.trim().parse::<u64>().ok())
++            .map(Duration::from_secs)
++            .unwrap_or(STANDARD_DEADLINE)
++    })
++}
++
+ impl Budget {
+-    /// The standard budget: a 20 s deadline from now, no cancellation.
++    /// The standard budget: a [`standard_deadline`] from now, no cancellation.
+     pub fn standard() -> Budget {
+-        Budget::with_deadline(Instant::now().checked_add(STANDARD_DEADLINE))
++        Budget::with_deadline(Instant::now().checked_add(standard_deadline()))
+     }
+ 
+     /// A budget with `deadline` (none: unbounded) and no cancellation.

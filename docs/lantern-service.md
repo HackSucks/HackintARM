@@ -49,8 +49,10 @@ guest, not just a kernel config:
    matter.)
 2. **A tiny vCPU scheduler.** It maps N vCPUs onto P cores, preempts an XNU
    vCPU when a doorbell fires, and runs the Linux vCPU at high priority only
-   while it is runnable. If Trestle/Gatehouse is still a one-vCPU, 1:1 mapping,
-   this scheduler does not exist yet.
+   while it is runnable. Here it is Gatehouse's overcommit mode: the service is
+   one guest (only one core runs it at a time), and a core is lent to it at a
+   Lantern doorbell, an idle WFI, or a `GH_SVC_HVC` from the `Stevedore` kext
+   (below), and taken back the moment the service parks.
 3. **Stolen-time discipline.** XNU cannot see stolen time; a core just freezes
    briefly. If the Linux vCPU preempts XNU while it holds a spinlock, the other
    cores spin waiting. Cap each Linux slice tightly, prefer an idle core, and
@@ -58,11 +60,15 @@ guest, not just a kernel config:
 4. **No pinning, on any target.** Heterogeneous SoCs use the same model. The
    scheduler may prefer a big core for latency, but it never reserves one.
 
-Current state in this tree: Gatehouse sets `HCR_EL2.TWI`, but its WFI handler
-polls Lantern IRQs and returns `ELR_EL2 + 4` — the guest skips the WFI and
-immediately re-enters its idle loop. That keeps the trap but does not
-deschedule the vCPU, and Trestle/Gatehouse today has one EL1 guest and no vCPU
-scheduler. Items 1–3 are therefore new EL2 code.
+A busy XNU never idles, so the WFI and doorbell lends are not enough on their
+own: the service drives its own share instead. `kexts/Stevedore` is a kernel
+thread that loops on `GH_SVC_HVC`; Gatehouse lends that thread's core to the
+service for a bounded CNTHP slice and returns when the service parks, the slice
+ends, or an XNU interrupt is pending. Every save and restore happens at the HVC,
+a point XNU chose, so no live PIR/TCR2 state or held lock is frozen
+mid-instruction and a lock holder is never suspended while the other cores spin;
+an idle service costs nothing. The HVC's `x0` tells the thread whether a slice
+ran and whether the service parked, so it sleeps instead of spinning.
 
 The service itself has a development shelf that needs no real hardware:
 `service/` boots a mini Linux on QEMU `virt` (target `targets/qemu-virt`) whose
