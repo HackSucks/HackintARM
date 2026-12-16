@@ -68,8 +68,6 @@ static uint64_t g_boot_fb_pa;
 static unsigned g_boot_fb_w, g_boot_fb_h, g_boot_fb_pitch;
 static const uint8_t *g_boot_fb_mem;
 static volatile int g_gpu_presented;
-/* The display the service owns: the early-console feed and the boundary are reims's. */
-static RvgDisplay *g_disp;
 
 /* The mode the KMS scanout runs at; offered to the guest again once it is
  * live, because a plug before XNU exists has no interrupt to deliver it on. */
@@ -1301,7 +1299,6 @@ lantern_consumer_run(void)
 			rvg_display_set_modes(disp, &mode, 1);
 			fprintf(stderr, "lantern: offered mode %ux%u\n",
 			    mode.width, mode.height);
-			g_disp = disp;
 			/*
 			 * Hand reims the pre-present framebuffer (the one
 			 * Gatehouse gave XNU): its early-console gate decides

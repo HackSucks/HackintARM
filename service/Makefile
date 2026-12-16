@@ -37,8 +37,16 @@ NPROC      := $(shell nproc)
 
 # -I the installed uapi headers ahead of musl's own minimal set: DRM's uapi
 # (drm/*.h) is not in musl, and the kernel tree is its canonical source.
-CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -O2 \
-           -fno-stack-protector -march=armv8-a \
+#
+# The C compile is a musl one, so make the include search hermetic: -nostdinc
+# plus musl's own headers, then clang's builtins.  Without it, clang 18 (the
+# GitHub runner's) adds the system's aarch64-linux-gnu glibc headers for a
+# --target=aarch64-linux-musl and init.c fails with __gnuc_va_list / __time64_t
+# errors; clang 23 (which the dev host had) does not, so it only showed in CI.
+CLANG_RESOURCE := $(shell $(CLANG) -print-resource-dir)
+CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -nostdinc \
+           -isystem $(SYSROOT)/include -isystem $(CLANG_RESOURCE)/include \
+           -O2 -fno-stack-protector -march=armv8-a \
            -I$(REIMS)/include \
            -I$(ROOT)/lantern/include \
            -isystem $(KHDR)/include -Wall -Wextra
