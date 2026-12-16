@@ -32,10 +32,12 @@ mirror="https://dl-cdn.alpinelinux.org/alpine/$ALPINE_VER"
 # ---- an x86_64 apk.static to do the resolution -----------------------------
 if [ ! -x apkst/sbin/apk.static ]; then
 	echo "fetching apk-tools-static"
-	curl -sS -o x86main.tgz "$mirror/main/x86_64/APKINDEX.tar.gz"
+	curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+	    -o x86main.tgz "$mirror/main/x86_64/APKINDEX.tar.gz"
 	tar xzf x86main.tgz -O APKINDEX > x86main.idx
 	v=$(awk -F: '/^P:apk-tools-static$/{p=1} p&&/^V:/{print $2; exit}' x86main.idx)
-	curl -sS -o apk-tools-static.apk \
+	curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+	    -o apk-tools-static.apk \
 	    "$mirror/main/x86_64/apk-tools-static-$v.apk"
 	rm -rf apkst && mkdir apkst
 	tar xzf apk-tools-static.apk -C apkst 2>/dev/null
