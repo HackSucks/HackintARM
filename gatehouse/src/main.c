@@ -476,10 +476,127 @@ static int make_range_executable(u64 base, u64 size)
 }
 
 /*
+ * EDK2's OvmfPkg/VirtioGpuDxe GOP is Blt-only: it keeps the scanout in a
+ * driver-private backing store and leaves EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE
+ * .FrameBufferBase zero, so Gatehouse cannot hand it to XNU.  The structure
+ * has been stable since the driver first landed; read the backing store out
+ * of it (with a signature check) so the one virtio-gpu scanout can carry the
+ * UEFI console, the HackintARM splash, XNU's early boot graphics and, later,
+ * the service's frames instead of adding a second display device.
+ *
+ * This is a QEMU/AAVMF compatibility shim, not a general UEFI API: if the
+ * layout ever changes, the signature check fails and the caller falls back to
+ * the old no-GOP behaviour.  The fields below mirror OvmfPkg/VirtioGpuDxe/
+ * VirtioGpu.h at the version this loader targets; the offset of BackingStore
+ * from the installed EFI_GRAPHICS_OUTPUT_PROTOCOL pointer is fixed by the
+ * three pointers and two structs that precede it.
+ */
+#define GH_VGPU_GOP_SIG   0x504f475f55504756ULL /* "VGPU_GOP" */
+#define GH_VGPU_GOP_OFF   40u   /* offsetof(VGPU_GOP, Gop)     */
+#define GH_VGPU_BS_OFF    112u  /* offsetof(VGPU_GOP, BackingStore) - 40 */
+
+static u64 vgpu_backing_store(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+	u8 *p = (u8 *)gop;
+
+	/*
+	 * The protocol pointer lands inside VGPU_GOP.Gop; the wrapper starts
+	 * GH_VGPU_GOP_OFF bytes before it and carries the signature.
+	 */
+	if (*(volatile u64 *)(p - GH_VGPU_GOP_OFF) != GH_VGPU_GOP_SIG) {
+		return 0;
+	}
+	return *(volatile u64 *)(p + GH_VGPU_BS_OFF);
+}
+
+/*
+ * VirtioGpuDxe resets the device on EVT_SIGNAL_EXIT_BOOT_SERVICES.  That
+ * would tear down the scanout XNU and the service are about to share, so
+ * close the driver's notification while leaving the device configured.
+ * XNU does not drive the GPU; Lantern and the co-located service do.
+ */
+static void vgpu_keep_exit_boot_scanout(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+	u8 *p = (u8 *)gop;
+	void *parent, *event;
+	typedef EFI_STATUS (EFIAPI *close_event_fn)(void *);
+
+	if (*(volatile u64 *)(p - GH_VGPU_GOP_OFF) != GH_VGPU_GOP_SIG)
+		return;
+	parent = *(void **)(p - GH_VGPU_GOP_OFF + 8);
+	event = *(void **)((u8 *)parent + 120); /* VGPU_DEV.ExitBoot */
+	if (event) {
+		EFI_STATUS s = ((close_event_fn)BS->CloseEvent)(event);
+
+		gh_loghex("video: exit event ", (u64)event);
+		gh_loghex("video: close event: ", s);
+		gh_uart_puts("video: kept virtio-gpu scanout across "
+		    "ExitBootServices\n");
+	}
+}
+
+/*
+ * XNU's early screen helpers take the framebuffer's row bytes as given and
+ * fault on a stride that is not 16-byte aligned ("Unaligned kernel data abort"
+ * in `initialize_screen`).  EDK2's virtio-gpu GOP picks its mode from the
+ * display info the host reports, and under an SDL window that can be a mode
+ * with an unaligned row (939x1020 has a 3756-byte row).  Pick a mode whose row
+ * bytes are aligned instead, preferring 1920x1080 so the firmware framebuffer
+ * and the service's KMS scanout are the same size, then 1280x720, then the
+ * largest aligned mode.  A failure leaves the current mode alone.
+ */
+static void gop_pick_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+	EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
+	UINTN size;
+	u32 max, i, best = 0, best_score = 0;
+	int have = 0;
+
+	if (!gop || !gop->Mode || !gop->Mode->Info)
+		return;
+	if (gop->Mode->Info->HorizontalResolution == 1920 &&
+	    gop->Mode->Info->VerticalResolution == 1080 &&
+	    (gop->Mode->Info->PixelsPerScanLine & 3) == 0)
+		return;	/* already the KMS scanout's size, aligned */
+	max = gop->Mode->MaxMode;
+	for (i = 0; i < max && i < 256; i++) {
+		u32 w, h, score;
+
+		info = 0;
+		size = 0;
+		if (EFI_ERROR(gop->QueryMode(gop, i, &size, &info)) || !info)
+			continue;
+		w = info->HorizontalResolution;
+		h = info->VerticalResolution;
+		/* Row bytes are PixelsPerScanLine * 4: 16-byte alignment means
+		 * the line holds a multiple of 4 pixels. */
+		if (w < 640 || !h || (info->PixelsPerScanLine & 3) != 0)
+			continue;
+		if (w == 1920 && h == 1080)
+			score = 0xffffffffu;
+		else if (w == 1280 && h == 720)
+			score = 0xfffffffeu;
+		else
+			score = w * h;
+		if (!have || score > best_score) {
+			best = i;
+			best_score = score;
+			have = 1;
+		}
+	}
+	if (!have || best == gop->Mode->Mode)
+		return;
+	if (!EFI_ERROR(gop->SetMode(gop, best))) {
+		gh_uart_puts("video: chose a 16-byte-aligned mode\n");
+		gh_loghex("video: mode index ", best);
+	}
+}
+
+/*
  * Read the firmware's current Graphics Output Protocol mode into `v`.  This is
  * the framebuffer XNU's early boot graphics draw into.  Returns 0 when the
- * firmware exposes no GOP (a headless machine with no display device), and
- * then `v` is left empty so the caller keeps `-noprogress`.
+ * firmware exposes no usable framebuffer (a headless machine with no display
+ * device), and then `v` is left empty so the caller keeps `-noprogress`.
  */
 static int gop_video(struct gh_video *v)
 {
@@ -492,10 +609,15 @@ static int gop_video(struct gh_video *v)
 	if (EFI_ERROR(s) || !gop || !gop->Mode || !gop->Mode->Info) {
 		return 0;
 	}
+	gop_pick_mode(gop);
 	v->base = gop->Mode->FrameBufferBase;
+	if (!v->base) {
+		v->base = vgpu_backing_store(gop);
+	}
 	v->width = gop->Mode->Info->HorizontalResolution;
 	v->height = gop->Mode->Info->VerticalResolution;
-	v->row_bytes = (u64)gop->Mode->Info->PixelsPerScanLine * 4u;
+	v->row_bytes = v->base ?
+	    (u64)gop->Mode->Info->PixelsPerScanLine * 4u : 0;
 	v->depth = 32;
 	if (!v->base || !v->width || !v->height) {
 		gh_memset(v, 0, sizeof(*v));
@@ -1787,19 +1909,50 @@ static int load_and_jump(void)
 		 * `-noprogress` when there is somewhere to draw.
 		 */
 		struct gh_video video;
+		int have_video;
+
 		gh_memset(&video, 0, sizeof(video));
-		if (cfg.boot_logo) {
-			if (gop_video(&video)) {
-				gh_loghex("video base      : ", video.base);
-				gh_loghex("video width     : ", video.width);
-				gh_loghex("video height    : ", video.height);
-				gh_loghex("video row bytes : ", video.row_bytes);
+		have_video = gop_video(&video);
+		if (have_video) {
+			EFI_GUID gg = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+			EFI_GRAPHICS_OUTPUT_PROTOCOL *ggop = 0;
+
+			if (!EFI_ERROR(BS->LocateProtocol(&gg, 0,
+			    (void **)&ggop)) && ggop)
+				vgpu_keep_exit_boot_scanout(ggop);
+			gh_loghex("video base      : ", video.base);
+			gh_loghex("video width     : ", video.width);
+			gh_loghex("video height    : ", video.height);
+			gh_loghex("video row bytes : ", video.row_bytes);
+			if (cfg.boot_logo) {
 				gh_logo_draw(&video);
-			} else {
-				gh_uart_puts("boot-logo: no GOP framebuffer; "
-				    "keeping -noprogress\n");
-				cfg.boot_logo = 0;
 			}
+		} else if (cfg.boot_logo) {
+			gh_uart_puts("boot-logo: no GOP framebuffer; "
+			    "keeping -noprogress\n");
+			cfg.boot_logo = 0;
+		}
+
+		/*
+		 * The service owns the same scanout once XNU starts.  Publish
+		 * the firmware framebuffer it should write reims frames into,
+		 * so there is one display rather than a UEFI ramfb window and
+		 * a separate service virtio-gpu window.
+		 */
+		if (have_video && gh_svc_dtb) {
+			u8 cells[20];
+
+			/* Device-tree properties are big-endian: the
+			 * framebuffer address as two cells, then width,
+			 * height and stride. */
+			wr32be(cells + 0, (u32)(video.base >> 32));
+			wr32be(cells + 4, (u32)video.base);
+			wr32be(cells + 8, (u32)video.width);
+			wr32be(cells + 12, (u32)video.height);
+			wr32be(cells + 16, (u32)video.row_bytes);
+			if (gh_fdt_setprop((u8 *)gh_svc_dtb, "chosen",
+			    "hackintarm,boot-fb", cells, sizeof(cells)) != 0)
+				gh_log("service: could not set boot-fb\n");
 		}
 
 		cn = build_cmdline(cmdline, sizeof(cmdline), &cfg);

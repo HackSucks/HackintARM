@@ -82,6 +82,12 @@ impl<P: Platform> DisplayCore<P> {
         self.wait_for_pending_frames(&mut g);
         // presented: frames in flight were waited for
         crate::trace::event("presented", &[]);
+        // A guest display's present is the product's: from here a host shows its frames, not the
+        // pre-present output, for the display's life (monotonic). Set before the frame is
+        // installed, so a host asking during the present already reads the boundary.
+        if task.is_some() {
+            self.present_boundary_seen.store(true, Ordering::SeqCst);
+        }
         if self.guest_color_space_dirty() {
             // The guest display's colour space (nil without a guest display). The guest display
             // pointer is read without its lock held across the call; the cell is a leaf.

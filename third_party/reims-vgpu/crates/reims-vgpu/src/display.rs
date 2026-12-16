@@ -456,6 +456,14 @@ impl<P: Platform> Display<P> {
         self.inner.host_present_count()
     }
 
+    /// Whether a guest display (the product present path) has presented. Monotonic: true from
+    /// the first such present for the display's life. The EFI display's presents do not set it,
+    /// so a host that shows the pre-present (boot) output can keep doing so until the guest's
+    /// own display has a frame, and never has to go back to it afterwards.
+    pub fn present_boundary_seen(&self) -> bool {
+        self.inner.present_boundary_seen()
+    }
+
     /// Encodes the current frame into `target` over `region` (`None`: the whole target), in a
     /// command buffer of the process's frame queue, and answers the uncommitted frame. The
     /// display counts the frame in flight until it completes; its presents wait for frames in

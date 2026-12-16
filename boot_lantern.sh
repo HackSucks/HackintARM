@@ -16,7 +16,7 @@
 #   HOST      1 = start lantern-host instead of the service consumer (default 0)
 #   INPUT     usb (default), tablet, mouse, keyboard, both or none
 #   CONFIG    optional config.txt to install on the ESP for this boot
-#   QEMU_EXTRA  extra QEMU arguments, e.g. "-device ramfb" for a GOP framebuffer
+#   QEMU_EXTRA  extra QEMU arguments (the harness already adds the one display)
 #   MON       QEMU monitor socket (default /tmp/qmon.sock)
 #   TAG       log tag (default timestamp)
 set -uo pipefail
@@ -228,8 +228,9 @@ if [ -n "${SER_SOCK:-}" ]; then
 else
 	SERIAL_ARGS=(-serial "file:$SLOG")
 fi
-# Extra QEMU arguments, e.g. QEMU_EXTRA="-device ramfb" to give the firmware a
-# GOP framebuffer for config.txt's boot-logo.  Word-split on whitespace.
+# Extra QEMU arguments, word-split on whitespace.  The single virtio-gpu
+# display is part of the normal command line below; QEMU_EXTRA is for
+# diagnostics, not for adding another display device.
 read -r -a EXTRA_ARGS <<< "${QEMU_EXTRA:-}"
 # Guest-error logging is off by default: it writes one line per guest error and
 # is pure overhead for a CPU-bound TCG boot.  GUEST_ERRORS=1 re-enables it.
@@ -305,18 +306,35 @@ case "${NIC:-user}" in
 	*)    NIC_ARGS=(-netdev "user,id=net0"
 			-device "virtio-net-pci,netdev=net0,addr=0x2") ;;
 esac
-# The service guest's display path: QEMU's virtio-gpu over virtio-mmio (the
-# virtio_mmio@a000000.. slots QEMU's own device tree describes), which the
-# service's kernel drives through KMS.  MMIO, not PCI: the PCIe bus and its
-# 64-bit BAR window belong to XNU, and a host that enumerated it would both
-# reach outside the shared stage-2 and reassign XNU's BARs.  XNU never sees a
-# virtio-mmio device, so the split stays clean.
-# QEMU's virtio-mmio defaults to the *legacy* (version 1) transport, which a
-# kernel without CONFIG_VIRTIO_MMIO_LEGACY silently rejects (-ENODEV).  Force
-# the modern (version 2) transport, which the service kernel always supports.
+# One display for the whole machine.  EDK2's VirtioGpuDxe puts the UEFI
+# console and Gatehouse's splash on this scanout; Gatehouse then publishes the
+# same framebuffer in boot_args.Video and in the service's /chosen, so XNU's
+# early boot graphics and the service's reims frames are all drawn into the
+# same virtio-gpu resource.  There is deliberately no ramfb: a second display
+# device would give QEMU a second window and hand the firmware a different
+# framebuffer than the one the guest later uses.
+# The display is virtio-gpu on virtio-mmio, not PCIe.  XNU has no
+# virtio-mmio device tree node and never touches this device, so its PCIe
+# enumeration cannot reset the scanout; the service's Linux virtio-gpu driver
+# owns it after handoff and QEMU has exactly one display window.  QEMU's
+# virtio-mmio default is the legacy transport, which modern kernels reject,
+# so force version 2.
+case "${GPU:-mmio}" in
+	mmio) GPU_ARGS=(-global virtio-mmio.force-legacy=false
+	                -device "virtio-gpu-device,xres=1280,yres=720") ;;
+	pci)  GPU_ARGS=(-device "virtio-gpu-pci,disable-legacy=on,xres=1280,yres=720,addr=0x5") ;;
+	none) GPU_ARGS=() ;;
+	*)    GPU_ARGS=(-global virtio-mmio.force-legacy=false
+	                -device "virtio-gpu-device,xres=1280,yres=720") ;;
+esac
+# The service guest still needs its virtio-mmio xART disk.  QEMU's
+# virtio-mmio defaults to the *legacy* (version 1) transport, which a kernel
+# without CONFIG_VIRTIO_MMIO_LEGACY silently rejects (-ENODEV), so force the
+# modern (version 2) transport.  The GPU is on virtio-mmio and is not in XNU's
+# device tree, so only the service's Linux driver owns it; Gatehouse owns the
+# scanout.
 if [ "${SVC}" = 1 ]; then
-	SVC_ARGS=(-global virtio-mmio.force-legacy=false
-	          -device "virtio-gpu-device,xres=1280,yres=720")
+	SVC_ARGS=()
 	# Durable xART keystore backing: a small raw image on virtio-mmio that
 	# the service reads and rewrites (header + partition-1 blob, no
 	# filesystem).  It must live on a real disk, not tmpfs, or a reboot
@@ -336,8 +354,9 @@ qemu-system-aarch64 \
 	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
 	-m "$MEM" \
 	-smp "$TOTAL_CPUS" \
+	-boot order= \
 	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
-	-device ramfb \
+	"${GPU_ARGS[@]}" \
 	"${DISK_ARGS[@]}" \
 	"${INPUT_ARGS[@]}" \
 	"${NIC_ARGS[@]}" \

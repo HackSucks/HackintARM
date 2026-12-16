@@ -191,6 +191,10 @@ pub struct RvgDisplay {
     /// holds the table's other references until it closes.
     window_table: Option<Arc<Table>>,
     pub(crate) display: WithTable<Display<Plat>>,
+    /// The pre-present framebuffer the host registered (`rvg_display_set_early_fb`): its host
+    /// address as a `usize` (so the handle stays `Send + Sync`), then the source stride, width
+    /// and height. Read, never written, under this lock.
+    pub(crate) early_fb: std::sync::Mutex<Option<(usize, u32, u32, u32)>>,
 }
 
 impl Drop for RvgDisplay {
@@ -271,6 +275,15 @@ fn display_callbacks(t: &Arc<Table>, c: &RvgDisplayCallbacks) -> DisplayCallback
 unsafe fn live<'a>(display: *const RvgDisplay, call: &'static str) -> &'a RvgDisplay {
     // SAFETY: the caller's contract.
     unsafe { handle::get(display) }.unwrap_or_else(|| null_handle(call))
+}
+
+/// The registered pre-present framebuffer, copied out under its lock: address, stride, width,
+/// height. `None` when the host registered none.
+fn early_fb(d: &RvgDisplay) -> Option<(usize, u32, u32, u32)> {
+    match d.early_fb.lock() {
+        Ok(g) => *g,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
 }
 
 /// A new display on `device`. Refusals, checked in this order: RVG_ERR_INVALID_ARGUMENT,
@@ -358,6 +371,7 @@ pub unsafe extern "C" fn rvg_display_create(
                 let h = handle::new(RvgDisplay {
                     window_table,
                     display: WithTable::new(d, table),
+                    early_fb: std::sync::Mutex::new(None),
                 });
                 // SAFETY: checked non-NULL; the caller's contract.
                 unsafe { display.write(h) };
@@ -454,6 +468,128 @@ pub unsafe extern "C" fn rvg_display_present_counts(
             handle::write_out(guest, d.display.guest_present_count());
             handle::write_out(host, d.display.host_present_count());
         }
+    })
+}
+
+/// Registers the pre-present framebuffer: the pixels the host shows on the display while the
+/// guest's own display has not presented yet (firmware, a boot console, a splash). `pixels`
+/// points at `height` rows of `width` BGRA8 pixels, `stride` bytes apart; the library reads it,
+/// never writes it. Registering again replaces the previous value; a NULL `pixels`, or a zero
+/// `stride`, `width` or `height`, clears it. Returns whether a framebuffer was stored (false
+/// for a NULL display or a cleared registration).
+///
+/// # Safety
+/// `display` is NULL or a live display handle; `pixels` is NULL or addresses, until this is
+/// called again for this display or the display is released, at least `stride * height`
+/// readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_display_set_early_fb(
+    display: *const RvgDisplay,
+    pixels: *const c_void,
+    stride: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(display, "rvg_display_set_early_fb") };
+        let fb = if pixels.is_null() || stride == 0 || width == 0 || height == 0 {
+            None
+        } else {
+            Some((pixels.addr(), stride, width, height))
+        };
+        match d.early_fb.lock() {
+            Ok(mut g) => *g = fb,
+            Err(poisoned) => *poisoned.into_inner() = fb,
+        }
+        fb.is_some()
+    })
+}
+
+/// Whether the pre-present framebuffer should still be shown: one is registered and no guest
+/// display (the product present path) has presented yet. Monotonic in the boundary: once a
+/// guest display has presented this is false for the display's life.
+///
+/// # Safety
+/// `display` is NULL or a live display handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_display_early_console_visible(display: *const RvgDisplay) -> bool {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(display, "rvg_display_early_console_visible") };
+        early_fb(d).is_some() && !d.display.present_boundary_seen()
+    })
+}
+
+/// Copies the registered pre-present framebuffer into `dst`: `height` rows of `width` BGRA8
+/// pixels, `dst_stride` bytes apart. The registered framebuffer's own geometry bounds the copy
+/// (rows past it, and the bytes past a row's last pixel, are left as they are). Returns false,
+/// writing nothing, when no framebuffer is registered, the present boundary has been seen, a
+/// dimension is zero, or `dst_len` cannot hold `dst_stride * height`.
+///
+/// # Safety
+/// `display` is NULL or a live display handle; `dst` is NULL or writable for `dst_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_display_read_early_frame(
+    display: *const RvgDisplay,
+    dst: *mut c_void,
+    dst_len: usize,
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(display, "rvg_display_read_early_frame") };
+        if d.display.present_boundary_seen() {
+            return false;
+        }
+        let Some((src, src_stride, src_width, src_height)) = early_fb(d) else {
+            return false;
+        };
+        if dst.is_null() || dst_stride == 0 || width == 0 || height == 0 {
+            return false;
+        }
+        let Some(need) = (dst_stride as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        if need > dst_len {
+            return false;
+        }
+        let w = width.min(src_width) as usize;
+        let h = height.min(src_height) as usize;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let row = w * 4;
+        for y in 0..h {
+            // SAFETY: the host's contract keeps `src` readable for `src_stride * src_height`
+            // bytes, so `y < src_height` bounds the source row, and `need <= dst_len` bounds the
+            // destination.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (src as *const u8).add(y * src_stride as usize),
+                    (dst as *mut u8).add(y * dst_stride as usize),
+                    row,
+                );
+            }
+        }
+        true
+    })
+}
+
+/// Whether a guest display (the product present path) has presented: monotonic. The EFI
+/// display's presents do not set it, so it is what tells a host showing the pre-present output
+/// (`rvg_display_early_console_visible`) when to stop.
+///
+/// # Safety
+/// `display` is NULL or a live display handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_display_present_boundary_seen(display: *const RvgDisplay) -> bool {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let d = unsafe { live(display, "rvg_display_present_boundary_seen") };
+        d.display.present_boundary_seen()
     })
 }
 

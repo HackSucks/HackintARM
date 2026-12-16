@@ -531,6 +531,10 @@ pub struct DisplayCore<P: Platform> {
     pub(crate) in_flight_condition: Condvar,
     /// The frames encoded and not yet completed (changed under the display mutex).
     pub(crate) in_flight_frame_count: AtomicU32,
+    /// Whether a guest display (the product present path) has presented. Monotonic: set at the
+    /// first such present and never cleared, so a host that shows the pre-present output can
+    /// stop showing it once and for all. The EFI display's presents do not set it.
+    present_boundary_seen: AtomicBool,
     /// Tests only: called once as the end begins, on its thread.
     #[cfg(test)]
     pub(crate) drop_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -654,6 +658,7 @@ impl<P: Platform> DisplayCore<P> {
                 guest_display: Mutex::new(None),
                 in_flight_condition: Condvar::new(),
                 in_flight_frame_count: AtomicU32::new(0),
+                present_boundary_seen: AtomicBool::new(false),
                 #[cfg(test)]
                 drop_probe: Mutex::new(None),
             }),
@@ -808,6 +813,14 @@ impl<P: Platform> DisplayCore<P> {
             .as_deref()
             .map(<[DisplayMode]>::to_vec)
             .unwrap_or_default()
+    }
+
+    /// Whether a guest display (the product present path) has presented. Monotonic: true from
+    /// the first such present for the display's life. The EFI display's presents do not set it,
+    /// so a host that shows the pre-present (boot) output can keep doing so until the guest's
+    /// own display has a frame, and never has to go back to it afterwards.
+    pub fn present_boundary_seen(&self) -> bool {
+        self.present_boundary_seen.load(Ordering::SeqCst)
     }
 
     /// The modes set last, shared (what a new guest display is handed).

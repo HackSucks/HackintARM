@@ -31,6 +31,7 @@
 #include <time.h>
 #include <signal.h>
 #include <ucontext.h>
+#include <pthread.h>
 
 #include "counters.h"
 #include <reims_vgpu.h>
@@ -54,15 +55,45 @@ static struct {
 	int valid;
 } g_kms;
 
+/*
+ * On QEMU, Gatehouse publishes the firmware framebuffer it handed XNU in
+ * /chosen/hackintarm,boot-fb.  The service's own KMS scanout is the only one
+ * QEMU shows, so until reims presents its first frame a small mirror thread
+ * copies that boot framebuffer into the KMS buffer.  That keeps the UEFI
+ * console, the HackintARM splash and XNU's verbose boot log/progress visible
+ * on the same display instead of leaving it black while the GPU starts.
+ */
+static int g_boot_fb;
+static uint64_t g_boot_fb_pa;
+static unsigned g_boot_fb_w, g_boot_fb_h, g_boot_fb_pitch;
+static const uint8_t *g_boot_fb_mem;
+static volatile int g_gpu_presented;
+/* The display the service owns: the early-console feed and the boundary are reims's. */
+static RvgDisplay *g_disp;
+
 /* The mode the KMS scanout runs at; offered to the guest again once it is
  * live, because a plug before XNU exists has no interrupt to deliver it on. */
 static RvgDisplayMode g_mode;
+
+/* Flush the whole KMS framebuffer.  DIRTYFB takes drm_mode_fb_dirty_cmd,
+ * not the drm_mode_fb_cmd that created the fb: passing the latter made
+ * num_clips = pitch and clips_ptr the handle, so the flush was rejected and
+ * the scanout kept showing the bring-up test pattern.  No clip rects flushes
+ * the whole framebuffer. */
+static void
+kms_dirty(void)
+{
+	struct drm_mode_fb_dirty_cmd dirty;
+
+	memset(&dirty, 0, sizeof(dirty));
+	dirty.fb_id = g_kms.fbc.fb_id;
+	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &dirty);
+}
 
 /* Blit a BGRA8 frame (what reims' frame target reads back) into the scanout. */
 static void
 kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
 {
-	struct drm_mode_fb_dirty_cmd dirty;
 	unsigned y;
 
 	if (!g_kms.valid || w != g_kms.w || h != g_kms.h)
@@ -70,16 +101,37 @@ kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
 	for (y = 0; y < h; y++)
 		memcpy(g_kms.mem + (size_t)y * g_kms.pitch,
 		    src + (size_t)y * w * 4, (size_t)w * 4);
-	/*
-	 * DIRTYFB takes drm_mode_fb_dirty_cmd, not the drm_mode_fb_cmd that
-	 * created the fb: passing the latter made num_clips = pitch and
-	 * clips_ptr the handle, so the flush was rejected and the scanout kept
-	 * showing the bring-up test pattern.  No clip rects flushes the whole
-	 * framebuffer.
-	 */
-	memset(&dirty, 0, sizeof(dirty));
-	dirty.fb_id = g_kms.fbc.fb_id;
-	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &dirty);
+	kms_dirty();
+}
+
+/*
+ * Until the guest's own display presents, push the pre-present framebuffer (the one Gatehouse
+ * handed XNU) into the KMS scanout.  reims owns the gate: its boundary is monotonic, so once a
+ * product present has happened this feed never re-arms, and an idle service stops it for good.
+ * The read is reims's (it bounds the copy by the framebuffer's geometry); this thread only
+ * throttles it and flushes the scanout.  It exits at the boundary.
+ */
+static void *
+boot_mirror_thread(void *arg)
+{
+	RvgDisplay *disp = arg;
+
+	while (!__atomic_load_n(&g_gpu_presented, __ATOMIC_ACQUIRE) &&
+	    rvg_display_early_console_visible(disp)) {
+		if (!g_kms.valid) {
+			usleep(50000);
+			continue;
+		}
+		if (rvg_display_read_early_frame(disp, g_kms.mem,
+		    (size_t)g_kms.h * g_kms.pitch, g_kms.pitch,
+		    g_kms.w, g_kms.h))
+			kms_dirty();
+		usleep(50000);
+	}
+	fprintf(stderr, "lantern: boot mirror stopped (presented=%d boundary=%d)\n",
+	    __atomic_load_n(&g_gpu_presented, __ATOMIC_ACQUIRE),
+	    (int)rvg_display_present_boundary_seen(disp));
+	return NULL;
 }
 
 static int
@@ -279,7 +331,8 @@ modeset_pattern(void)
 			perror("mmap");
 			continue;
 		}
-		paint(fb, dumb.width, dumb.height, dumb.pitch);
+		if (!g_boot_fb)
+			paint(fb, dumb.width, dumb.height, dumb.pitch);
 
 		// Scan it out.
 		set.fb_id = fbc.fb_id;
@@ -661,6 +714,7 @@ sink_new_frame(void *ctx)
 	if (st != RVG_OK)
 		return;
 	kms_present_bgra(s->pixels, s->w, s->h);
+	__atomic_store_n(&g_gpu_presented, 1, __ATOMIC_RELEASE);
 	if (npresent++ < 8 || (npresent % 512) == 0)
 		fprintf(stderr, "reims: present #%lu %ux%u -> KMS\n",
 		    npresent, s->w, s->h);
@@ -795,6 +849,61 @@ chosen_u64(const char *name, uint64_t *out)
 	for (i = 0; i < 8; i++)
 		v = (v << 8) | b[i];	/* device-tree cells are big-endian */
 	*out = v;
+	return 0;
+}
+
+/*
+ * Read an N-cell /chosen property.  Device-tree cells are big-endian, so the
+ * raw property bytes are decoded here rather than memcpy'd.
+ */
+static int
+chosen_cells(const char *name, uint32_t *cells, unsigned n)
+{
+	char path[256];
+	uint8_t b[64];
+	unsigned i;
+	int fd, len;
+
+	if (n * 4 > sizeof(b))
+		return -1;
+	snprintf(path, sizeof(path),
+	    "/sys/firmware/devicetree/base/chosen/%s", name);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	len = read(fd, b, n * 4);
+	close(fd);
+	if (len != (int)(n * 4))
+		return -1;
+	for (i = 0; i < n; i++)
+		cells[i] = ((uint32_t)b[i * 4] << 24) |
+		    ((uint32_t)b[i * 4 + 1] << 16) |
+		    ((uint32_t)b[i * 4 + 2] << 8) | b[i * 4 + 3];
+	return 0;
+}
+
+/*
+ * Record the firmware framebuffer published by Gatehouse.  The address is
+ * wired to a mapping later, once the consumer has mapped the machine's RAM
+ * from physical 0; this function only validates the /chosen property.
+ */
+static int
+boot_fb_init(void)
+{
+	uint32_t c[5];
+
+	if (chosen_cells("hackintarm,boot-fb", c, 5) != 0)
+		return -1;
+	g_boot_fb_pa = ((uint64_t)c[0] << 32) | c[1];
+	if (!g_boot_fb_pa || !c[2] || !c[3] || !c[4])
+		return -1;
+	g_boot_fb_w = c[2];
+	g_boot_fb_h = c[3];
+	g_boot_fb_pitch = c[4];
+	g_boot_fb = 1;
+	fprintf(stderr, "init: boot framebuffer 0x%llx %ux%u pitch %u\n",
+	    (unsigned long long)g_boot_fb_pa, g_boot_fb_w, g_boot_fb_h,
+	    g_boot_fb_pitch);
 	return 0;
 }
 
@@ -1057,6 +1166,28 @@ lantern_consumer_run(void)
 		return -1;
 	}
 
+	/*
+	 * Map the boot framebuffer as the mirror source.  It is Normal memory
+	 * because it lies in the Lantern DRAM window, the same cacheable view
+	 * XNU draws through.
+	 */
+	if (g_boot_fb) {
+		uint64_t need = (uint64_t)g_boot_fb_h * g_boot_fb_pitch;
+
+		if (g_boot_fb_pa + need <= ram_top) {
+			g_boot_fb_mem = (const uint8_t *)ram + g_boot_fb_pa;
+			fprintf(stderr, "lantern: boot framebuffer mapped at "
+			    "%p (0x%llx)\n", g_boot_fb_mem,
+			    (unsigned long long)g_boot_fb_pa);
+			/* The feed itself starts once the display exists:
+			 * reims holds the framebuffer and gates it. */
+		} else {
+			fprintf(stderr, "lantern: boot framebuffer outside "
+			    "RAM\n");
+			g_boot_fb = 0;
+		}
+	}
+
 	/* The xART window carries the guest's keystore; seed partition 1 before
 	 * the guest reads it (as the host adapter did), then persist on dirty
 	 * below.  The durable backing is the virtio-blk device, not tmpfs. */
@@ -1170,6 +1301,30 @@ lantern_consumer_run(void)
 			rvg_display_set_modes(disp, &mode, 1);
 			fprintf(stderr, "lantern: offered mode %ux%u\n",
 			    mode.width, mode.height);
+			g_disp = disp;
+			/*
+			 * Hand reims the pre-present framebuffer (the one
+			 * Gatehouse gave XNU): its early-console gate decides
+			 * when the feed stops, monotonically, at the guest's
+			 * own first present.  Until then the boot display
+			 * stays on the scanout instead of a black frame.
+			 */
+			if (g_boot_fb_mem && g_boot_fb_pitch &&
+			    rvg_display_set_early_fb(disp, g_boot_fb_mem,
+			    g_boot_fb_pitch, g_boot_fb_w, g_boot_fb_h))
+				fprintf(stderr, "lantern: early console "
+				    "registered %ux%u pitch %u\n",
+				    g_boot_fb_w, g_boot_fb_h, g_boot_fb_pitch);
+			if (g_kms.valid && g_boot_fb_mem) {
+				pthread_t t;
+
+				if (pthread_create(&t, NULL,
+				    boot_mirror_thread, disp) == 0)
+					pthread_detach(t);
+				else
+					fprintf(stderr, "lantern: boot mirror "
+					    "thread failed\n");
+			}
 
 			tcfg.struct_size = sizeof(tcfg);
 			tcfg.width = mode.width;
@@ -1410,6 +1565,20 @@ main(void)
 
 	fprintf(stderr, "init: service starting\n");
 
+	/*
+	 * metal2vulkan's default pipeline wait is bounded: when its deadline
+	 * passes, a draw or dispatch whose pipeline the driver is still making
+	 * is dropped, and the frame it was part of reaches the scanout with
+	 * holes where those draws should be.  Under lavapipe (and under TCG on
+	 * a share of a core) a pipeline can still be compiling long after that
+	 * deadline, so the service asks the runtime for its exact wait: every
+	 * draw waits for its pipeline, and a presented frame is whole.  The
+	 * cost is that the guest's FIFO waits with it, which is the right
+	 * trade for a boot that must not show torn output.
+	 */
+	if (!getenv("REIMS_VGPU_EXACT"))
+		setenv("REIMS_VGPU_EXACT", "pipeline_waits", 1);
+
 	// devtmpfs: the kernel mounts it itself when CONFIG_DEVTMPFS_MOUNT=y, but
 	// mount it here too so the service does not depend on the initramfs
 	// carrying a /dev directory.
@@ -1429,6 +1598,13 @@ main(void)
 	mkdir("/sys", 0755);
 	mount("sysfs", "/sys", "sysfs", 0, "");
 
+	/*
+	 * The service always owns the KMS scanout.  If Gatehouse published the
+	 * firmware framebuffer, it becomes the source the mirror thread copies
+	 * into KMS until reims presents; otherwise KMS is the whole display
+	 * path, as on bare metal.
+	 */
+	(void)boot_fb_init();
 	g_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	if (g_card < 0) {
 		// The DRM node can appear a moment after init starts.

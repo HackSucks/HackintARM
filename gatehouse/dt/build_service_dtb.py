@@ -194,6 +194,12 @@ def main():
     fdt.setprop(chosen, "lantern,mailbox", bytes(8))
     fdt.setprop(chosen, "lantern,ram-base", bytes(8))
     fdt.setprop(chosen, "lantern,ram-size", bytes(8))
+    # The firmware's single virtio-gpu scanout: Gatehouse fills in the
+    # physical address, width, height and stride once it has located the
+    # Blt-only GOP's backing store.  The service maps it through /dev/mem
+    # and blits reims frames there, so UEFI, XNU boot graphics and the
+    # service all share one display.
+    fdt.setprop(chosen, "hackintarm,boot-fb", bytes(20))
     # A deterministic service: no KASLR seed, so the Image's placement is the
     # one Gatehouse chose.
     for prop in ("kaslr-seed", "rng-seed"):

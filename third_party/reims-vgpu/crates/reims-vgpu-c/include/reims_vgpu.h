@@ -1149,6 +1149,46 @@ RvgDisplayCoord rvg_display_cursor_position(const RvgDisplay *display);
 // `display` is a live display handle; `guest` and `host` are each NULL or writable.
 void rvg_display_present_counts(const RvgDisplay *display, uint64_t *guest, uint64_t *host);
 
+// Registers the pre-present framebuffer: the pixels the host shows on the display while the
+// guest's own display has not presented yet (firmware, a boot console, a splash). `pixels`
+// points at `height` rows of `width` BGRA8 pixels, `stride` bytes apart; the library reads it,
+// never writes it. Registering again replaces the previous value; a NULL `pixels`, or a zero
+// `stride`, `width` or `height`, clears it. Returns whether a framebuffer was stored (false for
+// a NULL display or a cleared registration). Calls back: never.
+//
+// # Safety
+// `display` is a live display handle; `pixels` is NULL or addresses, until this is called again
+// for this display or the display is released, at least `stride * height` readable bytes.
+bool rvg_display_set_early_fb(RvgDisplay *display, const void *pixels, uint32_t stride,
+                              uint32_t width, uint32_t height);
+
+// Whether the pre-present framebuffer should still be shown: one is registered and no guest
+// display (the product present path) has presented yet. Monotonic in the boundary: once a guest
+// display has presented this is false for the display's life. Calls back: never.
+//
+// # Safety
+// `display` is a live display handle.
+bool rvg_display_early_console_visible(const RvgDisplay *display);
+
+// Copies the registered pre-present framebuffer into `dst`: `height` rows of `width` BGRA8
+// pixels, `dst_stride` bytes apart. The registered framebuffer's own geometry bounds the copy
+// (rows past it, and the bytes past a row's last pixel, are left as they are). Returns false,
+// writing nothing, when no framebuffer is registered, the present boundary has been seen, a
+// dimension is zero, or `dst_len` cannot hold `dst_stride * height`. Calls back: never.
+//
+// # Safety
+// `display` is a live display handle; `dst` is NULL or writable for `dst_len` bytes.
+bool rvg_display_read_early_frame(const RvgDisplay *display, void *dst, size_t dst_len,
+                                  uint32_t dst_stride, uint32_t width, uint32_t height);
+
+// Whether a guest display (the product present path) has presented: monotonic. The EFI display's
+// presents do not set it, so it is what tells a host showing the pre-present output
+// (rvg_display_early_console_visible) when to stop. Calls back: never.
+//
+// # Safety
+// `display` is a live display handle.
+bool rvg_display_present_boundary_seen(const RvgDisplay *display);
+
 // A frame target on `device`'s Metal device: a 2D texture of `config`'s size and format that
 // the library can draw into and the CPU can read. RVG_ERR_INVALID_ARGUMENT for a size or format
 // out of range, RVG_ERR_METAL where Metal refuses the texture. The target holds no reference to
