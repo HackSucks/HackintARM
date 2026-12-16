@@ -30,7 +30,10 @@ SHIP_OUT="$ROOT/build/service/out/$TARGET-ship"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
 step "service mini Linux, /init and bootable initramfs"
-[ -f build/service/musl-aarch64/lib/libc.a ] || service/fetch-deps.sh
+# fetch-deps is idempotent (it checks the Linux tree and the musl sysroot
+# separately), and the compile job caches only the musl sysroot, so call it
+# here rather than keying off libc.a: the Linux tree may still be missing.
+service/fetch-deps.sh
 # The test job runs on its own runner and can miss the compile job's cache;
 # build the reims archive here rather than silently linking a stale one.
 if [ ! -f build/service/reims-aarch64/lib/libreims_vgpu_c.a ]; then

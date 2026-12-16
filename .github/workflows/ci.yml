@@ -65,6 +65,12 @@ jobs:
             build/service/reims-aarch64
           key: service-toolchain-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'lantern/build-reims-aarch64.sh', 'third_party/reims-vgpu/Cargo.lock', 'service/patches/*.patch') }}
 
+      - name: Linux tree cache
+        uses: actions/cache@v4
+        with:
+          path: build/service/linux-6.18.67
+          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'targets/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
+
       - name: Compile gate
         run: ci/build.sh
 
