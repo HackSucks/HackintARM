@@ -1459,83 +1459,6 @@ static int patch_stash_destroy_guard(u8 *img, u64 span, const gh_macho *m)
 }
 
 /*
- * Force the "no system mapper" path so IODMACommand descriptors carry physical
- * addresses.
- *
- * IOMapper::setMapperRequired(hasMapper) stores kHasMapper (2) into gSystem when
- * hasMapper is true, else kNoMapper (0); IODMACommand consults gSystem to decide
- * whether to run its DMA address through a mapper.  This machine has no IOMMU --
- * the AVP's is an AppleVirtIOIOMMU PCI function (vendor 0x1af4 device 0x001a) we
- * do not model -- so whatever mapper is in play only produces IOVAs in the
- * /arm-io ranges window (0x08xxxxxxxx), which the emulated AES engine cannot
- * resolve to DRAM.  Turn the function's leading `cbz w0, <no-mapper>` into an
- * unconditional branch so it always takes the kNoMapper path, and every DMA
- * descriptor (AES included) is then a physical address.
- *
- * Address is for 26A428 (vma2); a by-name lookup is the intended replacement.
- */
-static int __attribute__((unused))
-patch_apple_imapper_nomapper(u8 *img, u64 span, const gh_macho *m)
-{
-	u64 va = 0xfffffe000a71faa4ull;	/* IOMapper::setMapperRequired(bool) */
-	u64 va2 = 0xfffffe000a71f240ull;	/* IOMapper::start: gSystem = this */
-	u64 va3 = 0xfffffe000a732554ull;	/* IORangeAllocator::init: mov x1,#0 */
-	u64 va4 = 0xfffffe000a72aaf0ull;	/* IOMemoryDescriptor: cbz x9,[gSystem] */
-	u64 delta = kc_link_delta(m);
-	u64 fo, fo2, fo3, fo4;
-	int n = 0;
-
-	if (delta == (u64)-1) {
-		return 0;
-	}
-	fo = va - delta;
-	if (fo + 4 <= span && rd32(img + fo) == 0x340000a0u) {
-		wr32(img + fo, 0x14000005u);	/* b +0x14 -> kNoMapper path */
-		n++;
-	}
-	/*
-	 * The system mapper's start() also stores itself into gSystem, which
-	 * would put a real mapper back after the call above.  Drop that store
-	 * so gSystem stays kNoMapper and IODMACommand keeps physical addresses.
-	 */
-	fo2 = va2 - delta;
-	if (fo2 + 4 <= span && rd32(img + fo2) == 0xf9000033u) {
-		wr32(img + fo2, ARM64_NOP);	/* str x19, [x1] (gSystem) */
-		n++;
-	}
-	/*
-	 * IORangeAllocator::init() seeds its free list with
-	 * deallocate(0, endOfRange + 1), i.e. a fragment from address 0.
-	 * IOPlatformExpert::start() builds the platform "Platform Memory
-	 * Ranges" with withRange(0xffffffff, ...), so the DMA range is
-	 * [0, 0xffffffff] -- which on this QEMU-derived layout includes the
-	 * SoC/device window (0x08000000..0x40000000).  IOMallocContiguous then
-	 * places the AES engine's buffers in device space, where QEMU has no
-	 * RAM, so the emulated AES reads zeros.  Seed the fragment from
-	 * RAM_BASE (0x40000000) instead, so the range is [1 GiB, 5 GiB) -- real
-	 * DRAM -- and DMA buffers land in backed memory.
-	 */
-	fo3 = va3 - delta;
-	if (fo3 + 4 <= span && rd32(img + fo3) == 0xd2800001u) {
-		wr32(img + fo3, 0xd2a80001u);	/* mov x1,#0x40000000 */
-		n++;
-	}
-	/*
-	 * Probe: report IOMapper::gSystem at the descriptor walk and branch
-	 * exactly as the original `cbz x9, <skip>` would (lib.c probe 29).
-	 * This tells us whether descriptors are being mapped to DVAs and what
-	 * the system mapper pointer is, without changing behaviour.
-	 */
-	fo4 = va4 - delta;
-	if (fo4 + 4 <= span && rd32(img + fo4) == 0xb40015c9u) {
-		wr32(img + fo4, 0xd4000002u | (0x4d1du << 5));
-		n++;
-	}
-	gh_loghex("imapper: physical-DMA patches applied: ", (u64)n);
-	return n ? 1 : 0;
-}
-
-/*
  * Give the emulated AES engine physical addresses instead of DART IOVAs.
  *
  * AppleS8000AES looks up the DART mapper in start() and stores it at self+0x1b8
@@ -1584,63 +1507,6 @@ static int patch_apple_s8000aes_mapper(u8 *img, u64 span, const gh_macho *m)
 }
 
 /*
- * Make AppleS8000AES's IODMACommands unmapped.
- *
- * Even with a NULL mapper, IODMACommand::initWithSpecification() substitutes
- * IOMapper::gSystem whenever the mapping options are not kUnmapped:
- *
- *     if (!mapper && (kUnmapped != MAPTYPE(mappingOptions))) {
- *             IOMapper::checkForSystemMapper();
- *             mapper = IOMapper::gSystem;
- *     }
- *
- * and the *system* mapper turns a buffer's physical segments into IOVAs in
- * the SoC window (0x08..0x0d xxxxxxxx).  This machine has no IOMMU behind
- * that window, so the emulated AES engine (Gatehouse gh_aes_*) reads zeros.
- *
- * AppleS8000AES::start() creates every one of its IODMACommands (the 4 KiB
- * dkey buffer plus the two 0x20-entry descriptor rings) with mappingOptions
- * = kMapped (0).  Rewrite those three call sites to kUnmapped (3): with
- * kUnmapped the fallback above is skipped, the mapper stays NULL, and
- * genIOVMSegments() returns the buffers' real physical addresses, which the
- * engine model can read and write.
- *
- * Addresses are 26A428/vma2; by-name lookup is the planned replacement.
- */
-static int __attribute__((unused))
-patch_apple_s8000aes_unmapped(u8 *img, u64 span, const gh_macho *m)
-{
-	/* mov w3, #0 (mappingOptions = kMapped) at the three
-	 * IODMACommand::withSpecification() call sites. */
-	static const u64 sites[] = {
-		0xfffffe00086eda50ull,
-		0xfffffe00086edbb0ull,
-		0xfffffe00086edbd8ull,
-	};
-	u64 delta = kc_link_delta(m);
-	int n = 0;
-
-	if (delta == (u64)-1) {
-		return 0;
-	}
-	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
-		u64 fo = sites[i] - delta;
-
-		if (fo + 4 > span) {
-			continue;
-		}
-		if (rd32(img + fo) != 0x52800003u) {	/* mov w3, #0 */
-			gh_loghex("aes unmapped: site unexpected ", sites[i]);
-			continue;
-		}
-		wr32(img + fo, 0x52800063u);		/* mov w3, #3 */
-		n++;
-	}
-	gh_loghex("aes: IODMACommands made unmapped: ", (u64)n);
-	return n ? 1 : 0;
-}
-
-/*
  * Probe the AES data buffers' real physical addresses.
  *
  * IOAESAccelerator::performAES(IOMemoryDescriptor*, IOMemoryDescriptor*, ...)
@@ -1680,92 +1546,6 @@ static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
-/*
- * AppleVPKeyStore::_wrap_key_generic (RFC 3394 AES key wrap) reads the wrapped
- * length from [sp,#12] and memcpy's that many bytes into the caller's buffer.
- * That length can exceed the caller's stack buffer (it is only checked against
- * a caller-supplied maximum), which corrupts the stack canary in
- * _make_new_key.  The validated wrapped size is in [sp,#8]; use that instead so
- * the copy cannot overrun.  (Observed during OOBE key creation.)
- */
-static int __attribute__((unused)) patch_vpkeystore_wrap_clamp(u8 *img, u64 span, const gh_macho *m)
-{
-	u64 va = 0xfffffe00089f9a20ull;	/* ldr w28,[sp,#12] */
-	u64 delta = kc_link_delta(m);
-	u64 fo;
-
-	if (delta == (u64)-1) {
-		return 0;
-	}
-	fo = va - delta;
-	if (fo + 4 > span || rd32(img + fo) != 0xb9400ffcu) {
-		return 0;
-	}
-	wr32(img + fo, 0xb9400bfcu);	/* ldr w28,[sp,#8] */
-	gh_uart_puts("vpk: wrap length clamped to wrapped size\n");
-	return 1;
-}
-
-/*
- * Diagnostic: _make_new_key calls an external stub with the address of its
- * 0xC0-byte stack buffer (+8) right after zeroing it.  That call is the prime
- * suspect for the stack-canary overflow seen when applekeystored creates a key
- * during OOBE.  NOP it so the buffer stays zeroed and see whether the overflow
- * (and panic) goes away.
- */
-static int __attribute__((unused)) patch_vpkeystore_mnk_stub(u8 *img, u64 span, const gh_macho *m)
-{
-	u64 va = 0xfffffe00089876b4ull;	/* bl <external stub> */
-	u64 delta = kc_link_delta(m);
-	u64 fo;
-
-	if (delta == (u64)-1) {
-		return 0;
-	}
-	fo = va - delta;
-	if (fo + 4 > span || rd32(img + fo) != 0x9402b082u) {
-		return 0;
-	}
-	wr32(img + fo, ARM64_NOP);
-	gh_uart_puts("vpk: _make_new_key buffer-init stub skipped\n");
-	return 1;
-}
-
-/*
- * Diagnostic: sample _make_new_key's stored stack canary before and after the
- * wrap so one boot identifies which step corrupts it.  0x8987774 is the
- * `add x1,sp,#0x10` before the _wrap_key call; 0x8987790 is `ldr x19,[sp,#8]`
- * just after it.  Both are emulated in lib.c (probes 32 and 31).
- */
-static int patch_vpkeystore_canary_probe(u8 *img, u64 span, const gh_macho *m)
-{
-	static const u64 sites[] = {
-		0xfffffe0008987774ull,	/* add x1,sp,#0x10 (before) */
-		0xfffffe0008987790ull,	/* ldr x19,[sp,#8] (after) */
-	};
-	static const u32 want[] = { 0x910043e1u, 0xf94007f3u };
-	static const u32 imm[] = { 0x4d20u, 0x4d1fu };
-	u64 delta = kc_link_delta(m);
-	int n = 0;
-
-	if (delta == (u64)-1) {
-		return 0;
-	}
-	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
-		u64 fo = sites[i] - delta;
-
-		if (fo + 4 > span || rd32(img + fo) != want[i]) {
-			continue;
-		}
-		wr32(img + fo, 0xd4000002u | (imm[i] << 5));
-		n++;
-	}
-	if (n) {
-		gh_loghex("vpk: canary probes armed: ", (u64)n);
-	}
-	return n ? 1 : 0;
-}
-
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1794,26 +1574,6 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 	/* No DART hardware: give the AES engine physical DMA addresses. */
 	applied += patch_apple_s8000aes_mapper(img, span, m);
 	applied += patch_aes_pa_probe(img, span, m);
-	/* Diagnostic only (disabled): */
-	/* applied += patch_vpkeystore_wrap_clamp(img, span, m); */
-	/* applied += patch_vpkeystore_mnk_stub(img, span, m); */
-	/* applied += patch_vpkeystore_canary_probe(img, span, m); */
-	/*
-	 * NOTE: forcing the AES kext's internal IODMACommands to kUnmapped was
-	 * tried and is not needed -- the engine's addresses are SoC-relative
-	 * DPAs, not gSystem IOVAs.  Left disabled to keep the boot stable.
-	 */
-	/* applied += patch_apple_s8000aes_unmapped(img, span, m); */
-
-	/*
-	 * NOTE (SEP bring-up): forcing IOMapper::gSystem to kNoMapper was tried
-	 * and reverted.  It is not the source of the AES engine's addresses
-	 * (a runtime probe showed gSystem == 0 there anyway), and zeroing the
-	 * system mapper breaks the paravirtual GPU's resource heap (it needs
-	 * the mapped DVA path).  The platform's own mapper selection is left
-	 * alone; the AES engine-address translation is handled in gh_aes_*.
-	 */
-	/* applied += patch_apple_imapper_nomapper(img, span, m); */
 
 	/* IOPCIDevice::extendedFindPCICapability() fast path (see above). */
 	applied += patch_apple_pci_capability_search(img, span);

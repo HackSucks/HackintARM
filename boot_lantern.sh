@@ -1,15 +1,20 @@
 #!/bin/bash
-# Lantern bring-up harness.  Boots the ESP through EDK2 into Gatehouse/XNU with
-# the reims-vgpu host consumer attached.
+# Lantern boot harness.  Boots the ESP through EDK2 into Gatehouse/XNU and the
+# co-located lantern-service (docs/two-guest.md) by default: no extra vCPU, no
+# pinning, and no host process.
 #
 # Environment:
-#   ROOTIMG   guest root disk (default /mnt/windows2/combined2.qcow2)
-#   ROOTFMT   qcow2|raw (default qcow2)
+#   ROOTIMG   guest root disk (default /mnt/windows2/combined_lss2.img)
+#   ROOTFMT   qcow2|raw (default raw)
 #   MEM       guest RAM (default 6G)
 #   RAMFILE   backing file for guest RAM (default /tmp/lantern.shm, tmpfs);
 #             point this at a real disk for MEM above the host's free RAM
 #   CPUS      vCPU count; the ADT is regenerated to match (default 4)
 #   TB_SIZE   TCG translation cache in MiB (default 2048)
+#   SVC       1 = boot the co-located service (default), 0 = XNU only
+#   OCC       1 = time-share the service under overcommit (default)
+#   HOST      1 = start lantern-host instead of the service consumer (default 0)
+#   INPUT     usb (default), tablet, mouse, keyboard, both or none
 #   CONFIG    optional config.txt to install on the ESP for this boot
 #   QEMU_EXTRA  extra QEMU arguments, e.g. "-device ramfb" for a GOP framebuffer
 #   MON       QEMU monitor socket (default /tmp/qmon.sock)
@@ -35,19 +40,20 @@ MEM=${MEM:-6G}
 # ADT is regenerated to match, so any count up to 8 works.
 CPUS=${CPUS:-4}
 # Co-located service guest (docs/two-guest.md).  SVC=1 boots the mini-Linux
-# service as a second EL1 guest under Gatehouse, on one extra physical core
-# above XNU's CPUS.  SVC=0 is the plain XNU-only boot.  The service files
-# (kernel, initramfs, device tree) are installed onto the ESP for the boot.
+# service as a second EL1 guest under Gatehouse; the service files (kernel,
+# initramfs, device tree) are installed onto the ESP for the boot.  SVC=0 is
+# the plain XNU-only boot.
 SVC=${SVC:-1}
-# OCC=1 runs the service under the overcommit scheduler (docs/two-guest.md):
-# it is not a core of its own but a vCPU Gatehouse time-shares with XNU on
-# core 0, so the machine needs no extra vCPU and the service's device tree
-# names cpu@0.
-OCC=${OCC:-0}
-# HOST=0 disables lantern-host so the co-located service consumes Lantern's
-# mailbox itself (Slice B).  Must be decided before the service DTB is built,
-# because the service learns to consume from its kernel command line.
-HOST=${HOST:-1}
+# OCC=1 (default) runs the service under the overcommit scheduler: it is not a
+# core of its own but a vCPU Gatehouse time-shares with XNU on core 0, so the
+# machine needs no extra vCPU and the service's device tree names cpu@0.
+# OCC=0 falls back to the dedicated-core bring-up path, needing one extra vCPU.
+OCC=${OCC:-1}
+# HOST=0 (default) leaves Lantern's mailbox to the co-located service, so no
+# host process runs.  HOST=1 starts lantern-host instead; decided before the
+# service DTB is built because the service learns to consume from its kernel
+# command line.
+HOST=${HOST:-0}
 # Falling back to an XNU-only boot when the service has not been built keeps a
 # plain macOS boot working; the service is the honest default once it exists.
 if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
@@ -98,7 +104,7 @@ if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; the
 	fi
 	python3 "$ROOT/gatehouse/dt/build_adt.py" \
 		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
-		--cpus "$CPUS" --lantern --gsrp syscfg --root "$ROOTIMG" \
+		--cpus "$CPUS" --gsrp syscfg --root "$ROOTIMG" \
 		${ADT_MODEL:+--model "$ADT_MODEL"} \
 		${ADT_CHIP:+--soc-name "$ADT_CHIP"} \
 		${ADT_SERIAL:+--serial "$ADT_SERIAL"} >/dev/null
@@ -132,13 +138,9 @@ if [ "${SVC}" = 1 ]; then
 	# `service=1` without editing the user's config file.
 	CFG_IN=${CONFIG:-$ROOT/gatehouse/config.txt}
 	CFG_TMP=$ROOT/build/run/config-service.txt
-	{ grep -viE '^[[:space:]]*(service|overcommit|svc[_ -](pin|quantum)|xnu[_ -]first)[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
+	{ grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' "$CFG_IN" 2>/dev/null || true; } > "$CFG_TMP"
 	echo "service=1" >> "$CFG_TMP"
 	[ "${OCC}" = 1 ] && echo "overcommit=1" >> "$CFG_TMP"
-	[ -n "${SVCPIN:-}" ] && echo "svc-pin=$SVCPIN" >> "$CFG_TMP"
-	[ -n "${SVCSLICE:-}" ] && echo "svc-quantum=$SVCSLICE" >> "$CFG_TMP"
-	[ -n "${QUANTUM:-}" ] && echo "quantum=$QUANTUM" >> "$CFG_TMP"
-	[ "${XNUTF:-0}" = 1 ] && echo "xnu-first=1" >> "$CFG_TMP"
 	SVC_EXTRA=""
 	[ "$HOST" = 0 ] && SVC_EXTRA=" lantern_mailbox=1"
 	[ -n "${SVCBOOTARGS:-}" ] && SVC_EXTRA=" $SVCBOOTARGS"
@@ -202,9 +204,8 @@ mkdir -p "$(dirname "$XART_STATE")"
 export LANTERN_XART_STATE="$XART_STATE"
 
 echo "Starting lantern-host (log: $LLOG)"
-# HOST=0 leaves the Lantern mailbox to the co-located service (Slice B): the
-# service maps it via /dev/mem and drives the PVG itself, no host consumer.
-HOST=${HOST:-1}
+# HOST=0 leaves the Lantern mailbox to the co-located service: the service
+# maps it via /dev/mem and drives the PVG itself.  HOST=1 uses lantern-host.
 if [ "$HOST" = 1 ]; then
 	export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
 	QMP_SOCK="$QMP" $ROOT/lantern/host/lantern-host "$SHM_FILE" \
@@ -353,41 +354,5 @@ QPID=$!
 echo "QEMU pid $QPID, lantern-host pid $LANTERN_PID"
 echo "$QPID" > build/run/qemu.pid
 echo "$LANTERN_PID" > build/run/lantern.pid
-
-# Place the TCG vCPU threads on physical cores.  With the service enabled
-# there are CPUS+1 vCPUs (XNU's CPUS plus the service's one); each vCPU N runs
-# on core off + (N mod CPUS), so the service vCPU (index CPUS) shares core 0
-# with XNU's vCPU 0.  That is the overcommit model the design names -- an extra
-# vCPU multiplexed onto a core XNU owns, the scheduler standing in for
-# Trestle's (the same way KVM and Xen do it).  When the service vCPU is idle
-# (WFI) its thread blocks and the core runs XNU.  PIN=0 disables pinning,
-# PIN_OFFSET shifts the first core.
-if [ "${PIN:-1}" = 1 ]; then
-	off=${PIN_OFFSET:-0}
-	i=0
-	pinned=""
-	# QEMU creates the vCPU threads just after launch; retry until they appear.
-	for _try in $(seq 1 40); do
-		for t in /proc/$QPID/task/*; do
-			comm=$(cat "$t/comm" 2>/dev/null)
-			case "$comm" in
-				"CPU "*)
-					n=${comm#CPU }
-					case "$n" in ''|*[!0-9]*) continue ;; esac
-					tid=$(basename "$t")
-					case " $pinned " in *" $tid "*) continue ;; esac
-					if taskset -pc "$((off + n % (CPUS + SVC)))" "$tid" >/dev/null 2>&1; then
-						pinned="$pinned $tid"; i=$((i + 1))
-					fi ;;
-			esac
-		done
-		[ "$i" -ge "$TOTAL_CPUS" ] && break
-		sleep 0.25
-	done
-	if [ "$i" -gt 0 ]; then
-		mode="distinct cores"; [ "${SVC}" = 1 ] && mode="service shares a core (overcommit)"
-		echo "pinned $i vCPU(s) onto $((CPUS + SVC)) cores: $mode"
-	fi
-fi
 
 wait $QPID

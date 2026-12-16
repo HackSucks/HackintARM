@@ -55,7 +55,7 @@ make coff       # libtrestle-coff.a, the static library Gatehouse links
 the boot path depends on. `make adt-diff` writes the bring-up tree out and has
 `../tools/adt_diff.py` compare it, node for node and property for property,
 with the one `gatehouse/dt/build_adt.py` generates for the same machine
-(`--cpus 6 --lantern --gsrp syscfg`). The two have to agree, or the port would
+(`--cpus 6 --gsrp syscfg`). The two have to agree, or the port would
 boot differently depending on which one produced the tree:
 
 ```sh

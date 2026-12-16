@@ -64,10 +64,10 @@ if [ ! -s kernel/kernelcache.release.vma2.kc ]; then
 fi
 
 echo "== build Gatehouse and the ESP =="
-make -C gatehouse LANTERN=1
+make -C gatehouse
 mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
 python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
-	--cpus "$CPUS" --lantern --gsrp syscfg
+	--cpus "$CPUS" --gsrp syscfg
 cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt

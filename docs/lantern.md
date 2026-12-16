@@ -437,15 +437,20 @@ carry over to the real machine.
   virtual interface (`ICH_*` list registers). This is the same code that will
   run on hardware.
 - **The reims-vgpu core and its Vulkan backend** need an OS (Vulkan, files,
-  windowing), which EL2 does not have. On the hosted bring-up they run in a
-  host process.
-- **The QEMU adapter** maps guest RAM from `memory-backend-file,share=on`, finds
-  the reserved mailbox, and polls requests. It moves MMIO transactions and
-  interrupt bits; it does not parse PVG commands.
+  windowing), which EL2 does not have. In the default QEMU bring-up they run in
+  the co-located **lantern-service** EL1 guest, which owns the Paravirtualized
+  GPU and scans its frames out through virtio-gpu KMS
+  ([`two-guest.md`](two-guest.md)). The standalone `lantern-host` process is the
+  older bring-up path (`HOST=1`).
+- **The QEMU adapter/service mailbox** shares guest RAM through
+  `memory-backend-file,share=on`, finds the reserved mailbox, and polls
+  requests. It moves MMIO transactions and interrupt bits; it does not parse
+  PVG commands. The service maps the same RAM through `/dev/mem`, with the
+  mailbox in a fixed reserved window.
 - **A hardware adapter** supplies the same consumer with the machine's guest RAM
   mappings and a coherent mailbox mapping. It may use a hypervisor mapping,
   shared-memory page, and event notification appropriate to that host. This
-  adapter has not been implemented yet; the host consumer does not depend on the
+  adapter has not been implemented yet; the consumer does not depend on the
   QEMU file format or RAM base.
 
 ### Device windows
@@ -470,22 +475,25 @@ guest driver and the front-end are identical.
 They must be identical in three places, from one definition:
 
 - `gatehouse/dt/build_adt.py` (`LANTERN_GFX_PHYS`/`LANTERN_IOSFC_PHYS` and the
-  opt-in `--lantern` nodes);
+  gfx/iosurface-mapper nodes, published by default);
 - `trestle/src/machines.c` (the machine windows);
 - the stage-2 trap configuration Trestle installs before `eret` to XNU
   (`GH_LANTERN_*` in `gatehouse/include/gh.h`).
 
-The nodes are opt-in (`LANTERN=1` in `qemu/run.sh`) so that the default tree,
-and therefore the rest of the boot, is unchanged until the front-end can
-answer.
+The nodes are part of the default machine description, and Gatehouse builds
+the front-end transport in by default.  For diagnostics, `LANTERN=0 make -C
+gatehouse` and `build_adt.py --no-lantern` (or `LANTERN=0`) omit the nodes and
+transport.
 
 ### Guest RAM
 
 Stage 2 *is* the guest-memory map. It starts as an identity map so XNU sees the
 same RAM layout it sees today, and grows per-page hooks only where the PVG
-protocol needs the host to pin or translate a page. The host process maps the
-same RAM through `memory-backend-file,share=on`, so a page the guest writes is
-the same bytes reims-vgpu reads -- no copying and no second interpretation of
+protocol needs the host to pin or translate a page. The QEMU RAM is backed by
+`memory-backend-file,share=on`; the co-located service maps its RAM window
+through `/dev/mem` and reims-vgpu operates on that mapping, while `HOST=1`
+maps the same file directly -- in both cases a page the guest writes is the
+same bytes reims-vgpu reads, with no copying and no second interpretation of
 the guest's page tables.
 
 ### Display
@@ -500,8 +508,9 @@ it goes straight to the display controller.
 
 ### Build
 
-- `libreims_vgpu.a` plus a small host launcher, built for the host
-  (x86-64 or AArch64 Linux);
+- `libreims_vgpu.a` cross-built for the service guest
+  (`lantern/build-reims-aarch64.sh`), and optionally for a standalone
+  `lantern-host` launcher;
 - Trestle's EL2 front-end built into the Gatehouse boot image;
 - no QEMU patch series and no out-of-tree QEMU module.
 
@@ -672,8 +681,8 @@ AArch64 machine.
 
 ## 10. Open questions
 
-0. **Boot 2 (2026-11-03) saw no MMIO at all; boot 3 does.** With `LANTERN=1`
-   the kexts loaded but not one trapped access reached the front-end. Two
+0. **Boot 2 (2026-11-03) saw no MMIO at all; boot 3 does.** With Lantern
+   enabled the kexts loaded but not one trapped access reached the front-end. Two
    defects found by reading the tree against that log: the nodes' `interrupts`
    was one cell although the GIC declares `#interrupt-cells = 2` (the
    authentic value is `<id 0>`), so the driver had no complete specifier to

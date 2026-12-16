@@ -163,11 +163,11 @@ build. The rest of this section is the same pipeline manually.
 ### 1. Gatehouse and the ESP
 
 ```sh
-make -C gatehouse LANTERN=1
+make -C gatehouse
 
 mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
 python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
-    --cpus 6 --lantern --gsrp syscfg
+    --cpus 6 --gsrp syscfg
 cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt
@@ -181,11 +181,15 @@ mcopy -s -i build/esp.img build/esp/EFI ::/EFI
 mcopy -s -i build/esp.img build/esp/gatehouse ::/gatehouse
 ```
 
+Lantern's ADT nodes, EL2 traps and host transport are built in by default. For a diagnostic build
+without them, pass `LANTERN=0` to `make -C gatehouse` and `--no-lantern` (or `LANTERN=0`) to
+`build_adt.py`.
+
 `boot_lantern.sh` regenerates the ADT for its `CPUS`, but does **not** rebuild Gatehouse or refresh
 the ESP. After a Gatehouse change:
 
 ```sh
-make -C gatehouse LANTERN=1
+make -C gatehouse
 mcopy -o -i build/esp.img gatehouse/BOOTAA64.EFI ::/EFI/BOOT/BOOTAA64.EFI
 ```
 
@@ -217,7 +221,17 @@ QUIET_OOBE=1 \
 **Never point `OUT` at `combined_oobe_done.img`.** That image is the preserved OOBE-complete
 desktop reference and is only ever read.
 
-### 3. Lantern host
+### 3. Lantern service and host
+
+The default boot runs the co-located service, so build its side first:
+
+```sh
+./lantern/build-reims-aarch64.sh
+make -C service kernel && make -C service
+```
+
+`build-reims-aarch64.sh` cross-builds the reims-vgpu fork for the service (and patches the fetched
+`metal2vulkan`). The standalone host is only needed for the `HOST=1` bring-up path:
 
 ```sh
 (cd third_party/reims-vgpu && cargo xtask dist --platform vulkan \
@@ -226,37 +240,33 @@ export PKG_CONFIG_PATH="$PWD/build/reims-dist-2/lib/pkgconfig"
 make -C lantern/host
 ```
 
-The co-located service is built separately: `./lantern/build-reims-aarch64.sh` cross-builds the
-reims-vgpu fork for it (and patches the fetched `metal2vulkan`), then
-`make -C service kernel && make -C service`.
-
 ### 4. Boot
 
 ```sh
-ROOTIMG=/path/to/combined_build.img \
-ROOTFMT=raw \
-CPUS=6 MEM=6G TB_SIZE=2048 INPUT=usb LNT_MODE=1280x720 \
-./boot_lantern.sh
+ROOTIMG=/path/to/combined_build.img ROOTFMT=raw ./boot_lantern.sh
 ```
 
-The account is **`nvme` / `nvme`**. `boot_lantern.sh` regenerates the ADT to match `CPUS`, backs
-guest RAM with a shared file, starts `lantern-host` on the session's display, and boots QEMU with
+The account is **`nvme` / `nvme`**. `boot_lantern.sh` defaults to `SVC=1 OCC=1 HOST=0 INPUT=usb`
+with four vCPUs: the co-located service is time-shared onto XNU's core 0 with no pinning and no
+extra vCPU, and it consumes the Lantern mailbox itself with no host process. The harness
+regenerates the ADT to match `CPUS`, backs guest RAM with a shared file, and boots QEMU with
 `-M virt,virtualization=on`. Without `virtualization=on` Gatehouse runs at EL1, stage 2 is absent
 and the first GPU access aborts.
 
 Useful variables:
 
-| Variable | Meaning |
-|---|---|
-| `SVC=1`, `OCC=1`, `HOST=0` | boot the co-located service, time-share it on a core, and let it own the Lantern mailbox |
-| `ROOTIMG=`, `ROOTFMT=` | root image and format (`raw` or `qcow2`) |
-| `CPUS=` | vCPU count; the ADT and `-smp` are regenerated to match |
-| `MEM=`, `TB_SIZE=` | guest RAM and TCG translation cache (MiB) |
-| `INPUT=` | `usb`, `tablet`, `mouse`, `both` or `none` |
-| `LNT_MODE=` | Lantern guest resolution |
-| `CONFIG=` | `config.txt` to install on the ESP for this boot |
-| `QEMU_EXTRA=` | extra QEMU arguments, e.g. `-device ramfb` to give Gatehouse a GOP for the boot logo |
-| `TAG=` | names the run's logs under `build/run/` |
+| Variable | Default | Meaning |
+|---|---|---|
+| `SVC=` | `1` | boot the co-located service; `0` is the XNU-only boot |
+| `OCC=` | `1` | time-share the service on XNU's core (overcommit); `0` uses a dedicated bring-up core |
+| `HOST=` | `0` | `1` starts the standalone `lantern-host` instead of the service consumer |
+| `ROOTIMG=`, `ROOTFMT=` | `combined_lss2.img`, `raw` | root image and format (`raw` or `qcow2`) |
+| `CPUS=` | `4` | vCPU count; the ADT and `-smp` are regenerated to match |
+| `MEM=`, `TB_SIZE=` | `6G`, `2048` | guest RAM and TCG translation cache (MiB) |
+| `INPUT=` | `usb` | `usb`, `tablet`, `mouse`, `keyboard`, `both` or `none` |
+| `CONFIG=` | — | `config.txt` to install on the ESP for this boot |
+| `QEMU_EXTRA=` | — | extra QEMU arguments, e.g. `-device ramfb` to give Gatehouse a GOP for the boot logo |
+| `TAG=` | timestamp | names the run's logs under `build/run/` |
 
 `config.txt` also carries the machine identity: `model=` names the computer, `chip=` names the
 processor (empty reports the CPU the machine actually runs on), and `serial-number=` sets the
@@ -350,7 +360,7 @@ Issues and pull requests are welcome. Two rules keep the tree usable:
   QEMU-only registers, no host-only assumptions. If a change is a shelf-only shortcut, say so in
   the patch and in the docs.
 
-Build checks before sending a change: `make -C gatehouse LANTERN=1` (and no new warnings),
+Build checks before sending a change: `make -C gatehouse` (and no new warnings),
 `make -C service kernel && make -C service`, and a QEMU boot with a `TAG=` so the serial log
 exists. For image-side changes, `DRY=1 ./mkimage.sh` first.
 

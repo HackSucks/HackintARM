@@ -33,11 +33,13 @@ QEMU as an unbacked physical address and kills the boot with a synchronous
 external abort. That single omission masqueraded as a GPU-driver bug for a long
 time.
 
-`boot_lantern.sh` is the current harness (the older `qemu/run.sh` still stages
-`build/esp` but the Lantern path needs the shared RAM object and the host
-consumer). It boots `build/esp.img` through EDK2, with guest RAM in
-`/tmp/lantern.shm` (`memory-backend-file,share=on`), and starts the
-`lantern-host` consumer on the same file.
+`boot_lantern.sh` is the current harness. It boots `build/esp.img` through
+EDK2 with guest RAM in `/tmp/lantern.shm` (`memory-backend-file,share=on`) and
+the co-located lantern-service owning the Lantern mailbox by default
+(`SVC=1 OCC=1 HOST=0`): the service runs as a second EL1 guest time-shared on
+XNU's core 0, with no host process. `HOST=1` starts the standalone
+`lantern-host` consumer on the same RAM object instead (the older bring-up
+shape); the older `qemu/run.sh` stages `build/esp` and uses that host path.
 
 ---
 
@@ -334,16 +336,18 @@ Today `gatehouse/src/patch.c` (`patch_sep_xart_load_skip`) replaces
 read or written, the D-key is recreated in RAM each boot, and `__d_key_set`
 never persists.
 
-Decided design (works on metal and on QEMU): the seeds blob persists in a
+Implemented design (works on metal and on QEMU): the seeds blob persists in a
 **fixed reserved RAM window** owned by the co-located **lantern-service** (the
 second EL1 guest that also owns the GPU). Gatehouse services an HVC from a
 patched `AppleVirtualPlatformXART` (VA→PA via `gh_guest_va_to_pa`) that copies
-the blob to/from the window; the service mirrors the window to the target's
-durable storage. EL2 cannot do it: after `ExitBootServices` Gatehouse has no
-block path, and the keystore touches the window before the guest could use VFS.
-On QEMU the service role is `lantern-host` (it maps the same window in the
-shared RAM and persists it to a host file), so the guest-side window, DT node
-and patch are identical on both — only the durable medium differs.
+the blob to/from the window; the service mirrors the window to durable storage.
+EL2 cannot do it: after `ExitBootServices` Gatehouse has no block path, and the
+keystore touches the window before the guest could use VFS. On QEMU the
+service maps the window through `/dev/mem`, seeds it from its baked state, and
+persists changes to the raw virtio-blk device `/dev/vda` (the harness's
+`build/xart.img`), never to tmpfs. The standalone `lantern-host` path uses the
+same window and a host file, so the guest-side window, DT node and patch are
+identical on both — only the durable medium differs.
 
 The account and its keybag are already on disk, so this needs no reinstall; the
 image is preserved rather than rebuilt.

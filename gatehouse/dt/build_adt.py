@@ -706,7 +706,7 @@ def detect_host_cpu():
     return "Apple Silicon"
 
 
-def build(lantern=False, gsrp="syscfg", cpus=1, model="HackintARM",
+def build(lantern=True, gsrp="syscfg", cpus=1, model="HackintARM",
           soc_name=None, serial=None, boot_uuid=None):
     if cpus < 1:
         raise SystemExit("cpus must be at least 1")
@@ -1430,9 +1430,13 @@ def read_boot_uuid(image):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--output", default=None)
-    ap.add_argument("--lantern", action="store_true",
-                    default=os.environ.get("LANTERN", "0") not in ("", "0"),
-                    help="publish the gfx/iosurface-mapper nodes (Lantern)")
+    lantern_default = os.environ.get("LANTERN", "1").strip().lower() \
+        not in ("0", "false", "no", "off")
+    ap.add_argument("--lantern", dest="lantern", action="store_true",
+                    default=lantern_default,
+                    help="publish the gfx/iosurface-mapper nodes (default: on)")
+    ap.add_argument("--no-lantern", dest="lantern", action="store_false",
+                    help="omit the gfx/iosurface-mapper nodes (diagnostics)")
     ap.add_argument("--gsrp",
                     default=os.environ.get("LANTERN_GSRP", "syscfg"),
                     help="gpu-sysmem-reserve-percent: 'syscfg' (authentic "

@@ -198,8 +198,6 @@ int gh_lantern_configure_adt(const u8 *dt, u64 size)
 #define GH_LANTERN_TRACE 0
 #endif
 
-/* Temporary doorbell-ownership tracing (remove after diagnosing). */
-#define GH_LANTERN_DBG 1
 
 /* Lines traced per device before only a periodic count is printed. */
 #define LANTERN_TRACE_LIMIT     96u
@@ -438,25 +436,6 @@ static void lantern_shadow_write(struct lantern_dev *dev, u32 off, u64 value)
 	}
 }
 
-#ifdef GH_LANTERN_DBG
-static void ldbg_line(const char *t, unsigned core, int me, int o, u32 st,
-    u64 off)
-{
-	gh_uart_puts("drb ");
-	gh_uart_puts(t);
-	gh_uart_puts(" core=");
-	gh_uart_puthex((u64)core);
-	gh_uart_puts(" me=");
-	gh_uart_puthex((u64)(u32)me);
-	gh_uart_puts(" o=");
-	gh_uart_puthex((u64)(u32)o);
-	gh_uart_puts(" st=");
-	gh_uart_puthex(st);
-	gh_uart_puts(" off=");
-	gh_uart_puthex(off);
-	gh_uart_putc('\n');
-}
-#endif
 
 /*
  * One trapped Lantern access is one step of a mailbox transaction: the trap
@@ -544,7 +523,7 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 		}
 		st = __atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE);
 		if (st == LANTERN_REQ_EMPTY) {
-			int expect = 0;
+			u32 expect = 0;
 			u32 seq;
 
 			if (!__atomic_compare_exchange_n(&xact_claim, &expect,
@@ -608,7 +587,7 @@ static int lantern_rpc(u32 device, u32 write, u32 size, u64 offset, u64 value,
 			if (seq != 0 && (xact_core == core ||
 			    lantern_now_ms() - xact_posted_ms >
 			    LANTERN_XACT_STALE_MS)) {
-				int expect = 0;
+				u32 expect = 0;
 
 				if (__atomic_compare_exchange_n(&xact_claim,
 				    &expect, 1, 0, __ATOMIC_ACQ_REL,
@@ -754,6 +733,7 @@ void gh_lantern_deliver_irqs(void)
 	}
 }
 #else
+int gh_lantern_host_ready(void) { return 0; }
 void gh_lantern_deliver_irqs(void) { }
 #endif
 

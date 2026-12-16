@@ -989,7 +989,7 @@ static int load_and_jump(void)
 	u64 ksize = 0, dtsize = 0;
 	gh_macho m;
 	u64 span, alloc_sz, npages;
-	u64 dt_off, ba_off, boot_off, panic_off, top_off;
+	u64 dt_off, ba_off, boot_off, panic_off, top_off, xa_off = 0;
 	EFI_PHYSICAL_ADDRESS img = 0;
 	EFI_STATUS s;
 	u64 dt_phys, ba_phys, top_of_kernel;
@@ -999,7 +999,6 @@ static int load_and_jump(void)
 	u64 rd_len = 0, rd_off = 0;
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	u64 mb_off = 0;
-	u64 xa_off = 0;
 #endif
 	int init_arg = 0;
 	u32 intx_lines = 0;
@@ -1033,7 +1032,6 @@ static int load_and_jump(void)
 		gh_config_describe(&cfg);
 	}
 	gh_overcommit = cfg.overcommit;
-	gh_xnu_first = cfg.xnu_first;
 
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
 	if (!kfile) {

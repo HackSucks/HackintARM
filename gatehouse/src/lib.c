@@ -519,55 +519,9 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 			return 0xfffffe00094c2f88u;	/* guest's own log path */
 		}
 		break;
-	case 29:			/* dmaCommandOperation: gSystem check */
-		if (hits[29] <= 8) {
-			gh_uart_puts("gSys x9=");
-			gh_uart_puthex(regs[9]);
-			gh_uart_puts(" w8=");
-			gh_uart_puthex(regs[8]);
-			gh_uart_putc('\n');
-		}
-		if (regs[9] == 0) {
-			return 0xfffffe000a72ada8ull;	/* cbz taken */
-		}
-		break;
 	case 30:			/* AES: sub w8,w8,#1 after getPhysicalAddress */
 		regs[8] = (u32)((u32)regs[8] - 1u);
 		break;
-	case 31: {			/* _make_new_key: after _wrap_key */
-		/* log the stored stack canary at [x29-72] and emulate
-		 * `ldr x19,[sp,#8]` with sp = x29-0x120 */
-		u64 fp = regs[29], pa;
-		gh_uart_puts("MNKafter ");
-		if (gh_guest_pa(fp - 72u, &pa) == 0) {
-			gh_dc_civac(pa);
-			gh_uart_puthex(*(volatile u64 *)pa);
-		} else {
-			gh_uart_puts("notrans");
-		}
-		gh_uart_putc('\n');
-		if (gh_guest_pa(fp - 0x120u + 8u, &pa) == 0) {
-			gh_dc_civac(pa);
-			regs[19] = *(volatile u64 *)pa;
-		}
-		break;
-	}
-	case 32: {			/* _make_new_key: before _wrap_key */
-		u64 fp = regs[29];
-		gh_uart_puts("MNKbefore ");
-		{
-			u64 pa;
-			if (gh_guest_pa(fp - 72u, &pa) == 0) {
-				gh_dc_civac(pa);
-				gh_uart_puthex(*(volatile u64 *)pa);
-			} else {
-				gh_uart_puts("notrans");
-			}
-		}
-		gh_uart_putc('\n');
-		regs[1] = fp - 0x120u + 0x10u;	/* add x1, sp, #0x10 */
-		break;
-	}
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
 			u64 signum = regs[1];
@@ -1220,17 +1174,6 @@ gh_xart_hvc(u32 op, u64 *regs)
 }
 
 /*
- * Put the physical GIC back to a clean state before another guest inherits
- * this core.  The two guests share one GIC; the one that ran last may have
- * left an interrupt enabled and pending (its timer PPI, its device SPI), and
- * the next guest would take it before installing its own handler.  Disable the
- * distributor and core 0's SGIs/PPIs and clear anything pending; the incoming
- * guest programmes the GIC itself.  (The redistributor address is the QEMU
- * `virt` shelf's; a real machine takes it from the machine description.)
- */
-#define GH_GICR0_BASE 0x080a0000ull
-
-/*
  * Diagnostic for the overcommit handover: XNU halts in a `wfe` loop after
  * taking a level-2 permission fault on a kernel VA.  Trap that WFE (HCR.TWE)
  * and ask the hardware MMU what it thinks of the faulting address: dump XNU's
@@ -1253,99 +1196,6 @@ static void gh_xnu_pte_diag(void)
 	gh_loghex("xnu sctlr  : ", sctlr);
 	gh_loghex("at s1e1w   : ", parw);
 	gh_loghex("at s1e1r   : ", parr);
-}
-
-/* Diagnostic: what did the outgoing guest leave enabled/pending, and what is
- * the CPU interface doing?  Used around the handover. */
-static void gh_gic_dump(const char *tag)
-{
-	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
-	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
-	u32 igrpen0 = 0, igrpen1 = 0, pmr = 0, ctlr = 0;
-
-	__asm__ volatile("mrs %0, icc_igrpen0_el1" : "=r"(igrpen0));
-	__asm__ volatile("mrs %0, icc_igrpen1_el1" : "=r"(igrpen1));
-	__asm__ volatile("mrs %0, icc_pmr_el1" : "=r"(pmr));
-	__asm__ volatile("mrs %0, icc_ctlr_el1" : "=r"(ctlr));
-	gh_uart_puts(tag);
-	gh_loghex(" gicr isen  ", gicr[0x100 / 4]);
-	gh_loghex(" gicr ispen ", gicr[0x200 / 4]);
-	gh_loghex(" gicd isen0 ", gicd[0x100 / 4]);
-	gh_loghex(" gicd isen1 ", gicd[0x104 / 4]);
-	gh_loghex(" gicd ispen0", gicd[0x200 / 4]);
-	gh_loghex(" icc grp   ", igrpen0 | (igrpen1 << 1));
-	gh_loghex(" icc pmr   ", pmr);
-	gh_loghex(" icc ctlr  ", ctlr);
-	{
-		u64 ctl = 0, cval = 0, vctl = 0, vcval = 0, kctl = 0;
-
-		__asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
-		__asm__ volatile("mrs %0, cntp_cval_el0" : "=r"(cval));
-		__asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(vctl));
-		__asm__ volatile("mrs %0, cntv_cval_el0" : "=r"(vcval));
-		__asm__ volatile("mrs %0, cntkctl_el1" : "=r"(kctl));
-		gh_loghex(" cntp ctl  ", ctl);
-		gh_loghex(" cntp cval ", cval);
-		gh_loghex(" cntv ctl  ", vctl);
-		gh_loghex(" cntv cval ", vcval);
-		gh_loghex(" cntkctl   ", kctl);
-	}
-	{
-		u64 a0 = 0, b0 = 0, a1 = 0, b1 = 0, g0 = 0;
-
-		__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(a0)); /* APIA */
-		__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(b0)); /* APIB */
-		__asm__ volatile("mrs %0, s3_0_c2_c2_0" : "=r"(a1)); /* APDA */
-		__asm__ volatile("mrs %0, s3_0_c2_c2_1" : "=r"(b1)); /* APDB */
-		__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(g0)); /* APGA */
-		gh_loghex(" pac apia  ", a0);
-		gh_loghex(" pac apib  ", b0);
-		gh_loghex(" pac apda  ", a1);
-		gh_loghex(" pac apdb  ", b1);
-		gh_loghex(" pac apga  ", g0);
-	}
-}
-
-static void gh_gic_quiesce(void)
-{
-	volatile u32 *gicd = (volatile u32 *)(u64)gh_gicd_base();
-	volatile u32 *gicr = (volatile u32 *)GH_GICR0_BASE;
-	u64 all = ~0ull;
-
-	/* Disarm both EL1 timers so a stale deadline can't fire into XNU. */
-	__asm__ volatile(
-	    "msr cntp_ctl_el0, xzr\n\tmsr cntp_cval_el0, xzr\n\t"
-	    "msr cntv_ctl_el0, xzr\n\tmsr cntv_cval_el0, xzr\n\tisb");
-	/*
-	 * Stop the PMU and clear its enables/overflows.  The service's Linux
-	 * may have left the performance monitors counting with the overflow
-	 * interrupt (PPI 23) enabled; XNU's early boot does not reset them, so
-	 * a stray PMU interrupt reaches its exception vectors.
-	 */
-	__asm__ volatile(
-	    "msr pmcr_el0, xzr\n\t"
-	    "msr pmcntenclr_el0, %0\n\t"
-	    "msr pmovsclr_el0, %0\n\t"
-	    "msr pmintenclr_el1, %0\n\t"
-	    "msr pmuserenr_el0, xzr\n\t"
-	    "isb" :: "r"(all) : "memory");
-
-	if (gicd) {
-		u32 i;
-
-		gicd[0x0000 / 4] = 0;		/* GICD_CTLR: disable */
-		/* Disable and clear every SPI (32 words = 1024 ids).  The
-		 * service's virtio-gpu interrupt is level-asserted and would
-		 * otherwise fire as soon as XNU enables the distributor. */
-		for (i = 0; i < 32; i++) {
-			gicd[(0x0180 / 4) + i] = 0xffffffffu; /* ICENABLERn */
-			gicd[(0x0280 / 4) + i] = 0xffffffffu; /* ICPENDRn */
-		}
-	}
-	gicr[0x0180 / 4] = 0xffffffffu;	/* GICR_ICENABLER0: SGI/PPI off */
-	gicr[0x0280 / 4] = 0xffffffffu;	/* GICR_ICPENDR0: clear pending */
-	gicr[0x0000 / 4] = 0;		/* GICR_CTLR */
-	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 /*
@@ -1388,8 +1238,6 @@ int gh_handover_to_xnu(void)
 		return 0;
 	gh_svc_up = 1;
 	gh_log("sched: service booted\n");
-	if (gh_xnu_first)
-		return 0;
 	/*
 	 * Restore XNU's console and purge the service's caches/TLB so XNU
 	 * starts cold.  The GIC is not quiesced: gh_vcpu_load(XNU) installs

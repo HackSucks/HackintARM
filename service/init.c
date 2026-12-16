@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 HackintARM contributors
 //
-// service/init.c - the co-located GPU service, first slice.
+// service/init.c - the co-located GPU service.
 //
 // This is the service as it runs on QEMU `virt`: PID 1, one static musl
 // binary, no shell and no init system.  It opens the target's display path
-// (virtio-gpu) through KMS and scans out a test pattern, which is the whole
-// point of this slice -- it proves the service can own scanout on a target the
-// way it will own the physical panel on real metal.  The Lantern transport and
-// the reims-vgpu backend attach to this same /init next.
+// (virtio-gpu) through KMS and scans out the frames reims-vgpu renders.  It
+// maps its RAM window and the Lantern mailbox through /dev/mem, consumes the
+// mailbox with the reims-vgpu backend, answers doorbells through the
+// paravirtual interrupt controller, and mirrors the guest's xART keystore
+// window to durable storage (/dev/vda).
 //
 // It talks to DRM with raw ioctls: there is no libdrm in the service image,
 // only the kernel's uapi headers.  Everything here is the minimum a KMS client

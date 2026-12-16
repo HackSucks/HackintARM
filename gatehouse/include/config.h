@@ -54,19 +54,16 @@ struct gh_config {
 	int cpus_set;
 	u32 cpus;
 
-	/* 1 = boot the co-located service beside XNU (docs/two-guest.md).  The
-	 * service needs one physical core above XNU's own, so QEMU must be
-	 * launched with one more vCPU than the device tree publishes. */
+	/* 1 = boot the co-located service beside XNU (docs/two-guest.md).
+	 * With overcommit=0 the service needs one physical core above XNU's
+	 * own, so QEMU must be launched with an extra vCPU; the default boot
+	 * harness uses overcommit=1 instead. */
 	int service;
 
 	/* 1 = the service is not a core: Gatehouse time-shares it with XNU on
 	 * core 0 (the vCPU scheduler).  QEMU then needs no extra vCPU, and the
 	 * service's device tree names cpu@0. */
 	int overcommit;
-
-	/* Bring-up only: with overcommit, run XNU first instead of the service
-	 * (isolates the context switch from the service's effect on the core). */
-	int xnu_first;
 };
 
 void gh_config_defaults(struct gh_config *c);

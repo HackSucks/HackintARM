@@ -76,7 +76,7 @@ test: tests/nvram_test tests/adt_test tests/pauth_test
 # honest, and it is what let the two trees drift (the gfx/AES/sealed nodes, the
 # GICv2m frame, the PCIe 64-bit window, the CPU count).
 ADT_CPUS ?= 6
-ADT_ARGS := --cpus $(ADT_CPUS) --lantern --gsrp syscfg
+ADT_ARGS := --cpus $(ADT_CPUS) --gsrp syscfg
 
 adt-diff: tests/adt_test
 	@mkdir -p build

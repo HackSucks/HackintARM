@@ -19,10 +19,12 @@ TARGETFLAGS := --target=aarch64-unknown-windows
 # u64 stores into one 16-byte store at an 8-byte offset.
 CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
            -fshort-wchar -mno-red-zone -mstrict-align -O2 -g -Wall -Wextra \
-           -Wno-unused-parameter -Iinclude -I../lantern/include \
+           -Werror -Wno-unused-parameter -Iinclude -I../lantern/include \
            -I../trestle/include -ffunction-sections -fdata-sections \
            -march=armv8-a+pauth
-ifdef LANTERN
+# Lantern's paravirtual GPU host transport is part of the default build.
+# LANTERN=0 leaves it out for diagnostics.
+ifneq ($(LANTERN),0)
 CFLAGS += -DGH_LANTERN_HOST_TRANSPORT=1
 endif
 

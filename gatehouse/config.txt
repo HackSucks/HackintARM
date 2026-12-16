@@ -43,3 +43,14 @@ serial=3
 # `debug=` flags in hex.  0x14e enables the early kernel print log (plus the
 # KDP bits); set 0 to silence it.
 debug=0x14e
+
+# Co-located lantern-service (docs/two-guest.md).  `service=1` boots the
+# mini-Linux service as a second EL1 guest beside XNU; boot_lantern.sh stages
+# its files and writes these keys into a per-boot copy, so the defaults here
+# stay off for an ESP without the service files.  With `overcommit=1` the
+# service shares XNU's core 0 instead of reserving a dedicated core (no extra
+# vCPU; the service device tree names cpu@0).  `svc-quantum` bounds a service
+# slice in milliseconds (0 = yield only at the service's own WFI).
+# service=0
+# overcommit=0
+# svc-quantum=2

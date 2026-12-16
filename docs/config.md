@@ -24,6 +24,9 @@ Unknown keys are ignored.
 | `boot-logo` | `0` | Ask for the Apple logo and progress bar by dropping `-noprogress`. See the note below. Aliases: `logo`, `boot_logo`. |
 | `serial` | `3` | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd, so only `3` allows a serial shell. |
 | `debug` | `0x14e` | `debug=` flags in hex. `0x14e` enables the early kernel print log plus the KDP bits; `0` silences it. |
+| `service` | `0` | `1` boots the co-located lantern-service as a second EL1 guest beside XNU (see [`two-guest.md`](two-guest.md)). `boot_lantern.sh` stages the service files and turns this on by default (`SVC=1`). |
+| `overcommit` | `0` | With `service=1`, `1` time-shares the service onto XNU's core 0 instead of reserving a dedicated core, so QEMU needs no extra vCPU and the service tree names `cpu@0`. `boot_lantern.sh` sets this by default (`OCC=1`). |
+| `svc-quantum` | `2` | Maximum service slice in milliseconds before Gatehouse hands the core back to XNU. `0` disables the service-only timer once XNU is up, so the service yields only at its own WFI. Alias: `svc_quantum`. |
 
 The template in [`gatehouse/config.txt`](../gatehouse/config.txt) documents each
 key inline.
@@ -43,8 +46,10 @@ mcopy -o -i build/esp.img config.txt ::/gatehouse/config.txt
 CONFIG=/path/to/config.txt CPUS=2 ./boot_lantern.sh
 ```
 
-It copies that file to `\gatehouse\config.txt` before starting QEMU. Without
-`CONFIG` the ESP keeps whatever config it already carries.
+It copies that file to `\gatehouse\config.txt` before starting QEMU. With the
+default `SVC=1`, it derives that copy from `CONFIG` (or the in-tree
+`gatehouse/config.txt`) and adds `service=1` and, with `OCC=1`, `overcommit=1`.
+With `SVC=0` and no `CONFIG`, the ESP keeps whatever config it already carries.
 
 The older one-line `\gatehouse\bootargs` file is still read (after
 `bootargs=`), so existing diagnostic workflows keep working.

@@ -47,12 +47,13 @@ guest, not just a kernel config:
    microseconds is fine for a doorbell-driven GPU service. (KVM clears the trap
    when only one task is runnable; we can adopt that later if idle wakeups
    matter.)
-2. **A tiny vCPU scheduler.** It maps N vCPUs onto P cores, preempts an XNU
-   vCPU when a doorbell fires, and runs the Linux vCPU at high priority only
-   while it is runnable. Here it is Gatehouse's overcommit mode: the service is
-   one guest (only one core runs it at a time), and a core is lent to it at a
-   Lantern doorbell, an idle WFI, or a `GH_SVC_HVC` from the `Stevedore` kext
-   (below), and taken back the moment the service parks.
+2. **A tiny vCPU scheduler.** It maps N vCPUs onto P cores, switches to the
+   Linux vCPU at a doorbell trap, and runs it only while it is runnable. Here
+   it is Gatehouse's overcommit mode: the service is one guest (only one core
+   runs it at a time), and a core is lent to it at a Lantern doorbell, an idle
+   WFI, or a `GH_SVC_HVC` from the `Stevedore` kext (below), and taken back
+   the moment the service parks, its slice timer expires, or an XNU interrupt
+   arrives.
 3. **Stolen-time discipline.** XNU cannot see stolen time; a core just freezes
    briefly. If the Linux vCPU preempts XNU while it holds a spinlock, the other
    cores spin waiting. Cap each Linux slice tightly, prefer an idle core, and
@@ -72,7 +73,7 @@ ran and whether the service parked, so it sleeps instead of spinning.
 
 The service itself has a development shelf that needs no real hardware:
 `service/` boots a mini Linux on QEMU `virt` (target `targets/qemu-virt`) whose
-static musl `/init` owns KMS scanout through virtio-gpu, with no Lantern host
+musl `/init` owns KMS scanout through virtio-gpu, with no Lantern host
 and no Apple guest. See `service/README.md`.
 
 ## Two memory pools

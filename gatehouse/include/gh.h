@@ -212,17 +212,8 @@ void gh_psci_bringup_secondaries(void);
 #define GH_SVC_DTB_OFF          0x00800000ull   /* 8 MiB into the window */
 #define GH_SVC_INITRD_OFF       0x01000000ull   /* 16 MiB into the window */
 
-extern u32 gh_svc_core;         /* first physical core the service runs on */
-extern u32 gh_svc_cores;        /* service vCPUs (1 for the first slice) */
-/*
- * Diagnostic pin for the overcommit scheduler: when >= 0, only that core may
- * lend itself to the service (every other core re-executes its trapped access
- * and retries).  -1 leaves the service free to migrate to any core.  Not part
- * of the design -- the service is meant to run on any core -- but it isolates
- * "the EL1 context does not survive a save/restore" from "it does not survive
- * a change of core".
- */
-extern int gh_svc_pin_core;
+extern u32 gh_svc_core;         /* physical core in the non-overcommit path */
+extern u32 gh_svc_cores;        /* service vCPUs (0 under overcommit) */
 /*
  * The lent-service CNTHP budget, in milliseconds.  0 means the service is
  * never time-sliced once XNU is up: it is only switched out at its own WFI
@@ -335,7 +326,6 @@ extern struct gh_vcpu_ctx *gh_switch_next[GH_MAX_CPUS];
 extern int gh_overcommit;
 extern int gh_xnu_booted;
 extern int gh_svc_ready;
-extern int gh_xnu_first;	/* bring-up: overcommit boots XNU, not the service */
 
 void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack);
 void gh_sched_start(void) __attribute__((noreturn));
@@ -346,11 +336,6 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *frame);
 int  gh_sched_guest(void);		/* guest running on this core */
 int  gh_sched_service_owner(void);	/* core running the service, or -1 */
 u64  gh_gicr_self(void);		/* this core's redistributor frame */
-/* el2.S: the boundary of the guest's bounded slice -- enters/leaves the state
- * where the EL2 physical timer preempts the service, and the EL2 IRQ body. */
-void gh_sched_quantum_enter(void);
-void gh_sched_quantum_leave(void);
-void gh_quantum_rearm(void);
 /* The Stevedore HVC: lend this core to the service at a known kernel point.
  * Returns the PC to resume XNU at. */
 u64  gh_svc_hvc(u32 imm, u64 elr, u64 *regs);
@@ -382,12 +367,7 @@ void gh_pv_lend_leave(void);
 void gh_pv_forget_config(void);
 void gh_sched_inject_pending(void);
 int  gh_handover_to_xnu(void);
-extern int gh_quantum_ms;
 extern int gh_idle_lend;
-extern int gh_virtual_gic;
-extern int gh_swap_icc;
-extern int gh_swap_gicr;
-extern int gh_switch_flush;
 /* Has the service finished booting?  True once it has run long enough that a
  * WFI means "idle" rather than "mid-boot".  (Slice B replaces this with the
  * mailbox handshake.) */

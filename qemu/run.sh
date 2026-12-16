@@ -118,10 +118,13 @@ KEEXTRA=()
 if [[ "${TREE:-0}" == "1" ]]; then
   KEEXTRA+=(TRESTLE_TREE=1)
 fi
+# Lantern is built into the default image.  LANTERN=0 omits its ADT nodes,
+# traps and host transport for diagnostics.
+LANTERN="${LANTERN:-1}"
 echo "== building gatehouse =="
 make -C "$GH" clean >/dev/null
-if [[ "${LANTERN:-0}" == "1" ]]; then
-  make -C "$GH" ${STALL:+STALL=$STALL} LANTERN=1 "${KEEXTRA[@]}" >/dev/null
+if [[ "$LANTERN" == "0" ]]; then
+  make -C "$GH" ${STALL:+STALL=$STALL} LANTERN=0 "${KEEXTRA[@]}" >/dev/null
 else
   make -C "$GH" ${STALL:+STALL=$STALL} "${KEEXTRA[@]}" >/dev/null
 fi
@@ -133,13 +136,15 @@ if [[ ! -f "$KERNEL" ]]; then
 fi
 
 echo "== building device tree =="
-LANTERN_ARG=""
-if [[ "${LANTERN:-0}" == "1" ]]; then
+ADT_ARGS=(--cpus "$CPUS")
+if [[ "$LANTERN" == "0" ]]; then
+  ADT_ARGS+=(--no-lantern)
+else
   # LANTERN_GSRP selects the gpu-sysmem-reserve-percent form the gfx node
   # carries: syscfg (authentic unresolved string, default), omit, or a number.
-  LANTERN_ARG="--lantern --gsrp ${LANTERN_GSRP:-syscfg}"
+  ADT_ARGS+=(--gsrp "${LANTERN_GSRP:-syscfg}")
 fi
-python3 "$GH/dt/build_adt.py" -o "$ROOT/build/gatehouse.adt" --cpus "$CPUS" $LANTERN_ARG
+python3 "$GH/dt/build_adt.py" -o "$ROOT/build/gatehouse.adt" "${ADT_ARGS[@]}"
 
 echo "== staging ESP =="
 rm -rf "$ESP"
@@ -224,7 +229,7 @@ MACHINE="virt,gic-version=3,highmem-ecam=off"
 LANTERN_ARGS=()
 RAMFILE=""
 HOSTPID=""
-if [[ "${LANTERN:-0}" == "1" ]]; then
+if [[ "$LANTERN" != "0" ]]; then
   # The RAM file has to be on a filesystem that supports a writable MAP_SHARED
   # mapping; NTFS/FUSE (this workspace's /mnt/newvol) refuses one, so the
   # default is tmpfs.  Point LANTERN_RAMFILE at a real disk to keep a capture.

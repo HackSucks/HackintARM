@@ -6,9 +6,10 @@ order = 40
 needs = build
 
 [doc]
-QEMU boots build/esp.img through EDK2 into Gatehouse and starts the Lantern host
-on this session's display. The first login under TCG is slow (tens of minutes);
-a spinner or black frame is not a hang.
+QEMU boots build/esp.img through EDK2 into Gatehouse with the co-located
+lantern-service owning the GPU and scanout; set HOST=1 to start the standalone
+Lantern host on this session's display instead. The first login under TCG is
+slow (tens of minutes); a spinner or black frame is not a hang.
 
 Bare metal does not have an automated launcher yet: write the image to the
 device in step 3, then power the board.
@@ -46,7 +47,7 @@ interactive = yes
 run:
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
     ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
-      TB_SIZE=2048 INPUT=usb LNT_MODE=1280x720 ./boot_lantern.sh
+      TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 
 [step bare]
 title = Bare metal hand-off
