@@ -477,9 +477,11 @@ void gh_vcpu_switch(u64 *frame)
 	vcpu_save(cur, frame);
 	/*
 	 * An HVC-initiated lend must resume XNU just after the HVC, not at it,
-	 * or the kext thread would re-run the HVC from the top.  And when the
-	 * lend ends, hand the caller a status: bit 0 ran, bit 1 the service
-	 * parked (idle), so the thread can sleep instead of spinning.
+	 * or the kext thread would re-run the HVC from the top.  gh_hvc_ret is
+	 * ELR_EL2 unchanged: for an HVC the preferred return address is
+	 * already the next instruction.  And when the lend ends, hand the
+	 * caller a status: bit 0 ran, bit 1 the service parked (idle), so the
+	 * thread can sleep instead of spinning.
 	 */
 	if (cur_idx == GH_VC_XNU && gh_hvc_ret[core]) {
 		cur->elr = gh_hvc_ret[core];
@@ -529,17 +531,26 @@ u64 gh_svc_hvc(u32 imm, u64 elr, u64 *regs)
 
 	(void)imm;
 	regs[0] = 0;
+	/*
+	 * ELR_EL2 is the preferred return address, which for an HVC is already
+	 * the instruction after it (lib.c's other HVC paths return it
+	 * unchanged).  Returning elr resumes there; elr + 4 would skip one
+	 * instruction.  The Stevedore loop's very next instruction is the
+	 * `and x8, x0, #3` sleep test, so the +4 this used to do dropped the
+	 * operand its branch relies on.
+	 */
 	if (!gh_overcommit || !gh_xnu_booted || !gh_svc_ready)
-		return elr + 4;
+		return elr;
 	if (gh_vc_cur[core] != GH_VC_XNU)
-		return elr + 4;
+		return elr;
 	if (!__atomic_compare_exchange_n(&gh_svc_owner, &expect, (int)core,
 	    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-		return elr + 4;		/* another core runs the service */
+		return elr;		/* another core runs the service */
 	gh_hvc_owner[core] = 1;
 	gh_hvc_lend[core] = 1;
 	gh_hvc_parked[core] = 0;
-	gh_hvc_ret[core] = elr + 4;
+	/* Likewise the saved resume PC: elr is the instruction after the HVC. */
+	gh_hvc_ret[core] = elr;
 	regs[0] = 1;
 	gh_switch_next[core] = &gh_vc_svc;
 	return elr;
