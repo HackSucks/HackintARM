@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Merge windows open three times a month and close two days later
+# (docs/branches.md).  During a window maintainers merge ready pull requests
+# into `experimental`; the window is marked with an issue and a label, and this
+# workflow does not merge anything by itself.
+name: Merge window
+
+on:
+  schedule:
+    # 09:00 UTC on the 1st, 11th and 21st: open.
+    - cron: "0 9 1,11,21 * *"
+    # 09:00 UTC two days later: close.
+    - cron: "0 9 3,13,23 * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Open or close the window now
+        type: choice
+        options: [open, close]
+        default: open
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  window:
+    name: Merge window
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Open or close
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          MODE: ${{ github.event.inputs.mode }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ -n "${MODE:-}" ]; then
+            mode="$MODE"
+          elif [ "$SCHEDULE" = "0 9 1,11,21 * *" ]; then
+            mode=open
+          else
+            mode=close
+          fi
+          ci/merge-window.sh "$mode"

@@ -21,6 +21,10 @@ TARGET     ?= qemu-virt
 OUT        ?= $(BUILD)/out/$(TARGET)
 # Lantern's reims-vgpu fork, cross-built for the target (lantern/build-reims-aarch64.sh).
 REIMS      ?= $(BUILD)/reims-aarch64
+# Include the target's Vulkan ICD in the initramfs.  For qemu-virt this is the
+# dev-only lavapipe closure (service/fetch-lavapipe.sh); LAVAPIPE=0 builds the
+# shipping shape the size gate measures.
+LAVAPIPE   ?= 1
 
 CROSS      ?= aarch64-linux-gnu-
 TRIPLE     ?= aarch64-linux-musl
@@ -109,7 +113,10 @@ $(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a $(OUT)/sdl_stu
 $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	rm -rf $(OUT)/rootfs
 	mkdir -p $(OUT)/rootfs/dev $(OUT)/rootfs/proc $(OUT)/rootfs/sys
-	cp $(OUT)/init $(OUT)/rootfs/init
+	# Stage a stripped copy: the service is a firmware-class init that never
+	# reads its own symbols, and the unstripped $(OUT)/init stays for a fault
+	# that wants a stack trace (tools/parse_stackshot.py).
+	$(CROSS)strip --strip-all -o $(OUT)/rootfs/init $(OUT)/init
 	# The guest's persisted keystore blob (produced by a host-mode boot into
 	# build/xart.state): the service seeds the xART window with it so the
 	# root volume can unlock without a host.
@@ -117,8 +124,11 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	  cp "$(BUILD)/xart.state" "$(OUT)/rootfs/xart.state"; \
 	fi
 	# The musl loader + the Vulkan loader/ICD the reims backend dlopens (the
-	# lavapipe closure for qemu-virt, from service/fetch-lavapipe.sh).
-	if [ -d "$(BUILD)/lavapipe-root" ]; then \
+	# lavapipe closure for qemu-virt, from service/fetch-lavapipe.sh).  That
+	# closure is dev-only and ~90 MiB, far past the service's own budget, so
+	# the shipping size gate measures an image built with LAVAPIPE=0
+	# (ci/test.sh) while the bootable shelf image keeps the default.
+	if [ "$(LAVAPIPE)" = 1 ] && [ -d "$(BUILD)/lavapipe-root" ]; then \
 	  cp -a $(BUILD)/lavapipe-root/lib $(OUT)/rootfs/ ; \
 	  mkdir -p $(OUT)/rootfs/usr ; \
 	  cp -a $(BUILD)/lavapipe-root/usr/lib $(OUT)/rootfs/usr/ ; \

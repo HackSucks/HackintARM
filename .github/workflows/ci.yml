@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The branch ladder (docs/branches.md):
+#
+#   pull request ──▶ experimental ──compile──▶ testing ──works──▶ main
+#
+# A push to `experimental` that compiles is fast-forwarded to `testing`; a
+# push to `testing` that also passes the works gate is fast-forwarded to
+# `main`.  Promotion is done with the job's own token, so it deliberately
+# re-dispatches CI on the target branch (a push made with GITHUB_TOKEN does
+# not start a run by itself).  Set a `PROMOTE_TOKEN` secret with `repo` scope
+# if you would rather the push started the run directly.
+name: CI
+
+on:
+  push:
+    branches: [experimental, testing, main]
+  pull_request:
+    branches: [experimental, testing, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compile:
+    name: Compile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm make python3 cpio gzip xz-utils \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: aarch64-unknown-linux-musl
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: third_party/reims-vgpu
+          cache-on-failure: true
+
+      - name: Service build inputs cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/service/musl-aarch64
+            build/service/reims-aarch64
+          key: service-toolchain-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'lantern/build-reims-aarch64.sh', 'third_party/reims-vgpu/Cargo.lock', 'service/patches/*.patch') }}
+
+      - name: Compile gate
+        run: ci/build.sh
+
+  test:
+    name: Test
+    needs: compile
+    # Pull requests and manual runs always get the works gate; branch pushes
+    # get it on `testing` (before main) and on `main` (to catch drift).
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/testing' ||
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm make python3 cpio gzip xz-utils \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: aarch64-unknown-linux-musl
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: third_party/reims-vgpu
+          cache-on-failure: true
+
+      - name: Service build inputs cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/service/musl-aarch64
+            build/service/reims-aarch64
+          key: service-toolchain-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'lantern/build-reims-aarch64.sh', 'third_party/reims-vgpu/Cargo.lock', 'service/patches/*.patch') }}
+
+      - name: Linux tree cache
+        uses: actions/cache@v4
+        with:
+          path: build/service/linux-6.18.67
+          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'targets/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
+
+      - name: Works gate
+        run: ci/test.sh
+
+  boot:
+    name: Boot (self-hosted)
+    needs: test
+    # Optional: set the LANTERN_BOOT repository variable to "true" on a runner
+    # labelled `lantern` that has build/esp.img and the Apple root image.  The
+    # root image is not distributable, so this cannot run on hosted runners.
+    if: >-
+      vars.LANTERN_BOOT == 'true' &&
+      (github.ref == 'refs/heads/testing' || github.ref == 'refs/heads/main') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, lantern]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Boot and check the display path
+        env:
+          ROOTIMG: ${{ vars.LANTERN_ROOTIMG }}
+          ROOTFMT: ${{ vars.LANTERN_ROOTFMT || 'qcow2' }}
+          CPUS: "4"
+          TIMEOUT: "1800"
+        run: ci/boot-check.sh
+
+  promote-testing:
+    name: Promote experimental → testing
+    needs: compile
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/experimental'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fast-forward testing
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          ci/promote.sh experimental testing
+          # A GITHUB_TOKEN push does not start a workflow run; ask for one so
+          # `testing` builds and the next promotion can happen.
+          gh workflow run ci.yml --ref testing
+
+  promote-main:
+    name: Promote testing → main
+    needs: [compile, test, boot]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/testing' &&
+      needs.compile.result == 'success' &&
+      needs.test.result == 'success' &&
+      (needs.boot.result == 'success' || needs.boot.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fast-forward main
+        run: ci/promote.sh testing main

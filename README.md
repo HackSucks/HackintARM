@@ -329,9 +329,10 @@ targets/          lantern-service per-target Kconfig, Mesa and budget files
 kexts/            Gatehouse-time kext injection and TrestleSEP
 tools/mkcombined/ image assembly; firmlink-flag repair; inspectflags/inspectvol
 tools/quiet-oobe/ TCG-only hang/Spotlight toggles
-ci/               size-gate checks
+ci/               gates (build/test/boot) and size-gate checks
 qemu/             run.sh and GDB helpers
 docs/             bring-up, Lantern, two-guest, bare metal, IPSW and configuration docs
+docs/branches.md  the branch ladder, gates and merge windows
 docs/branding/    logo, lockups, icons, boot art and their usage rules
 kernel/           extracted Apple images (not in git)
 ```
@@ -347,6 +348,7 @@ kernel/           extracted Apple images (not in git)
 - [`docs/baremetal.md`](docs/baremetal.md) — hardware floor, PAC, AIC and the bare-metal plan
 - [`docs/config.md`](docs/config.md) — `\gatehouse\config.txt`
 - [`docs/ipsw.md`](docs/ipsw.md) — restore image extraction
+- [`docs/branches.md`](docs/branches.md) — branch ladder, CI gates and merge windows
 - [`trestle/docs/design.md`](trestle/docs/design.md) — Trestle device models
 - [`LICENSING.md`](LICENSING.md) — mixed-licence policy
 
@@ -360,9 +362,12 @@ Issues and pull requests are welcome. Two rules keep the tree usable:
   QEMU-only registers, no host-only assumptions. If a change is a shelf-only shortcut, say so in
   the patch and in the docs.
 
-Build checks before sending a change: `make -C gatehouse` (and no new warnings),
-`make -C service kernel && make -C service`, and a QEMU boot with a `TAG=` so the serial log
-exists. For image-side changes, `DRY=1 ./mkimage.sh` first.
+Build checks before sending a change: `ci/build.sh` (and no new warnings) and,
+once it passes, `ci/test.sh`; add a QEMU boot with a `TAG=` so the serial log
+exists. For image-side changes, `DRY=1 ./mkimage.sh` first. Pull requests land
+on `experimental` during a merge window; CI promotes a green `experimental` to
+`testing` and a green `testing` to `main`. See
+[`docs/branches.md`](docs/branches.md) for the ladder and the gates.
 
 ## License
 

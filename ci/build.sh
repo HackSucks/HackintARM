@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# ci/build.sh - the *compile* gate.
+#
+# Everything a change must build to leave `experimental` for `testing`
+# (docs/branches.md): the Python and shell trees parse, Trestle and Gatehouse
+# compile for their freestanding targets, and Lantern's reims-vgpu fork
+# cross-builds for the service's aarch64-musl target.  No guest is booted here:
+# that is ci/test.sh, which needs the artifacts this leaves behind.
+#
+# Requirements on the host: clang, lld, llvm-ar/llvm-objcopy, GNU make,
+# python3, the `aarch64-linux-gnu-` cross toolchain, rustup and a C compiler
+# for musl.  On Debian/Ubuntu:
+#
+#   apt-get install clang lld llvm make python3 gcc-aarch64-linux-gnu
+#
+# Runs the same way locally and in CI; the workflow is a thin wrapper.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+JOBS="${JOBS:-$(nproc)}"
+
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+
+step "python parses"
+python3 -m compileall -q ci gatehouse/dt tools targets
+
+step "shell parses"
+while IFS= read -r f; do
+	bash -n "$f"
+done < <(git ls-files '*.sh' buildnrun)
+
+step "Trestle (aarch64-none-elf, and the COFF Gatehouse links)"
+make -C trestle -j"$JOBS"
+make -C trestle coff -j"$JOBS"
+
+step "Gatehouse (a freestanding PE32+ UEFI application)"
+make -C gatehouse -j"$JOBS"
+
+step "Lantern's reims-vgpu fork (aarch64-musl, what the service links)"
+# The cross-build needs the musl sysroot the service also uses; fetch-deps.sh
+# builds it (and the Linux tree the service kernel is built from).
+if [ ! -f build/service/musl-aarch64/lib/libc.a ]; then
+	echo "  fetching service build inputs (Linux + musl)"
+	service/fetch-deps.sh
+fi
+HDR="$ROOT/third_party/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h" \
+	./lantern/build-reims-aarch64.sh
+
+printf '\n\033[1;32mcompile gate: OK\033[0m\n'
