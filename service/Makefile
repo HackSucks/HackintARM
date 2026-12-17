@@ -131,10 +131,10 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	if [ -s "$(BUILD)/xart.state" ]; then \
 	  cp "$(BUILD)/xart.state" "$(OUT)/rootfs/xart.state"; \
 	fi
-	# The musl loader + the Vulkan loader/ICD the reims backend dlopens (the
-	# lavapipe closure for qemu-virt, from service/fetch-lavapipe.sh).  That
-	# closure is dev-only and ~90 MiB, far past the service's own budget, so
-	# the shipping size gate measures an image built with LAVAPIPE=0
+	# The Vulkan loader/ICD the reims backend dlopens (the lavapipe closure
+	# for qemu-virt, from service/fetch-lavapipe.sh).  That closure is
+	# dev-only and ~90 MiB, far past the service's own budget, so the
+	# shipping size gate measures an image built with LAVAPIPE=0
 	# (ci/test.sh) while the bootable shelf image keeps the default.
 	if [ "$(LAVAPIPE)" = 1 ] && [ -d "$(BUILD)/lavapipe-root" ]; then \
 	  cp -a $(BUILD)/lavapipe-root/lib $(OUT)/rootfs/ ; \
@@ -142,6 +142,14 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	  cp -a $(BUILD)/lavapipe-root/usr/lib $(OUT)/rootfs/usr/ ; \
 	  cp -a $(BUILD)/lavapipe-root/usr/share $(OUT)/rootfs/usr/ ; \
 	fi
+	# musl's dynamic loader.  /init is dynamically linked and names
+	# /lib/ld-musl-aarch64.so.1, so the image must carry it even on a target
+	# with no dev ICD to bring one in; musl installs the loader as libc.so
+	# and resolves the binary's NEEDED libc.so from itself.  Staged last so
+	# it is the sysroot's loader (the one /init was linked against) even
+	# when the lavapipe closure also ships a musl under that name.
+	mkdir -p $(OUT)/rootfs/lib
+	cp -a $(SYSROOT)/lib/libc.so $(OUT)/rootfs/lib/ld-musl-aarch64.so.1
 	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -1 \
 	    > ../initramfs.cpio.gz
 
