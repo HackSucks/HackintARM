@@ -135,6 +135,19 @@ void gh_stage2_init(void);
 /* One core's redistributor frame.  Core 0's is trapped to Trestle so a guest's
  * GIC init cannot disable the EL2 preempt PPI. */
 /* GH_GICR_SIZE comes from gh_machine.h. */
+/*
+ * The per-CPU SGI/PPI registers.  On a GICv3 they are SGI_base inside the
+ * core's redistributor; on a GICv2 they are the banked words in the
+ * distributor itself, so the base is GICD and the redistributor's 64 KiB
+ * SGI_base offset is absent.  Device code uses these instead of naming either.
+ */
+#if GH_GIC_VERSION >= 3
+#define GH_PPI_BASE()  gh_gicr_self()
+#define GH_PPI_OFF(x)  ((u64)(x) + 0x10000ull)
+#else
+#define GH_PPI_BASE()  ((u64)GH_GICD_BASE)
+#define GH_PPI_OFF(x)  ((u64)(x))
+#endif
 /* The EL2 physical timer's PPI (QEMU virt), the overcommit preempt source. */
 #define GH_CNTHP_PPI            26u
 
@@ -366,6 +379,7 @@ void gh_pv_phys_enable(u32 intid, int on);
 void gh_pv_post(u32 intid);
 void gh_pv_silence(u32 intid);
 void gh_pv_lend_enter(void);
+void gh_svc_gic_open(void);
 void gh_pv_lend_leave(void);
 void gh_pv_forget_config(void);
 void gh_sched_inject_pending(void);

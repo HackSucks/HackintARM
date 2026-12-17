@@ -1454,7 +1454,11 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 *   ICC_SGI1R_EL1  = S3_0_C12_C11_5
 		 *   ICC_ASGI1R_EL1 = S3_0_C12_C11_6
 		 *   ICC_SGI0R_EL1  = S3_0_C12_C11_7
+		 *
+		 * These are GICv3 system registers, UNDEFINED on a GICv2, where
+		 * an SGI is a GICD_SGIR write instead and never traps to EL2.
 		 */
+#if GH_GIC_VERSION >= 3
 		if (op0 == 3u && op1 == 0u && crn == 12u && crm == 11u &&
 		    !is_read && op2 >= 5u) {
 			u64 v = (rt == 31u) ? 0 : regs[rt];
@@ -1468,6 +1472,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			__asm__ volatile("isb");
 			return elr + 4;
 		}
+#endif
 	}
 
 	if (ec == ESR_EC_DABT_LOW) {

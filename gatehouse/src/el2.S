@@ -805,13 +805,10 @@ gh_service_park:				/* x0 = core index */
 	 * raises HCR_EL2.VI, and the service's emulated distributor window (its
 	 * "GIC") is how it acknowledges.  The service has no real GIC driver.
 	 */
-	mov	x4, #0xff
-	msr	s3_0_c4_c6_0, x4		/* ICC_PMR_EL1 */
-	mov	x4, #1
-	msr	s3_0_c12_c12_6, x4		/* ICC_IGRPEN0_EL1 */
-	msr	s3_0_c12_c12_7, x4		/* ICC_IGRPEN1_EL1 */
-	dsb	sy
-	isb
+	/* Open the physical CPU interface for the service: PMR and both
+	 * groups.  The register writes differ between GICv3 (ICC_* sysregs)
+	 * and GICv2 (banked GICC), so that lives in a C helper. */
+	bl	gh_svc_gic_open
 	bl	gh_pv_lend_enter
 
 	/* Linux arm64 boot protocol: x0 = device tree, x1..x3 = 0, MMU and

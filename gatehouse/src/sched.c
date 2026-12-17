@@ -57,10 +57,21 @@ static int gh_hvc_parked[GH_MAX_CPUS];
  * the service gets its own, whichever core it happens to run on. */
 #define GH_SVC_VMID 1ull
 
+#if GH_GIC_VERSION >= 3
 u64 gh_gicr_self(void)
 {
 	return GH_GICR0_BASE + (u64)gh_core_index() * GH_GICR_SIZE;
 }
+#else
+/*
+ * A GICv2 has no redistributor: the per-CPU SGI/PPI registers are banked in
+ * the distributor, so this returns GICD (GH_PPI_OFF then adds no SGI_base).
+ */
+u64 gh_gicr_self(void)
+{
+	return (u64)GH_GICD_BASE;
+}
+#endif
 
 int gh_sched_guest(void)
 {
@@ -92,7 +103,9 @@ extern void gh_fp_ctx_to_frame(u64 *frame, const u64 *ctx_v);
  * these registers are UNDEFINED, so their access is guarded (the same guard
  * the service's HCRX_EL2 setup uses). */
 static int gh_have_tcr2;
+#if GH_GIC_VERSION >= 3
 static int gh_lr_count = 16;		/* implemented ICH_LR<n> registers */
+#endif
 
 static inline u64 rd_pir_el1(void)
 { u64 v; __asm__ volatile("mrs %0, s3_0_c10_c2_3" : "=r"(v)); return v; }
@@ -154,8 +167,8 @@ static void cntp_disarm(void);
 int gh_svc_quantum_ms = GH_SVC_QUANTUM_MS;
 static void svc_timer_arm(void)
 {
-	volatile u8 *rg = (volatile u8 *)gh_gicr_self();
-	volatile u32 *g32 = (volatile u32 *)gh_gicr_self();
+	volatile u8 *rg = (volatile u8 *)GH_PPI_BASE();
+	volatile u32 *g32 = (volatile u32 *)GH_PPI_BASE();
 	u32 ms = gh_xnu_booted ? (u32)gh_svc_quantum_ms : GH_SVC_QUANTUM_MS;
 
 	/*
@@ -165,9 +178,9 @@ static void svc_timer_arm(void)
 	 */
 	if (!ms)
 		return;
-	rg[0x10400 + GH_CNTHP_PPI] = 0x20;
-	g32[0x10080 / 4] |= (1u << GH_CNTHP_PPI);
-	g32[0x10100 / 4] = (1u << GH_CNTHP_PPI);
+	rg[GH_PPI_OFF(0x400) + GH_CNTHP_PPI] = 0x20;
+	g32[GH_PPI_OFF(0x080) / 4] |= (1u << GH_CNTHP_PPI);
+	g32[GH_PPI_OFF(0x100) / 4] = (1u << GH_CNTHP_PPI);
 	cntp_arm(ms);
 }
 
@@ -176,16 +189,30 @@ static u64 gh_rd_cntpct(void);
 
 static void icc_save(struct gh_vcpu_ctx *c)
 {
+#if GH_GIC_VERSION >= 3
 	SAVE(icc_sre, "s3_0_c12_c12_5");
 	SAVE(icc_pmr, "s3_0_c4_c6_0");
 	SAVE(icc_bpr1, "s3_0_c12_c12_3");
 	SAVE(icc_igrpen0, "s3_0_c12_c12_6");
 	SAVE(icc_igrpen1, "s3_0_c12_c12_7");
 	SAVE(icc_ctlr, "s3_0_c12_c12_4");
+#else
+	/*
+	 * GICv2's CPU interface is the banked, memory-mapped GICC.  CTLR, PMR
+	 * and BPR are the state a guest owns; pending/active priorities are
+	 * live in the distributor and are not rewritten (same rule as v3).
+	 */
+	volatile u32 *g = (volatile u32 *)(u64)GH_GICC_BASE;
+
+	c->icc_ctlr = g[0x0000 / 4];
+	c->icc_pmr = g[0x0004 / 4];
+	c->icc_bpr1 = g[0x0008 / 4];
+#endif
 }
 
 static void icc_load(struct gh_vcpu_ctx *c)
 {
+#if GH_GIC_VERSION >= 3
 	LOAD(icc_sre, "s3_0_c12_c12_5");
 	LOAD(icc_pmr, "s3_0_c4_c6_0");
 	LOAD(icc_bpr1, "s3_0_c12_c12_3");
@@ -193,6 +220,14 @@ static void icc_load(struct gh_vcpu_ctx *c)
 	LOAD(icc_igrpen0, "s3_0_c12_c12_6");
 	LOAD(icc_igrpen1, "s3_0_c12_c12_7");
 	__asm__ volatile("isb");
+#else
+	volatile u32 *g = (volatile u32 *)(u64)GH_GICC_BASE;
+
+	g[0x0004 / 4] = (u32)c->icc_pmr;
+	g[0x0008 / 4] = (u32)c->icc_bpr1;
+	g[0x0000 / 4] = (u32)c->icc_ctlr;
+	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+#endif
 }
 
 /* This core's redistributor (SGIs/PPIs).  It is per-core, so swapping it
@@ -200,42 +235,52 @@ static void icc_load(struct gh_vcpu_ctx *c)
  * hardware state and are never rewritten. */
 static void gicr_save(struct gh_vcpu_ctx *c)
 {
-	volatile u32 *g = (volatile u32 *)gh_gicr_self();
+	volatile u32 *g = (volatile u32 *)GH_PPI_BASE();
 	int i;
 
-	c->gicr_ctlr = g[0x0000 / 4];
-	c->gicr_igroupr0 = g[0x10080 / 4];
-	c->gicr_isen0 = g[0x10100 / 4];
+	c->gicr_ctlr = g[GH_PPI_OFF(0x0000) / 4];
+	c->gicr_igroupr0 = g[GH_PPI_OFF(0x080) / 4];
+	c->gicr_isen0 = g[GH_PPI_OFF(0x100) / 4];
 	for (i = 0; i < 8; i++)
-		c->gicr_ipri[i] = g[(0x10400 + 4 * i) / 4];
-	c->gicr_icfgr[0] = g[0x10c00 / 4];
-	c->gicr_icfgr[1] = g[0x10c04 / 4];
+		c->gicr_ipri[i] = g[(GH_PPI_OFF(0x400) + 4 * i) / 4];
+	c->gicr_icfgr[0] = g[GH_PPI_OFF(0xc00) / 4];
+	c->gicr_icfgr[1] = g[GH_PPI_OFF(0xc04) / 4];
 }
 
 static void gicr_load(struct gh_vcpu_ctx *c)
 {
-	volatile u32 *g = (volatile u32 *)gh_gicr_self();
+	volatile u32 *g = (volatile u32 *)GH_PPI_BASE();
 	int i;
 
-	g[0x10080 / 4] = (u32)c->gicr_igroupr0;
+	g[GH_PPI_OFF(0x080) / 4] = (u32)c->gicr_igroupr0;
 	for (i = 0; i < 8; i++)
-		g[(0x10400 + 4 * i) / 4] = (u32)c->gicr_ipri[i];
-	g[0x10c00 / 4] = (u32)c->gicr_icfgr[0];
-	g[0x10c04 / 4] = (u32)c->gicr_icfgr[1];
-	g[0x10100 / 4] = (u32)c->gicr_isen0;
-	g[0x10180 / 4] = ~(u32)c->gicr_isen0;
+		g[(GH_PPI_OFF(0x400) + 4 * i) / 4] = (u32)c->gicr_ipri[i];
+	g[GH_PPI_OFF(0xc00) / 4] = (u32)c->gicr_icfgr[0];
+	g[GH_PPI_OFF(0xc04) / 4] = (u32)c->gicr_icfgr[1];
+	g[GH_PPI_OFF(0x100) / 4] = (u32)c->gicr_isen0;
+	g[GH_PPI_OFF(0x180) / 4] = ~(u32)c->gicr_isen0;
 	__asm__ volatile("dsb sy" ::: "memory");
-	g[0x0000 / 4] = (u32)c->gicr_ctlr;
+	g[GH_PPI_OFF(0x0000) / 4] = (u32)c->gicr_ctlr;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void ich_save(struct gh_vcpu_ctx *c)
 {
+#if GH_GIC_VERSION >= 3
 	int i;
 
 	c->ich_vmcr = ich_get_vmcr();
 	for (i = 0; i < gh_lr_count; i++)
 		c->ich_lr[i] = ich_get_lr(i);
+#else
+	/*
+	 * GICv2's virtual CPU interface is the memory-mapped GICH/GICV pair,
+	 * but the service uses the paravirtual controller (HCR_EL2.VI plus
+	 * pvirq's bitmap), not list registers, so there is no virtual-
+	 * interface state to save.  Its GICC state was saved by icc_save().
+	 */
+	(void)c;
+#endif
 }
 
 static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
@@ -364,10 +409,31 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		 * physical interrupts there, masks the source and wakes the
 		 * guest with HCR_EL2.VI -- and route both groups to EL2.
 		 */
+		#if GH_GIC_VERSION >= 3
 		__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
 		__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
 		__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
 		__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+#else
+		{
+			volatile u32 *g = (volatile u32 *)(u64)GH_GICC_BASE;
+
+			g[0x0004 / 4] = 0xffu;	/* GICC_PMR */
+			g[0x0008 / 4] = 0u;	/* GICC_BPR */
+			/*
+			 * EnableGrp0|EnableGrp1|AckCtl.  AckCtl matters because
+			 * Gatehouse runs at Secure EL2 and acknowledges the
+			 * guests' *Group 1* interrupts there: a Secure access to
+			 * a Group 1 interrupt only sees it when GICC_CTLR.AckCtl
+			 * is set, otherwise the CPU interface returns the
+			 * spurious id 1022 forever (the service's CNTHP slice
+			 * timer then storms at EL2).  AckCtl is a Secure-only
+			 * bit, so the non-secure guests cannot clear it.
+			 */
+			g[0x0000 / 4] = 7u;
+			__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+		}
+#endif
 		ich_set_hcr(0ull);		/* no virtual CPU interface */
 		gh_pv_lend_enter();
 		hcr_or(HCR_IMO | HCR_FMO);
@@ -615,6 +681,7 @@ static u64 gh_rd_cntfrq(void)
  */
 int gh_idle_lend = 1;
 
+#if GH_GIC_VERSION >= 3
 static inline u32 icc_hppir1(void)
 {
 	u64 v;
@@ -653,6 +720,54 @@ static inline void icc_eoir1(u32 v)
 {
 	__asm__ volatile("msr s3_0_c12_c12_1, %0" :: "r"((u64)v));
 }
+#else
+/*
+ * GICv2 has one banked, memory-mapped CPU interface: GICC_IAR/EOIR/HPPIR.
+ * The group (IRQ vs FIQ) decides which EL2 vector ran, not a separate
+ * register, so the two families are aliases here.
+ */
+static inline u32 gicc_rd(u32 off)
+{
+	return *(volatile u32 *)(u64)(GH_GICC_BASE + off);
+}
+
+static inline void gicc_wr(u32 off, u32 v)
+{
+	*(volatile u32 *)(u64)(GH_GICC_BASE + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline u32 __attribute__((unused)) icc_hppir1(void)
+{
+	return gicc_rd(0x0018);
+}
+
+static inline u32 icc_hppir0(void) __attribute__((unused));
+static inline u32 icc_hppir0(void)
+{
+	return gicc_rd(0x0018);
+}
+
+static inline u32 icc_iar1(void)
+{
+	return gicc_rd(0x000c);
+}
+
+static inline u32 icc_iar0(void)
+{
+	return gicc_rd(0x000c);
+}
+
+static inline void icc_eoir0(u32 v)
+{
+	gicc_wr(0x0010, v);
+}
+
+static inline void icc_eoir1(u32 v)
+{
+	gicc_wr(0x0010, v);
+}
+#endif
 
 /*
  * Poll the physical distributor and move any pending interrupt into a free
@@ -663,6 +778,7 @@ static inline void icc_eoir1(u32 v)
  */
 void gh_sched_inject_pending(void)
 {
+#if GH_GIC_VERSION >= 3
 	int guard;
 
 	for (guard = 0; guard < 8; guard++) {
@@ -686,11 +802,18 @@ void gh_sched_inject_pending(void)
 		}
 		g = (volatile u8 *)(u64)(p >= 32u ? gh_gicd_base() :
 		    gh_gicr_self());
-		prio = g[(p >= 32u ? 0x400u : 0x10400u) + p] & 0xffu;
+		prio = g[(p >= 32u ? 0x400u : GH_PPI_OFF(0x400)) + p] & 0xffu;
 		ich_set_lr(n, (u64)p | ((u64)p << 32) | ((u64)prio << 48) |
 		    (1ull << 60) | (1ull << 61) | (1ull << 62));
 	}
 	__asm__ volatile("isb");
+#else
+	/*
+	 * GICv2 has no list registers.  The service never relies on them: it
+	 * receives its interrupts through pvirq's HCR_EL2.VI + bitmap, so
+	 * there is nothing to inject here.
+	 */
+#endif
 }
 
 
@@ -702,6 +825,7 @@ void gh_sched_inject_pending(void)
  * it (HW bit).  That is what lets a level-triggered interrupt wait for the
  * guest to unmask without re-firing at EL2 -- HCR_EL2.VI alone cannot.
  */
+#if GH_GIC_VERSION >= 3
 static inline void ich_set_hcr(u64 v)
 {
 	__asm__ volatile("msr s3_4_c12_c11_0, %0" :: "r"(v));
@@ -767,6 +891,19 @@ static u64 ich_get_lr(int n)
 	}
 	return v;
 }
+#else
+/*
+ * GICv2 has no ICH_* system registers.  The service uses pvirq's
+ * HCR_EL2.VI + bitmap, so the virtual-interface entry points are no-ops;
+ * only ich_set_hcr() is reached, and disabling a interface that does not
+ * exist is exactly a no-op.
+ */
+static inline void ich_set_hcr(u64 v) { (void)v; }
+static inline u64 __attribute__((unused)) ich_elrsr(void) { return 0; }
+static void __attribute__((unused)) ich_set_lr(int n, u64 v) { (void)n; (void)v; }
+static inline u64 __attribute__((unused)) ich_get_vmcr(void) { return 0; }
+static u64 __attribute__((unused)) ich_get_lr(int n) { (void)n; return 0; }
+#endif
 
 static void hcr_or(u64 bits)
 {
@@ -812,7 +949,8 @@ static void cntp_disarm(void)
 static void gh_irq_repend(u32 intid)
 {
 	if (intid < 32u)
-		((volatile u32 *)gh_gicr_self())[0x200u / 4] = 1u << intid;
+		((volatile u32 *)GH_PPI_BASE())[GH_PPI_OFF(0x200) / 4] =
+		    1u << intid;
 	else
 		((volatile u32 *)(u64)GH_GICD_BASE)[(0x200u / 4) + intid / 32u] =
 		    1u << (intid % 32u);
@@ -929,6 +1067,15 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 	 * physical one), so there is nothing to enable here -- the interface is
 	 * turned on when the service is loaded and off when XNU is loaded.
 	 */
+	/*
+	 * GICv3's sysreg CPU interface: EL2 uses it and lets EL1 use it too,
+	 * and ICH_VTR reports the implemented list registers.  A GICv2 has
+	 * neither -- its virtual interface is the memory-mapped GICH, and the
+	 * service runs on the paravirtual controller -- so there is nothing to
+	 * configure or count here.  Both registers are UNDEFINED on a GICv2
+	 * and would fault at EL2.
+	 */
+#if GH_GIC_VERSION >= 3
 	/* EL2 uses the sysreg CPU interface and lets EL1 use it too. */
 	__asm__ volatile("msr s3_4_c12_c9_5, %0" :: "r"(0x9ull));
 	__asm__ volatile("isb");
@@ -941,6 +1088,7 @@ void gh_sched_init(u64 xnu_entry, u64 xnu_bootargs, u64 xnu_stack)
 			gh_lr_count = 16;
 		gh_loghex("ich listregs  : ", (u64)(vtr & 0x1f));
 	}
+#endif
 
 	gh_memset(x, 0, sizeof(*x));
 	x->elr = xnu_entry;

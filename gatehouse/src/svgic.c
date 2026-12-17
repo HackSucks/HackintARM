@@ -35,10 +35,15 @@ static u32 sv_ispend[8];
 static u32 sv_isact[8];
 static u8  sv_ipri[1024];
 static u32 sv_icfgr[32];
+#if GH_GIC_VERSION >= 3
 static u64 sv_irouter[64];
+#else
+static u32 sv_itarget[64];	/* GICv2 GICD_ITARGETSR, one byte per SPI */
+#endif
 static u32 sv_igrpmodr[8];
 
-/* Core 0 redistributor shadow (PPIs/SGIs). */
+/* Core 0 redistributor shadow (PPIs/SGIs).  A GICv2 has no redistributor. */
+#if GH_GIC_VERSION >= 3
 static u32 sv_gicr_ctlr;
 static u32 sv_gicr_waker;
 static u32 sv_gicr_igroupr0;
@@ -47,6 +52,7 @@ static u32 sv_gicr_ispend0;
 static u32 sv_gicr_isact0;
 static u8  sv_gicr_ipri[32];
 static u32 sv_gicr_icfgr[8];
+#endif
 
 /* The service's own SPI INTIDs (bit per INTID, 0..255). */
 static u32 sv_own[8];
@@ -60,14 +66,19 @@ static int sv_ok;
  * redistributor has it enabled and Group 1 whichever guest programmed it. */
 static void svgic_timer_on(void)
 {
-	volatile u32 *g = (volatile u32 *)gh_gicr_self();
+	volatile u32 *g = (volatile u32 *)GH_PPI_BASE();
 	int i;
 
+#if GH_GIC_VERSION >= 3
 	/* Wake the redistributor: a sleeping one forwards no PPIs at all. */
 	g[0x0014 / 4] &= ~(1u << 1);			/* ProcessorSleep=0 */
 	__asm__ volatile("dsb sy" ::: "memory");
 	for (i = 0; i < 1000 && (g[0x0014 / 4] & (1u << 2)); i++)
 		;
+#else
+	/* GICv2 has no redistributor to wake; the banked GICD words are live. */
+	(void)i;
+#endif
 
 	/* Enable every arch-timer PPI (26 hyp, 27 virt, 28 phys, 29/30
 	 * secure): Linux may pick the virtual or the physical timer, and both
@@ -75,13 +86,13 @@ static void svgic_timer_on(void)
 	u32 m = (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) |
 	    (1u << 30);
 
-	g[0x10080 / 4] |= m;				/* group 1 */
+	g[GH_PPI_OFF(0x080) / 4] |= m;			/* group 1 */
 	/* Priority must be below the CPU interface PMR or the interrupt is
 	 * never signalled -- the GIC reset value (0xff) is masked.  The
 	 * enable bits are the paravirtual driver's to set (see pvirq.c): the
 	 * guest unmasks an INTID when it is ready to receive it. */
 	for (i = 26; i <= 30; i++)
-		((volatile u8 *)g)[0x10400 + i] = 0x20;
+		((volatile u8 *)g)[GH_PPI_OFF(0x400) + i] = 0x20;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -101,10 +112,10 @@ void gh_svgic_configure(u32 id)
 	if (!sv_ok)
 		return;
 	if (id < 32u) {
-		volatile u32 *g = (volatile u32 *)gh_gicr_self();
+		volatile u32 *g = (volatile u32 *)GH_PPI_BASE();
 
-		g[0x10080 / 4] |= 1u << id;		/* group 1 */
-		((volatile u8 *)g)[0x10400 + id] = 0x20;
+		g[GH_PPI_OFF(0x080) / 4] |= 1u << id;		/* group 1 */
+		((volatile u8 *)g)[GH_PPI_OFF(0x400) + id] = 0x20;
 	} else if (gh_svgic_owns_intid(id)) {
 		/* The service's SPIs are Group 1, so they arrive on the IRQ
 		 * vector and become plain vIRQs in the guest. */
@@ -208,7 +219,11 @@ void gh_svgic_init(const void *dtb, u64 size)
 	 * XNU's own GIC init will rewrite this later; it is never carried
 	 * across a switch.
 	 */
+	#if GH_GIC_VERSION >= 3
 	sv_ctlr = d[0x0000 / 4] | 1u;		/* ARE/DS + EnableGrp1 */
+#else
+	sv_ctlr = d[0x0000 / 4] | 3u;		/* EnableGrp0 + EnableGrp1 */
+#endif
 	d[0x0000 / 4] = sv_ctlr;
 	gh_svgic_yield_ready();
 	svgic_timer_on();
@@ -217,8 +232,12 @@ void gh_svgic_init(const void *dtb, u64 size)
 
 int gh_svgic_owns(u64 ipa)
 {
-	return (ipa >= GH_GICD_BASE && ipa < GH_GICD_BASE + GICD_SIZE) ||
-	       (ipa >= GH_GICR0_BASE && ipa < GH_GICR0_BASE + GICR_SIZE);
+	int owns = (ipa >= GH_GICD_BASE && ipa < GH_GICD_BASE + GICD_SIZE);
+
+#if GH_GIC_VERSION >= 3
+	owns = owns || (ipa >= GH_GICR0_BASE && ipa < GH_GICR0_BASE + GICR_SIZE);
+#endif
+	return owns;
 }
 
 /* One shadow register word, read-modify-write for sub-word accesses. */
@@ -252,8 +271,10 @@ static void svgic_phys_cfg(u32 id)
 	d[(0x080 + 4 * w) / 4] = (d[(0x080 + 4 * w) / 4] & ~bit) |
 	    (sv_igroupr[w] & bit);
 	/* security group modifier */
+#if GH_GIC_VERSION >= 3
 	d[(0x0d00 + 4 * w) / 4] = (d[(0x0d00 + 4 * w) / 4] & ~bit) |
 	    (sv_igrpmodr[w] & bit);
+#endif
 	/* trigger: two bits per INTID */
 	cfgr = &d[(0x0c00 + 4 * (id / 16)) / 4];
 	sh = (id % 16) * 2;
@@ -266,17 +287,33 @@ static void svgic_phys_cfg(u32 id)
 	 * target the core applying this configuration.  sv_irouter keeps what
 	 * the guest wrote for read-back.
 	 */
-	if (id >= 32)
+	if (id >= 32) {
+#if GH_GIC_VERSION >= 3
 		((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
 		    (u64)gh_core_index();
+#else
+		/*
+		 * GICv2 targets an SPI with ITARGETSR, one byte per SPI
+		 * holding a CPU bitmask.  The service is one vCPU and may be
+		 * lent any core, so point the line at the core applying it.
+		 */
+		((volatile u8 *)(u64)GH_GICD_BASE)[0x800 + id] =
+		    (u8)(1u << gh_core_index());
+#endif
+	}
 }
 
 void gh_svgic_route_self(u32 id)
 {
 	if (id < 32u || id >= 1020u)
 		return;
+#if GH_GIC_VERSION >= 3
 	((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
 	    (u64)gh_core_index();
+#else
+	((volatile u8 *)(u64)GH_GICD_BASE)[0x800 + id] =
+	    (u8)(1u << gh_core_index());
+#endif
 }
 
 int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
@@ -291,13 +328,16 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 	if (ipa >= GH_GICD_BASE && ipa < GH_GICD_BASE + GICD_SIZE) {
 		base = GH_GICD_BASE;
 		off = ipa - base;
+#if GH_GIC_VERSION >= 3
 	} else if (ipa >= GH_GICR0_BASE && ipa < GH_GICR0_BASE + GICR_SIZE) {
 		base = GH_GICR0_BASE;
 		off = ipa - base;
+#endif
 	} else {
 		return 0;
 	}
 
+#if GH_GIC_VERSION >= 3
 	if (base == GH_GICR0_BASE) {
 		/* ---- redistributor (core 0): shadow only ---- */
 		if (off >= GICR_SGI_OFF) {
@@ -418,6 +458,11 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		*val = 0;
 		return 1;
 	}
+#endif /* GH_GIC_VERSION >= 3 */
+
+#if GH_GIC_VERSION < 3
+	(void)base;		/* GICv2 has no redistributor to dispatch to */
+#endif
 
 	/* ---- distributor (SPIs) ---- */
 	if (off == 0x0004 || off == 0x0008 || off == 0xffe8) {
@@ -580,13 +625,16 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 
 		if (wr) {
 			sv_igrpmodr[nw] = (u32)*val;
+#if GH_GIC_VERSION >= 3
 			d[(0x0d00 + 4 * nw) / 4] =
 			    (d[(0x0d00 + 4 * nw) / 4] & ~sv_own[nw]) |
 			    (sv_igrpmodr[nw] & sv_own[nw]);
+#endif
 		}
 		*val = 0;
 		return 1;
 	}
+	#if GH_GIC_VERSION >= 3
 	if (off >= 0x6000 && off < 0x8000) {		/* IROUTER */
 		u32 idx = (u32)((off - 0x6000) >> 3);
 
@@ -603,6 +651,32 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		}
 		return 1;
 	}
+#else
+	if (off >= 0x0800 && off < 0x0a00) {		/* ITARGETSR */
+		u32 idx = (u32)(off - 0x0800);
+
+		if (wr) {
+			u32 k;
+
+			sv_itarget[idx / 4] = svgic_word(
+			    &sv_itarget[idx / 4], idx & 3, size, wr, *val);
+			for (k = 0; k < size && idx + k < 256; k++) {
+				u32 i2 = idx + k;
+
+				if (sv_own[i2 / 32] &
+				    (1u << (i2 % 32)))
+					((volatile u8 *)(u64)GH_GICD_BASE)
+					    [0x800 + i2] =
+					    (u8)(sv_itarget[(idx + k) / 4] >>
+					    (8 * ((idx + k) & 3)));
+			}
+			*val = 0;
+			return 1;
+		}
+		*val = svgic_word(&sv_itarget[idx / 4], idx & 3, size, 0, 0);
+		return 1;
+	}
+#endif
 
 	*val = 0;
 	return 1;

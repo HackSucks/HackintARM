@@ -105,9 +105,10 @@ static void pv_set_vi(int on)
 void gh_pv_phys_enable(u32 id, int on)
 {
 	if (id < 32u) {
-		volatile u32 *r = (volatile u32 *)gh_gicr_self();
+		volatile u32 *r = (volatile u32 *)GH_PPI_BASE();
 
-		r[(on ? 0x10100u : 0x10180u) / 4] = 1u << id;
+		r[(on ? GH_PPI_OFF(0x100u) : GH_PPI_OFF(0x180u)) / 4] =
+		    1u << id;
 	} else if (id < 1020u) {
 		volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
 
@@ -119,7 +120,7 @@ void gh_pv_phys_enable(u32 id, int on)
 static int pv_phys_enabled(u32 id)
 {
 	if (id < 32u)
-		return (((volatile u32 *)gh_gicr_self())[0x10100u / 4] >>
+		return (((volatile u32 *)GH_PPI_BASE())[GH_PPI_OFF(0x100u) / 4] >>
 		    id) & 1u;
 	return (((volatile u32 *)(u64)GH_GICD_BASE)[(0x100u / 4) + id / 32u] >>
 	    (id % 32u)) & 1u;
@@ -275,6 +276,35 @@ int gh_pv_mmio(u64 ipa, u32 size, int wr, u64 *val)
 }
 
 /*
+ * Open the physical CPU interface for a guest that runs on the paravirtual
+ * controller (the service): PMR open, both groups enabled.  Reached from
+ * el2.S before the service is entered on its dedicated core.
+ *
+ * A GICv3 uses the ICC_* system registers; a GICv2 has only the banked,
+ * memory-mapped GICC, and the ICC_* registers are UNDEFINED there, so the two
+ * families are written differently.  This mirrors the service branch of
+ * gh_vcpu_load().
+ */
+void gh_svc_gic_open(void)
+{
+#if GH_GIC_VERSION >= 3
+	__asm__ volatile("msr s3_0_c4_c6_0, %0" :: "r"(0xffull)); /* PMR */
+	__asm__ volatile("msr s3_0_c12_c12_6, %0" :: "r"(1ull));  /* IGRPEN0 */
+	__asm__ volatile("msr s3_0_c12_c12_7, %0" :: "r"(1ull));  /* IGRPEN1 */
+#else
+	volatile u32 *g = (volatile u32 *)(u64)GH_GICC_BASE;
+
+	g[0x0004 / 4] = 0xffu;	/* GICC_PMR */
+	g[0x0008 / 4] = 0u;	/* GICC_BPR */
+	/* EnableGrp0|EnableGrp1|AckCtl: Gatehouse acknowledges the guests'
+	 * Group 1 interrupts from Secure EL2, and a Secure access to a Group 1
+	 * interrupt needs AckCtl or the CPU interface returns spurious 1022. */
+	g[0x0000 / 4] = 7u;	/* GICC_CTLR */
+#endif
+	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
+}
+
+/*
  * Start a lend.  The distributor belongs to XNU, so its configuration and
  * enables for the service's SPIs are only (re)written when XNU has owned the
  * GIC since the last time (its boot initialises everything).  After that the
@@ -288,10 +318,16 @@ void gh_pv_lend_enter(void)
 	/*
 	 * The service's SPIs are Group 1.  XNU enables Group 1 for itself, but
 	 * a fresh guest's distributor is not guaranteed to have it on when the
-	 * service is lent a core during early boot.
+	 * service is lent a core during early boot.  A GICv2 has a separate
+	 * Group 0 enable bit too, so set both; no Group 0 source is enabled.
 	 */
+#if GH_GIC_VERSION >= 3
 	if (!(d[0] & 1u))
 		d[0] |= 1u;
+#else
+	if ((d[0] & 3u) != 3u)
+		d[0] |= 3u;
+#endif
 
 	if (!pv_configured) {
 		for (i = 0; i < pv_nlist; i++)

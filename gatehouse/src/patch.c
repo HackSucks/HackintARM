@@ -1546,6 +1546,402 @@ static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
 	return n ? 1 : 0;
 }
 
+/*
+ * GICv2 machines: make pexpert's pe_fiq a GICv2 initialiser.
+ *
+ * pe_init_fiq() (pexpert/arm64/pe_fiq.c) is XNU's early GICv3 driver.  It
+ * walks the GICR redistributor frames (GICR_TYPER affinity match, GICR_WAKER
+ * wake, GICR_ISENABLER0), then programs the GICv3 system registers
+ * (ICC_SRE_EL1, ICC_BPR0_EL1, ICC_PMR_EL1, ICC_CTLR_EL1, ICC_IGRPEN0_EL1).
+ * A GICv2 machine has neither redistributors nor those system registers: the
+ * ICC_* encodings are UNDEFINED at EL1 on a GIC-400, and EL2 cannot trap an
+ * unimplemented sysreg, so the guest really has to use GICv2.
+ *
+ * The kernel already carries a GICv2 driver -- the AppleARMGIC kext's v2
+ * variant, selected by the device tree's "ARM,gicv2" -- and it is entirely
+ * memory-mapped.  Only this early function is GICv3-locked, so replace it:
+ * keep its mapping of the tree's two regions (GICD and GICC on a v2 machine),
+ * skip the GICR walk/wake/SGI block, and program the GICC and GICD registers
+ * instead of the ICC_* interface.
+ *
+ * The mapped bases are already in the globals the function fills in before the
+ * point we redirect from, so the stub needs no machine constants and is the
+ * same on every GICv2 machine.  Only GICv2 paths are touched; Gatehouse is
+ * built for one machine, and on a GICv3 machine this is compiled out.
+ */
+#if GH_GIC_VERSION == 2
+/* Decode an ADRP's page target (VA). */
+static u64 gh_adrp_target(u64 pc, u32 insn)
+{
+	u64 imm = (u64)(((insn >> 29) & 3u) | (((insn >> 5) & 0x7ffffu) << 2));
+
+	if (imm & (1ull << 20))
+		imm -= (1ull << 21);
+	return (pc & ~0xfffull) + (imm << 12);
+}
+
+/* Encode "adrp <rd>, <target page>". */
+static u32 gh_mk_adrp(u64 pc, u64 target, u32 rd)
+{
+	i64 imm = (((i64)(target & ~0xfffull)) - (i64)(pc & ~0xfffull)) >> 12;
+	u32 immlo = (u32)imm & 3u;
+	u32 immhi = ((u32)(imm >> 2)) & 0x7ffffu;
+
+	return 0x90000000u | (immlo << 29) | (immhi << 5) | rd;
+}
+
+/* Encode "b <target>". */
+static u32 gh_mk_b(u64 pc, u64 target)
+{
+	i64 d = ((i64)target - (i64)pc) >> 2;
+
+	return 0x14000000u | ((u32)d & 0x03ffffffu);
+}
+
+/*
+ * XNU's early FIQ vector (the "pe_fiq" FIQ handler) acks and deactivates its
+ * Group 0 interrupt through ICC_IAR0_EL1 / ICC_EOIR0_EL1.  Those system
+ * registers do not exist on a GICv2 -- the CPU interface is memory-mapped --
+ * and EL2 cannot trap an unimplemented sysreg, so the kernel has to be taught
+ * to use GICC there.
+ *
+ * The handler keeps the acked INTID in x20 and tpidr_el1 in x19, and x8 is
+ * free at both access sites.  Replace each sysreg access with a branch to a
+ * trampoline that reads the mapped GICC base out of the global pe_init_fiq()
+ * already stores at [x22,#1792] and issues the memory-mapped GICC_IAR/EOIR.
+ * The trampolines live in the GICR-walk block that patch_pe_fiq_gicv2() skips
+ * (fn+0xe0), which is dead code in the same executable text and within branch
+ * range of the handler.
+ *
+ * Returns 1 if the handler was found and patched, 0 otherwise (a later build
+ * moved it; then refuse rather than corrupt).
+ */
+static int patch_fiq_gicv2(u8 *img, u64 span, u64 delta, u64 fn)
+{
+	u64 o, fiq = (u64)-1, fbase, gp_page, tp1, tp2;
+
+	for (o = 0; o + 0x28 <= span; o += 4) {
+		if (rd32(img + o) == 0xd538c814u &&		/* mrs x20,icc_iar0_el1 */
+		    rd32(img + o + 0x04) == 0xd538d093u &&	/* mrs x19,tpidr_el1 */
+		    rd32(img + o + 0x08) == 0xf940ce68u &&	/* ldr x8,[x19,#408] */
+		    rd32(img + o + 0x20) == 0xd518c834u &&	/* msr icc_eoir0_el1,x20 */
+		    rd32(img + o + 0x24) == 0xd5033fdfu) {	/* isb */
+			fiq = o;
+			break;
+		}
+	}
+	if (fiq == (u64)-1)
+		return 0;
+
+	/*
+	 * The mapped GICC base is at [x22,#1792]; x22 was loaded from the
+	 * ADRP at fn+0x28 and the store is at fn+0xcc.
+	 */
+	if ((rd32(img + fn + 0x28) & 0x9f000000u) != 0x90000000u ||
+	    rd32(img + fn + 0xcc) != 0xf90382c0u)
+		return 0;
+	gp_page = gh_adrp_target(delta + fn + 0x28, rd32(img + fn + 0x28));
+
+	fbase = delta + fiq;
+	tp1 = delta + fn + 0xe0;
+	tp2 = tp1 + 20;
+
+	if (tp2 + 16 > delta + fn + 0x1f8)
+		return 0;
+
+	/* tramp 1: IAR -> x20, restore x19 = tpidr, back to the handler. */
+	wr32(img + fn + 0xe0 + 0x00, gh_mk_adrp(tp1, gp_page, 8));
+	wr32(img + fn + 0xe0 + 0x04, 0xf9438108u);	/* ldr x8,[x8,#0x700] */
+	wr32(img + fn + 0xe0 + 0x08, 0xb9400d14u);	/* ldr w20,[x8,#0xc] GICC_IAR */
+	wr32(img + fn + 0xe0 + 0x0c, 0xd538d093u);	/* mrs x19, tpidr_el1 */
+	wr32(img + fn + 0xe0 + 0x10, gh_mk_b(tp1 + 0x10, fbase + 0x08));
+
+	/* tramp 2: EOI x20, back to the handler's isb. */
+	wr32(img + fn + 0xf4 + 0x00, gh_mk_adrp(tp2, gp_page, 8));
+	wr32(img + fn + 0xf4 + 0x04, 0xf9438108u);	/* ldr x8,[x8,#0x700] */
+	wr32(img + fn + 0xf4 + 0x08, 0xb9001114u);	/* str w20,[x8,#0x10] GICC_EOIR */
+	wr32(img + fn + 0xf4 + 0x0c, gh_mk_b(tp2 + 0x0c, fbase + 0x24));
+
+	/* Redirect the two sysreg accesses into the trampolines. */
+	wr32(img + fiq + 0x00, gh_mk_b(fbase, tp1));
+	wr32(img + fiq + 0x20, gh_mk_b(fbase + 0x20, tp2));
+
+	return 1;
+}
+
+static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
+{
+	/*
+	 * Instructions are verified with llvm-mc.  At the stub entry x21 and
+	 * x22 still hold the two global-page addresses the function computed
+	 * in its prologue; [x21,#1784] is the mapped GICD base and
+	 * [x22,#1792] the mapped second region (GICC on a v2 ADT).
+	 */
+	static const u32 stub[] = {
+		0xf94382c8u,	/* ldr  x8, [x22, #1792]  GICC base */
+		0x52800169u,	/* mov  w9, #0xb          EnGrp0|EnGrp1|FIQEn */
+		0xb9000109u,	/* str  w9, [x8]          GICC_CTLR */
+		0x52801fe9u,	/* mov  w9, #0xff */
+		0xb9000509u,	/* str  w9, [x8, #4]      GICC_PMR */
+		0xb900091fu,	/* str  wzr, [x8, #8]     GICC_BPR */
+		0xf9437ea8u,	/* ldr  x8, [x21, #1784]  GICD base */
+		0x529fffe9u,	/* movz w9, #0xffff */
+		0x72b03fe9u,	/* movk w9, #0x81ff, lsl #16   w9 = 0x81ffffff */
+		0xb9008109u,	/* str  w9, [x8, #0x80]   IGROUPR0: PPIs 25-30 Group 0 (FIQ) */
+		0x52a10009u,	/* mov  w9, #0x8000000    PPI 27 */
+		0xb9010109u,	/* str  w9, [x8, #0x100]  ISENABLER0: enable PPI 27 */
+		0xb940010au,	/* ldr  w10, [x8]         GICD_CTLR */
+		0x3200054au,	/* orr  w10, w10, #3      EnableGrp0|EnableGrp1 */
+		0xb900010au,	/* str  w10, [x8] */
+		0xd503201fu,	/* nop (was msr ICC_IGRPEN0_EL1) */
+	};
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, fn, from, to;
+	i64 disp;
+	u32 i;
+
+	if (delta == (u64)-1)
+		return 0;
+	str = find_cstring(img, span, "pe_init_fiq");
+	if (str == (u64)-1)
+		return 0;
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1)
+		return 0;
+	fn = find_function_entry(img, ref);
+	if (fn == (u64)-1)
+		return 0;
+
+	/*
+	 * Refuse an image that is not the one this was written for rather
+	 * than corrupting it: the GICR walk is entered from the MPIDR read at
+	 * +0xd8, and the ICC_* block starts with "mrs x8, icc_sre_el1" at
+	 * +0x1f8.  A newer build can move them; then this patch simply does
+	 * not apply and the GICv2 boot is not attempted blind.
+	 */
+	if (rd32(img + fn + 0xd8) != 0xd53800a8u ||	/* mrs x8, mpidr_el1 */
+	    rd32(img + fn + 0x1f8) != 0xd538cca8u) {	/* mrs x8, icc_sre_el1 */
+		return 0;
+	}
+
+	/* Skip the GICR walk/wake/SGI block and land on the stub. */
+	from = fn + 0xd8;
+	to = fn + 0x1f8;
+	disp = (i64)(to - from);
+	wr32(img + from, 0x14000000u | ((u32)(disp >> 2) & 0x03ffffffu));
+
+	for (i = 0; i < (u32)(sizeof(stub) / sizeof(stub[0])); i++)
+		wr32(img + to + 4 * i, stub[i]);
+
+	/* Also teach the early FIQ vector to use the memory-mapped GICC. */
+	patch_fiq_gicv2(img, span, delta, fn);
+
+	return 1;
+}
+
+/*
+ * AppleARMGICv2's distributor setup uses absolute addresses.
+ *
+ * The shipped v2 driver has two methods that program GICD_IPRIORITYR and
+ * GICD_ITARGETSR:
+ *
+ *   initSharedInterface()  clears the SPI priority and target bytes
+ *   initBankedInterface()  clears the per-CPU SGI/PPI priority and target bytes
+ *
+ * Both dereference 0x400/0x408/0x800/0x808 as if the distributor were mapped
+ * at virtual address zero, then use the real mapped base at [this,#208] for
+ * the GICD_CTLR write (and [this,#216] for the GICC).  On a normal kernel the
+ * first store faults at 0x408; there is no mapping at VA 0.  The mapped base
+ * is already in [this,#208] (filled in by mapGICMemory), so the intent is
+ * clear: use it for those registers too.
+ *
+ * The replacement stubs are exact fits for the two methods' code slots and
+ * keep the same BTI landing pad.  They initialize SPIs 32..N-1 (priorities 0,
+ * targets all CPUs, Group 1), clear the first eight SGI/PPI priorities and
+ * targets, and set:
+ *
+ *   GICD_CTLR = 3   EnableGrp0 | EnableGrp1
+ *   GICC_CTLR = 15  EnableGrp0 | EnableGrp1 | AckCtl | FIQEn
+ *
+ * The driver was written for a single-group GICv2 (bits 0/1 are just the
+ * enable bit when security extensions are absent).  On a controller that
+ * models the two groups (QEMU's GICv2 always does, and GIC-400 with security
+ * extensions always does), the kernel already uses Group 0 for the timer
+ * PPIs that pe_fiq takes as FIQ and Group 1 for the rest.  Enabling both
+ * groups, AckCtl (needed by Secure EL2 to acknowledge Group 1) and FIQEn
+ * preserves that split; writing the original 1 would disable Group 1 and
+ * FIQ delivery, which is the "horrible side effect" this avoids.
+ *
+ * Only GICv2 builds patch this; on GICv3 the v2 class is never bound.
+ */
+static int patch_armgicv2(u8 *img, u64 span)
+{
+	/* AppleARMGICv2::initSharedInterface() original prologue/loop. */
+	static const u32 shared_sig[] = {
+		0xd503245fu,	/* bti c */
+		0xb940a808u,	/* ldr w8, [x0, #168] */
+		0x11000d08u,	/* add w8, w8, #3 */
+		0x7100911fu,	/* cmp w8, #0x24 */
+		0x54000223u,	/* b.cc */
+		0x53027d08u,	/* lsr w8, w8, #2 */
+		0x52800109u,	/* mov w9, #8 */
+		0xcb080129u,	/* sub x9, x9, x8 */
+		0x5280810au,	/* mov w10, #0x408 */
+		0xb800155fu,	/* str wzr, [x10], #1 */
+	};
+	static const u32 shared_stub[] = {
+		0xd503245fu,	/* bti c */
+		0xb940a808u,	/* ldr w8, [x0, #168] */
+		0xf9406809u,	/* ldr x9, [x0, #208]  GICD base */
+		0x11000d0au,	/* add w10, w8, #3 */
+		0x53027d4au,	/* lsr w10, w10, #2 */
+		0x1280000du,	/* mov w13, #-1 */
+		0x7100214au,	/* subs w10, w10, #8 */
+		0x540000e9u,	/* b.ls skip1 */
+		0x9110812bu,	/* add x11, x9, #0x420  IPRIORITYR[32] */
+		0x9120812cu,	/* add x12, x9, #0x820  ITARGETSR[32] */
+		0xb800457fu,	/* loop1: str wzr, [x11], #4 */
+		0xb800458du,	/* str w13, [x12], #4 */
+		0x7100054au,	/* subs w10, w10, #1 */
+		0x54ffffa1u,	/* b.ne loop1 */
+		0x11007d0au,	/* skip1: add w10, w8, #0x1f */
+		0x53057d4au,	/* lsr w10, w10, #5 */
+		0x7100054au,	/* subs w10, w10, #1 */
+		0x540000a9u,	/* b.ls skip2 */
+		0x9102112bu,	/* add x11, x9, #0x84  IGROUPR[1] */
+		0xb800456du,	/* loop2: str w13, [x11], #4 */
+		0x7100054au,	/* subs w10, w10, #1 */
+		0x54ffffc1u,	/* b.ne loop2 */
+		0x5280006au,	/* skip2: mov w10, #3 */
+		0xb900012au,	/* str w10, [x9]  GICD_CTLR */
+		0xd65f03c0u,	/* ret */
+	};
+	/* AppleARMGICv2::initBankedInterface() original body. */
+	static const u32 banked_sig[] = {
+		0xd503245fu,	/* bti c */
+		0x52808008u,	/* mov w8, #0x400 */
+		0xb800151fu,	/* str wzr, [x8], #1 */
+		0xf110211fu,	/* cmp x8, #0x408 */
+		0x54ffffc1u,	/* b.ne */
+		0x52810008u,	/* mov w8, #0x800 */
+		0x12800009u,	/* mov w9, #-1 */
+		0xb8001509u,	/* str w9, [x8], #1 */
+		0xf120211fu,	/* cmp x8, #0x808 */
+		0x54ffffc1u,	/* b.ne */
+		0xf9406c08u,	/* ldr x8, [x0, #216] */
+		0x52800069u,	/* mov w9, #3 */
+		0xb9000909u,	/* str w9, [x8, #8] */
+		0x52801fe9u,	/* mov w9, #0xff */
+		0xb9000509u,	/* str w9, [x8, #4] */
+		0x52800029u,	/* mov w9, #1 */
+		0xb9000109u,	/* str w9, [x8] */
+		0xd65f03c0u,	/* ret */
+	};
+	static const u32 banked_stub[] = {
+		0xd503245fu,	/* bti c */
+		0xf940680au,	/* ldr x10, [x0, #208]  GICD base */
+		0x1280000bu,	/* mov w11, #-1 */
+		0xb904015fu,	/* str wzr, [x10, #0x400] */
+		0xb904055fu,	/* str wzr, [x10, #0x404] */
+		0xb908014bu,	/* str w11, [x10, #0x800] */
+		0xb908054bu,	/* str w11, [x10, #0x804] */
+		0xf9406c08u,	/* ldr x8, [x0, #216]  GICC base */
+		0x52800069u,	/* mov w9, #3 */
+		0xb9000909u,	/* str w9, [x8, #8]  GICC_BPR */
+		0x52801fe9u,	/* mov w9, #0xff */
+		0xb9000509u,	/* str w9, [x8, #4]  GICC_PMR */
+		0x528001e9u,	/* mov w9, #0xf  En0|En1|AckCtl|FIQEn */
+		0xb9000109u,	/* str w9, [x8]  GICC_CTLR */
+		0xd65f03c0u,	/* ret */
+		ARM64_NOP,
+		ARM64_NOP,
+		ARM64_NOP,
+	};
+
+	/*
+	 * AppleARMGICv2::sendIPI(cpu, deferred) only implements the immediate
+	 * path; the deferred argument (used by cpu_signal_deferred() to wake
+	 * an idle core with SIGPdeferred) panics with "Deferred IPIs are not
+	 * supported by this GIC."  GICv2 has no deferred/retract mechanism:
+	 * GICD_SGIR is an immediate doorbell.  The v3 implementation ignores
+	 * the flag and sends the SGI anyway, and that is also correct here:
+	 * the target's cpu_signal_handler just clears SIGPdeferred, and an
+	 * extra wakeup of a core that was not in WFI is harmless.  Leave the
+	 * "cpu >= 8" range check and the GICD_SGIR programming untouched;
+	 * only turn the early "deferred" branch into a nop.
+	 */
+	static const u32 sendipi_sig[] = {
+		0xd503245fu,	/* bti c */
+		0xd503237fu,	/* pacibsp */
+		0xd100c3ffu,	/* sub sp, sp, #0x30 */
+		0xa9027bfdu,	/* stp x29, x30, [sp, #32] */
+		0x910083fdu,	/* add x29, sp, #0x20 */
+		0x7100203fu,	/* cmp w1, #8 */
+		0x54000162u,	/* b.hs range check */
+		0x35000242u,	/* cbnz w2, deferred panic */
+	};
+
+	/*
+	 * AppleARMGICv2::cancelDeferredIPI(cpu) is a fatal stub too.  GICv2
+	 * cannot retract an SGI that has already been sent.  cpu_signal_cancel
+	 * clears the pending SIGPdeferred bit before calling us, so a delivered
+	 * IPI finds nothing to do; the right implementation of "cancel" is
+	 * therefore a return, not a panic.  Keep the BTI landing pad.
+	 */
+	static const u32 cancel_sig[] = {
+		0xd503245fu,	/* bti c */
+		0xd503237fu,	/* pacibsp */
+		0xd10083ffu,	/* sub sp, sp, #0x20 */
+		0xa9017bfdu,	/* stp x29, x30, [sp, #16] */
+		0x910043fdu,	/* add x29, sp, #0x10 */
+		0x52800fc8u,	/* mov w8, #0x7e */
+		0x97fffd03u,	/* bl panic helper */
+	};
+	static const u32 cancel_stub[] = {
+		0xd503245fu,	/* bti c */
+		0xd65f03c0u,	/* ret */
+		ARM64_NOP,
+		ARM64_NOP,
+		ARM64_NOP,
+		ARM64_NOP,
+		ARM64_NOP,
+	};
+	u64 a, b, s, c;
+	u32 i;
+
+	a = find_pattern(img, span, shared_sig,
+	    (u32)(sizeof(shared_sig) / sizeof(shared_sig[0])));
+	b = find_pattern(img, span, banked_sig,
+	    (u32)(sizeof(banked_sig) / sizeof(banked_sig[0])));
+	if (a == (u64)-1 || b == (u64)-1)
+		return 0;
+
+	for (i = 0; i < (u32)(sizeof(shared_stub) / sizeof(shared_stub[0])); i++)
+		wr32(img + a + 4 * i, shared_stub[i]);
+	for (i = 0; i < (u32)(sizeof(banked_stub) / sizeof(banked_stub[0])); i++)
+		wr32(img + b + 4 * i, banked_stub[i]);
+
+	s = find_pattern(img, span, sendipi_sig,
+	    (u32)(sizeof(sendipi_sig) / sizeof(sendipi_sig[0])));
+	if (s == (u64)-1)
+		gh_loghex("armgicv2: sendIPI deferred signature missing: ", s);
+	else
+		wr32(img + s + 0x1c, ARM64_NOP);	/* cbnz w2 -> nop */
+
+	c = find_pattern(img, span, cancel_sig,
+	    (u32)(sizeof(cancel_sig) / sizeof(cancel_sig[0])));
+	if (c == (u64)-1) {
+		gh_loghex("armgicv2: cancelDeferredIPI signature missing: ", c);
+	} else {
+		for (i = 0; i < (u32)(sizeof(cancel_stub) /
+		    sizeof(cancel_stub[0])); i++)
+			wr32(img + c + 4 * i, cancel_stub[i]);
+	}
+
+	return 1;
+}
+#endif /* GH_GIC_VERSION == 2 */
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -1555,6 +1951,14 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* Image4 ignition-blob sysctl (see above). */
 	applied += patch_apple_image4_ignition_sysctl(img, span);
+
+#if GH_GIC_VERSION == 2
+	/* pexpert's pe_fiq is GICv3-only; make it a GICv2 init (see above). */
+	applied += patch_pe_fiq_gicv2(img, span, m);
+
+	/* AppleARMGICv2's distributor setup dereferences VA 0 (see above). */
+	applied += patch_armgicv2(img, span);
+#endif
 
 	/* AMFI's core-dump policy, answered "allow" (see above). */
 	applied += patch_amfi_core_dump(img, span, m);

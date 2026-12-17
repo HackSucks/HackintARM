@@ -151,8 +151,10 @@ static int s2_gic_hit(u64 lo, u64 hi)
 {
 	if (lo < GH_GICD_BASE + 0x10000ull && hi > GH_GICD_BASE)
 		return 1;
+#if GH_GIC_VERSION >= 3
 	if (lo < GH_GICR0_BASE + 0x20000ull && hi > GH_GICR0_BASE)
 		return 1;
+#endif
 	return 0;
 }
 

@@ -32,9 +32,9 @@ cd "$ROOT"
 # own front-end replaces this script.
 MACHINE=${MACHINE:-qemu-virt}
 boot_field() { python3 "$ROOT/machines/boot.py" --machine "$MACHINE" "$1"; }
-QEMU_MACHINE=${QEMU_MACHINE:-$(boot_field qemu-machine) || exit 1}
-QEMU_CPU=${QEMU_CPU:-$(boot_field qemu-cpu) || exit 1}
-EARLYCON=${EARLYCON:-$(boot_field earlycon) || exit 1}
+if [ -z "${QEMU_MACHINE:-}" ]; then QEMU_MACHINE=$(boot_field qemu-machine) || exit 1; fi
+if [ -z "${QEMU_CPU:-}" ]; then QEMU_CPU=$(boot_field qemu-cpu) || exit 1; fi
+if [ -z "${EARLYCON:-}" ]; then EARLYCON=$(boot_field earlycon) || exit 1; fi
 
 # lantern-host opens its display window through SDL.  Without a display in its
 # environment ("No available video device") no window opens and the library
@@ -254,6 +254,8 @@ elif [ "${GUEST_ERRORS:-0}" = 1 ]; then
 else
 	DEBUG_ARGS=()
 fi
+# GDBSTUB=1 exposes QEMU's gdbstub on :1234 (for live inspection).
+[ "${GDBSTUB:-0}" = 1 ] && DEBUG_ARGS+=(-s -S)
 # PCI slot assignment is explicit so the INTx lines are deterministic.  QEMU
 # virt's gpex aliases slot 4+ back onto line (slot % 4) (interrupt-map-mask
 # keeps only the low two device-number bits), and Gatehouse teaches the
