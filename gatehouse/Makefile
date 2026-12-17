@@ -7,6 +7,7 @@
 # No EDK2 / gnu-efi tree required.
 
 TARGET   := BOOTAA64.EFI
+.DEFAULT_GOAL := all
 CC       := clang
 LD       := lld-link
 OBJCOPY  := llvm-objcopy
@@ -19,7 +20,7 @@ TARGETFLAGS := --target=aarch64-unknown-windows
 # u64 stores into one 16-byte store at an 8-byte offset.
 CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
            -fshort-wchar -mno-red-zone -mstrict-align -O2 -g -Wall -Wextra \
-           -Werror -Wno-unused-parameter -Iinclude -I../lantern/include \
+           -Werror -Wno-unused-parameter -Iinclude -Ibuild -I../lantern/include \
            -I../trestle/include -ffunction-sections -fdata-sections \
            -march=armv8-a+pauth
 # Lantern's paravirtual GPU host transport is part of the default build.
@@ -52,6 +53,31 @@ SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c 
 OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o
 HDRS := $(wildcard include/*.h) $(wildcard src/*.h) $(TRESTLE_INCLUDES)
 
+# The machine the loader is built for.  Gatehouse is built for one machine at a
+# time (buildnrun/CI and ci/build.sh pass MACHINE=<id>); its front-end
+# constants are generated from machines/<id>/machine.toml.  See
+# machines/README.md.
+MACHINE ?= qemu-virt
+GH_MACHINE_H := build/gh_machine.h
+MACHINE_SRC := $(wildcard ../machines/*/machine.toml) \
+               ../machines/machine.py ../machines/gen_gh.py
+
+.PHONY: FORCE
+FORCE:
+
+# A stamp so switching MACHINE regenerates the header (make cannot see a
+# variable change), without rewriting it -- and so rebuilding every object --
+# when the machine is unchanged.
+build/gh_machine.stamp: $(MACHINE_SRC) FORCE
+	@mkdir -p build
+	@printf '%s\n' "$(MACHINE)" | cmp -s - $@ || printf '%s\n' "$(MACHINE)" > $@
+
+$(GH_MACHINE_H): build/gh_machine.stamp $(MACHINE_SRC)
+	@mkdir -p build
+	python3 ../machines/gen_gh.py --machine $(MACHINE) -o $@
+
+$(OBJS): $(GH_MACHINE_H)
+
 LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
            /base:0x40200000 /map:$(TARGET).map
@@ -78,4 +104,5 @@ src/el2.o: src/el2.S
 	$(CC) $(TARGETFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(TARGET) $(TARGET).map
+	rm -rf build

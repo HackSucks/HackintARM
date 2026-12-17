@@ -373,7 +373,7 @@ static u64 lantern_counter_hz(void)
 	u64 v;
 
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
-	return v ? v : 62500000ull;	/* QEMU virt's default */
+	return v ? v : GH_TIMEBASE_HZ;
 }
 
 static int lantern_wait(volatile u32 *p, u32 want, u64 ns)

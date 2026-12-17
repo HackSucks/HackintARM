@@ -12,7 +12,7 @@
  */
 #include "gh.h"
 
-#define PL011_BASE 0x09000000ULL
+#define PL011_BASE GH_UART0_BASE
 
 #define UART_DR   0x00
 #define UART_FR   0x18

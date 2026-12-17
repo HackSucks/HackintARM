@@ -13,6 +13,12 @@
 
 #include "efi.h"
 
+/* The selected machine's constants -- console, GIC, DRAM, timer and the
+ * paravirtual windows -- generated from machines/<id>/machine.toml by
+ * machines/gen_gh.py.  Gatehouse is built for one machine at a time; see
+ * machines/README.md. */
+#include "gh_machine.h"
+
 typedef unsigned char       u8;
 typedef unsigned short      u16;
 typedef unsigned int        u32;
@@ -67,9 +73,8 @@ void gh_stage2_init(void);
  * those fall inside the PCIe MMIO32 window, so the windows live in the unused
  * peripheral window instead.  The addresses belong in the machine
  * description, not in the front-end. */
-#define GH_LANTERN_GFX_BASE     0x0b000000ull
-#define GH_LANTERN_IOSFC_BASE   0x0b010000ull
-#define GH_LANTERN_WINDOW_SIZE  0x00010000ull
+/* GH_LANTERN_GFX_BASE, GH_LANTERN_IOSFC_BASE and GH_LANTERN_WINDOW_SIZE come
+ * from gh_machine.h (the machine's gfx and iosurface-mapper windows). */
 
 /*
  * The virtual AES/XART crypto engine (compatible "aes,s8000"), which
@@ -85,9 +90,8 @@ void gh_stage2_init(void);
  * command-completion interrupt is pended at GICD 0x200 + 4*(id/32) once a
  * command has been pushed into the FIFO.
  */
-#define GH_AES0_BASE            0x0b020000ull
-#define GH_AES1_BASE            0x0b032000ull
-#define GH_AES_WINDOW_SIZE      0x00004000ull
+/* GH_AES0_BASE, GH_AES1_BASE and GH_AES_WINDOW_SIZE come from gh_machine.h
+ * (the machine's aes0 and aes1 windows). */
 /*
  * XNU's software-pended interrupts.  These must NOT overlap the service's
  * own INTIDs: the service's DTB derives from QEMU's machine tree, whose
@@ -99,9 +103,8 @@ void gh_stage2_init(void);
  * the virtio-mmio slots, the PCIe INTx lines (35..38) and the GICv2m MSI
  * window.
  */
-#define GH_AES_IRQ_ID           0xc2u
-#define GH_LANTERN_IRQ_GFX      0xc1u
-#define GH_LANTERN_IRQ_IOSFC    0xc0u
+/* GH_AES_IRQ_ID, GH_LANTERN_IRQ_GFX and GH_LANTERN_IRQ_IOSFC come from
+ * gh_machine.h (the windows' raw GIC ids). */
 /*
  * The GPU's VRAM carveout: the top of DRAM.  Apple's iBoot fills /vram with a
  * range like this, and IOSurfaceRoot::start registers the "PurpleGfxMem"
@@ -123,15 +126,15 @@ void gh_stage2_init(void);
 /* The GIC distributor, for pending a guest interrupt from EL2.  QEMU virt's
  * GICD; the authentic VMApple machine places it at 0x10000000.  Machine
  * description, like the windows above. */
-#define GH_GICD_BASE            0x08000000ull
+/* GH_GICD_BASE comes from gh_machine.h (the machine's GIC distributor). */
 /* GICv3 redistributor region; CPU 0's RD is the first 0x20000-byte frame and
  * each core's follows at GH_GICR_SIZE intervals.  Every core's frame holds
  * per-core state (SGI/PPI enables, pending, active) that has to move with the
  * guest resident on that core. */
-#define GH_GICR0_BASE           0x080a0000ull
+/* GH_GICR0_BASE comes from gh_machine.h. */
 /* One core's redistributor frame.  Core 0's is trapped to Trestle so a guest's
  * GIC init cannot disable the EL2 preempt PPI. */
-#define GH_GICR_SIZE            0x00020000ull
+/* GH_GICR_SIZE comes from gh_machine.h. */
 /* The EL2 physical timer's PPI (QEMU virt), the overcommit preempt source. */
 #define GH_CNTHP_PPI            26u
 
@@ -142,7 +145,7 @@ void gh_stage2_init(void);
  * unused) GIC distributor address, with HCR_EL2.VI as the doorbell.  The
  * layout matches service/irqchip/irq-lantern.c.
  */
-#define GH_PV_BASE              0x08000000ull
+/* GH_PV_BASE is the machine's GIC distributor (gh_machine.h). */
 #define GH_PV_SIZE              0x00001000ull
 #define GH_PV_WORDS             4u	/* 128 INTIDs */
 #define GH_PV_ACK               0x100u

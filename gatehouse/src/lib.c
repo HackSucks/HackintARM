@@ -834,7 +834,7 @@ static void gh_aes_complete_now(void)
  */
 static u32 gh_aes_safe_rd(u64 phys)
 {
-	if (phys < 0x40000000ull || phys >= 0x1c0000000ull) {
+	if (phys < GH_RAM_BASE || phys >= GH_RAM_END) {
 		return 0xdead0000u;	/* outside QEMU RAM: do not touch */
 	}
 	return *(volatile u32 *)phys;
