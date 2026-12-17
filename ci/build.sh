@@ -58,11 +58,9 @@ for name in machine.list_machines():
              if desc.cpu_clusters else "",
              len(desc.windows), desc.timebase_hz))
 PY
-# The generated data is what is committed to the build, so fail if it is stale.
+# The generated data is what the build links, so fail if it is stale.
 python3 machines/gen_trestle.py --machine "$MACHINE" --check \
 	-o trestle/build/machines_gen.inc
-python3 machines/gen_trestle.py --all --check \
-	-o trestle/build/machines_all.inc
 make -C trestle adt-diff
 
 step "Gatehouse (a freestanding PE32+ UEFI application)"
