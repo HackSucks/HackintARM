@@ -70,7 +70,7 @@ keybag, `gui/501`, WindowServer and the display link.
 | Area | State |
 |---|---|
 | UEFI loader, kernel-collection load, slide, trust cache | ✅ |
-| Apple Image4, platform expert, GICv3, IOKit, BSD init | ✅ |
+| Apple Image4, platform expert, GICv2/v3, IOKit, BSD init | ✅ |
 | Storage transport, APFS System/Data/Preboot mount | ✅ |
 | EL2, stage 2, Lantern MMIO/FIFO, SMP via PSCI | ✅ |
 | Guest GPU + IOSurface drivers, WindowServer, display link | ✅ via the Lantern host or the co-located service |
@@ -126,7 +126,7 @@ today. The only board-specific input is the machine description and the GPU back
 | **Gatehouse** | Freestanding UEFI bootloader and EL2 runtime: loads the kernel collection, builds the ADT, supplies NVRAM and the trust cache, installs stage 2 and the device traps. | [`gatehouse/`](gatehouse/) |
 | **Trestle** | The portable platform layer: device models, ADT construction, NVRAM/RTC/panic/PCIe, machine descriptions. Gatehouse runs the EL2 side today; [`trestle/`](trestle/) is the standalone extraction. | [`trestle/`](trestle/) |
 | **Lantern** | The paravirtual GPU host: speaks VMApple's graphics protocol and translates it through Vulkan. Vendors `reims-vgpu`. | [`lantern/`](lantern/), [`docs/lantern.md`](docs/lantern.md) |
-| **lantern-service** | The bare-metal GPU service: a tiny Linux guest that owns the GPU and scanout so XNU keeps the SoC. | [`targets/`](targets/), [`docs/lantern-service.md`](docs/lantern-service.md), [`docs/two-guest.md`](docs/two-guest.md) |
+| **lantern-service** | The bare-metal GPU service: a tiny Linux guest that owns the GPU and scanout so XNU keeps the SoC. | [`machines/`](machines/), [`docs/lantern-service.md`](docs/lantern-service.md), [`docs/two-guest.md`](docs/two-guest.md) |
 | **TrestleSEP / kexts** | Gatehouse-time kext injection and the virtual-SEP/keystore work. | [`kexts/`](kexts/) |
 | **mkcombined / quiet-oobe** | Image assembly, firmlink/flag repair, and the TCG-only setup/workload toggles. | [`tools/mkcombined/`](tools/mkcombined/), [`tools/quiet-oobe/`](tools/quiet-oobe/) |
 
@@ -301,7 +301,7 @@ All writes go to the overlay; the base image stays byte-identical.
 - **Guest logs:** the Data volume's `private/var/db/diagnostics` holds the unified log; a tracev3
   reader recovers the userland side.
 - **Size gates:** `ci/check-sizes.py` enforces the `lantern-service` on-disk budgets from
-  `targets/<target>/budget.json`.
+  `machines/<target>/budget.json`.
 
 ## Bare metal
 
@@ -309,7 +309,7 @@ The hardware floor and porting decisions are in [`docs/baremetal.md`](docs/barem
 
 - **16 KiB stage-1 granule** is a hard filter; XNU arm64 is 16K-only.
 - **PAC** is native on Armv9, or patched to identity at load on A76-class boards.
-- **AIC over GIC**: XNU expects Apple's interrupt controller, so EL2 supplies the shim.
+- **GICv2/v3**: the VMApple XNU binds the SoC's GIC directly (AppleARMGICv2/v3); the machine file selects the controller and both device trees carry it.  Apple Silicon macOS's AIC is a separate path.
 - **UEFI**, NVMe, xHCI, a NIC and an open GPU driver.
 
 The GPU does not move into XNU. A separate tiny Linux guest owns the GPU and scanout, so XNU keeps
@@ -325,12 +325,12 @@ gatehouse/        UEFI bootloader + EL2 runtime; dt/build_adt.py; src/patch.c
 trestle/          portable platform layer and machine descriptions
 lantern/          paravirtual GPU host (reims-vgpu consumer)
 service/          the co-located Linux GPU service (kernel, /init, initramfs)
-targets/          lantern-service per-target Kconfig, Mesa and budget files
+machines/         per-board source of truth: machine.toml plus the service's
+                  Linux fragment, Mesa ICD and size budget
 kexts/            Gatehouse-time kext injection and TrestleSEP
 tools/mkcombined/ image assembly; firmlink-flag repair; inspectflags/inspectvol
 tools/quiet-oobe/ TCG-only hang/Spotlight toggles
 ci/               gates (build/test/boot) and size-gate checks
-machines/         machine descriptions (the single source of truth for a board)
 qemu/             run.sh and GDB helpers
 docs/             bring-up, Lantern, two-guest, bare metal, IPSW and configuration docs
 docs/branches.md  the branch ladder, gates and merge windows
@@ -346,7 +346,7 @@ kernel/           extracted Apple images (not in git)
   mailbox contract
 - [`docs/lantern-service.md`](docs/lantern-service.md) — mini Linux GPU guest, scheduling contract
   and budgets
-- [`docs/baremetal.md`](docs/baremetal.md) — hardware floor, PAC, AIC and the bare-metal plan
+- [`docs/baremetal.md`](docs/baremetal.md) — hardware floor, PAC, GIC and the bare-metal plan
 - [`docs/config.md`](docs/config.md) — `\gatehouse\config.txt`
 - [`docs/ipsw.md`](docs/ipsw.md) — restore image extraction
 - [`docs/branches.md`](docs/branches.md) — branch ladder, CI gates and merge windows

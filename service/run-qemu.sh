@@ -10,7 +10,7 @@
 # only the DRM driver and the panel change.
 #
 # Environment:
-#   TARGET   target directory under targets/ (default qemu-virt)
+#   TARGET   target directory under machines/ (default qemu-virt)
 #   DISPLAY_MODE  QEMU display backend (default gtk)
 #   TAG      log tag (default virt)
 set -uo pipefail

@@ -20,7 +20,7 @@ and not a host process.
   of XNU.
 
 The service's own kernel, initramfs and device tree are built from `service/`
-and `targets/`; its architecture and runtime budgets are in
+and `machines/`; its architecture and runtime budgets are in
 [`lantern-service.md`](lantern-service.md).
 
 ## How the two guests are placed
@@ -152,5 +152,5 @@ core bring-up path. `CONFIG=` installs a per-boot `config.txt`; see
 | `gatehouse/src/jump.S`, `gatehouse/src/stage2.c` | handover entry and shared stage-2 tables |
 | `gatehouse/dt/build_service_dtb.py` | narrows QEMU's machine tree to the service's view |
 | `kexts/Stevedore/` | XNU kernel thread that requests service slices via `GH_SVC_HVC` |
-| `service/`, `targets/` | service Linux kernel config, `/init` and initramfs |
+| `service/`, `machines/` | service Linux kernel config, `/init` and initramfs |
 | `boot_lantern.sh`, `bnr/run.bnr` | harness defaults (`SVC=1 OCC=1 HOST=0 INPUT=usb`) and QEMU launch |

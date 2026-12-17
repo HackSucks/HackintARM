@@ -92,7 +92,7 @@ $(TARGET): $(OBJS) $(TRESTLE_LIB)
 
 $(TRESTLE_LIB): trestle-coff ;
 trestle-coff:
-	$(MAKE) -C ../trestle coff
+	$(MAKE) -C ../trestle coff MACHINE=$(MACHINE)
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@

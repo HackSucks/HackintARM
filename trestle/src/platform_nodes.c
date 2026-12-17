@@ -333,8 +333,11 @@ static const char *const root_compatible[] = {
     "VirtualMac2,1",
 };
 static const char *const cpu_compatible[] = { "ARM,v8" };
-static const char *const gic_compatible[] = {
+static const char *const gic_compatible_v3[] = {
     "gic,vmappl1", "ARM,gicv3", "arm,gic-v3",
+};
+static const char *const gic_compatible_v2[] = {
+    "gic,vmappl1", "ARM,gicv2", "arm,cortex-a15-gic",
 };
 
 // /chosen "boot-args".  The identity carries the flag set with a placeholder
@@ -739,9 +742,18 @@ static trestle_status build_arm_io(trestle_adt *adt, const trestle_machine *m)
     node = trestle_adt_add_node(adt, arm_io, "gic");
     if (node == TRESTLE_ADT_NO_NODE)
         return TRESTLE_ERR_NOMEM;
-    if (set_string_list(adt, node, "compatible", gic_compatible,
-                        TRESTLE_ARRAY_SIZE(gic_compatible)) != TRESTLE_OK) {
-        return TRESTLE_ERR_NOMEM;
+    if (m->gic_version >= 3) {
+        if (set_string_list(adt, node, "compatible", gic_compatible_v3,
+                            TRESTLE_ARRAY_SIZE(gic_compatible_v3))
+            != TRESTLE_OK) {
+            return TRESTLE_ERR_NOMEM;
+        }
+    } else {
+        if (set_string_list(adt, node, "compatible", gic_compatible_v2,
+                            TRESTLE_ARRAY_SIZE(gic_compatible_v2))
+            != TRESTLE_OK) {
+            return TRESTLE_ERR_NOMEM;
+        }
     }
     trestle_adt_set_string(adt, node, "interrupt-controller", "master");
     trestle_adt_set_string(adt, node, "device_type", "interrupt-controller");
@@ -749,20 +761,27 @@ static trestle_status build_arm_io(trestle_adt *adt, const trestle_machine *m)
     trestle_adt_set_u32(adt, node, "#address-cells", 0);
     trestle_adt_set_u32(adt, node, "AAPL,phandle", TRESTLE_PHANDLE_GIC);
     {
-        // pe_init_fiq() maps exactly these two regions; the third is the
-        // machine's message-based-interrupt frame, where it has one.  A
-        // GICv2m-shaped window (a write of the SPI number to frame+0x40) is
-        // what the AVP's PCIe MSI path uses and what "msi-frame-index" on
-        // /arm-io/pcie selects, so a machine that provides the frame publishes
-        // it here and the port has to back it.
+        // pe_init_fiq() maps exactly these two regions: the distributor, then
+        // the redistributor on a GICv3 or the banked CPU interface on a GICv2.
+        // The third region -- where the machine has one -- is its
+        // message-based-interrupt frame.  A GICv2m-shaped window (a write of
+        // the SPI number to frame+0x40) is what the AVP's PCIe MSI path uses
+        // and what "msi-frame-index" on /arm-io/pcie selects, so a machine
+        // that provides the frame publishes it here and the port has to back
+        // it.
         const trestle_machine_window *w =
             trestle_machine_find_window(m, "gic-msi-frame");
         u64 reg[6];
 
         reg[0] = m->gic_dist_offset;
         reg[1] = m->gic_dist_size;
-        reg[2] = m->gic_redist_offset;
-        reg[3] = m->gic_redist_size;
+        if (m->gic_version >= 3) {
+            reg[2] = m->gic_redist_offset;
+            reg[3] = m->gic_redist_size;
+        } else {
+            reg[2] = m->gic_cpu_offset;
+            reg[3] = m->gic_cpu_size;
+        }
         if (w != 0) {
             reg[4] = w->offset;
             reg[5] = w->size;
@@ -921,16 +940,121 @@ static trestle_status build_arm_io(trestle_adt *adt, const trestle_machine *m)
 // ---------------------------------------------------------------------------
 // /cpus.
 // ---------------------------------------------------------------------------
-static trestle_status build_cpus(trestle_adt *adt, const trestle_machine *m)
+static void cpu_name(char *buf, u32 i)
 {
-    u64 freq = m->timebase_hz;
+    char tmp[10];
+    int  n = 0;
+    int  j;
+
+    buf[0] = 'c';
+    buf[1] = 'p';
+    buf[2] = 'u';
+    if (i == 0)
+        tmp[n++] = '0';
+    while (i != 0) {
+        tmp[n++] = (char)('0' + (i % 10));
+        i /= 10;
+    }
+    for (j = 0; j < n; j++)
+        buf[3 + j] = tmp[n - 1 - j];
+    buf[3 + n] = '\0';
+}
+
+// One CPU node.  `cluster` is NULL for a machine with an implicit single
+// linear cluster; otherwise `core` is the CPU's index within its cluster and
+// `reg` carries the MPIDR_EL1 affinity the CPU actually reports.
+static trestle_status add_cpu(trestle_adt *adt, int cpus, u32 index,
+                              const trestle_cpu_cluster *cluster, u32 core,
+                              u64 default_freq)
+{
     // The interrupt list iBoot publishes for a CPU: GIC id 1 twice and GIC id
     // 0x17 = PPI 7, the PMU overflow interrupt.  The ids are machine-neutral
     // -- the machine's own DTB wires PPI 7 to arm,armv8-pmuv3 as well.
     static const u32 cpu_interrupts[6] = { 1, 1, 0x17, 1, 1, 1 };
-    u32 count = m->cpu_count;
+    char  name[16];
+    u64   freq = default_freq;
+    u32   mpidr;
+    int   cpu;
+
+    cpu_name(name, index);
+    cpu = trestle_adt_add_node(adt, cpus, name);
+    if (cpu == TRESTLE_ADT_NO_NODE)
+        return TRESTLE_ERR_NOMEM;
+
+    // cpu0 is the boot CPU; every other CPU is "waiting" for XNU to bring it
+    // online through PSCI, exactly as iBoot's ADT describes the machine (cpu0
+    // running, cpu1..cpuN waiting).  Marking a secondary "running" makes XNU
+    // believe it is already up: it counts the CPU but never issues CPU_ON, and
+    // then dlil_init waits forever for a dlil thread that can never be
+    // scheduled.  A cluster may override its members' state.
+    if (cluster != 0 && cluster->state != 0)
+        trestle_adt_set_string(adt, cpu, "state", cluster->state);
+    else
+        trestle_adt_set_string(adt, cpu, "state",
+                               (index == 0) ? "running" : "waiting");
+
+    if (cluster != 0 && cluster->compatible != 0) {
+        if (set_string_list(adt, cpu, "compatible", cluster->compatible,
+                            cluster->compatible_count) != TRESTLE_OK)
+            return TRESTLE_ERR_NOMEM;
+    } else {
+        if (set_string_list(adt, cpu, "compatible", cpu_compatible,
+                            TRESTLE_ARRAY_SIZE(cpu_compatible)) != TRESTLE_OK)
+            return TRESTLE_ERR_NOMEM;
+    }
+    trestle_adt_set_u32(adt, cpu, "AAPL,phandle", TRESTLE_PHANDLE_CPU0 + index);
+    trestle_adt_set_string(adt, cpu, "device_type", "cpu");
+    trestle_adt_set_u32(adt, cpu, "interrupt-parent", TRESTLE_PHANDLE_GIC);
+    trestle_adt_set_u32v(adt, cpu, "interrupts", cpu_interrupts,
+                         TRESTLE_ARRAY_SIZE(cpu_interrupts));
+    trestle_adt_set_u32(adt, cpu, "cpu-id", index);
+    // reg is the *physical* cpu id (the masked MPIDR_EL1), which is what the
+    // architected timer and cpu-local code compare against, and what XNU keys
+    // cluster membership on (affinity level 1).
+    if (cluster != 0)
+        mpidr = (cluster->aff1 << 8) | (core & 0xff);
+    else
+        mpidr = index;
+    trestle_adt_set_u32(adt, cpu, "reg", mpidr);
+    trestle_adt_set_u32(adt, cpu, "cpu-version",
+                        (cluster != 0) ? cluster->cpu_version : 0);
+
+    if (cluster != 0 && cluster->frequency_hz != 0)
+        freq = cluster->frequency_hz;
+    // timebase-frequency is the architected counter (CNTFRQ), which every CPU
+    // shares; a cluster's frequency_hz is its core clock, so it only moves
+    // clock-frequency.  XNU takes its time base from timebase-frequency.
+    trestle_adt_set_u64(adt, cpu, "timebase-frequency", default_freq);
+    trestle_adt_set_u64(adt, cpu, "clock-frequency", freq);
+    trestle_adt_set_u64(adt, cpu, "memory-frequency", default_freq);
+    trestle_adt_set_u64(adt, cpu, "peripheral-frequency", default_freq);
+    trestle_adt_set_u64(adt, cpu, "fixed-frequency", default_freq);
+    trestle_adt_set_u64(adt, cpu, "bus-frequency", default_freq);
+
+    // The Apple topology properties.  A heterogeneous SoC declares them per
+    // cluster; a homogeneous machine leaves them out and the single implicit
+    // cluster keeps the tree the reference platform describes.
+    if (cluster != 0) {
+        trestle_adt_set_u32(adt, cpu, "die-cluster-id", cluster->die);
+        trestle_adt_set_u32(adt, cpu, "cluster-core-id", core);
+        if (cluster->type != 0)
+            trestle_adt_set_string(adt, cpu, "cluster-type", cluster->type);
+        if (cluster->l2_cache_size != 0)
+            trestle_adt_set_u32(adt, cpu, "l2-cache-size",
+                                cluster->l2_cache_size);
+    }
+
+    // An empty property: its presence is what is read.
+    trestle_adt_set_empty(adt, cpu, "function-enable_core");
+    return TRESTLE_OK;
+}
+
+static trestle_status build_cpus(trestle_adt *adt, const trestle_machine *m)
+{
+    u64 freq = m->timebase_hz;
+    u32 total = m->cpu_count ? m->cpu_count : 1;
+    u32 index = 0;
     int cpus;
-    u32 i;
 
     cpus = trestle_adt_add_node(adt, TRESTLE_ADT_NO_NODE, "cpus");
     if (cpus == TRESTLE_ADT_NO_NODE)
@@ -939,60 +1063,25 @@ static trestle_status build_cpus(trestle_adt *adt, const trestle_machine *m)
     trestle_adt_set_u32(adt, cpus, "#address-cells", 1);
     trestle_adt_set_u32(adt, cpus, "#size-cells", 0);
 
-    if (count == 0)
-        count = 1;
-
-    for (i = 0; i < count; i++) {
-        char name[8];
-        int  cpu;
-
-        name[0] = 'c';
-        name[1] = 'p';
-        name[2] = 'u';
-        name[3] = (char)('0' + (i % 10));
-        name[4] = '\0';
-        if (i >= 10) {
-            // Two digits: keep it simple and exact for the counts a machine
-            // publishes (16K granule kernel, at most a few dozen CPUs).
-            name[3] = (char)('0' + ((i / 10) % 10));
-            name[4] = (char)('0' + (i % 10));
-            name[5] = '\0';
+    if (m->cpu_clusters == 0 || m->cpu_cluster_count == 0) {
+        // One implicit linear cluster; reg is the linear index.
+        for (; index < total; index++) {
+            if (add_cpu(adt, cpus, index, 0, index, freq) != TRESTLE_OK)
+                return TRESTLE_ERR_NOMEM;
         }
+        return TRESTLE_OK;
+    }
 
-        cpu = trestle_adt_add_node(adt, cpus, name);
-        if (cpu == TRESTLE_ADT_NO_NODE)
-            return TRESTLE_ERR_NOMEM;
-        // cpu0 is the boot CPU; every other CPU is "waiting" for XNU to bring
-        // it online through PSCI, exactly as iBoot's ADT describes the machine
-        // (cpu0 running, cpu1..cpuN waiting).  Marking a secondary "running"
-        // makes XNU believe it is already up: it counts the CPU but never
-        // issues CPU_ON, and then dlil_init waits forever for a dlil thread
-        // that can never be scheduled.
-        trestle_adt_set_string(adt, cpu, "state", (i == 0) ? "running"
-                                                            : "waiting");
-        if (set_string_list(adt, cpu, "compatible", cpu_compatible,
-                            TRESTLE_ARRAY_SIZE(cpu_compatible)) != TRESTLE_OK) {
-            return TRESTLE_ERR_NOMEM;
+    // A heterogeneous machine: walk the clusters, truncating at the count the
+    // boot actually provides (a boot may run fewer vCPUs than the SoC has).
+    for (usize c = 0; c < m->cpu_cluster_count && index < total; c++) {
+        const trestle_cpu_cluster *cl = &m->cpu_clusters[c];
+        u32 core;
+
+        for (core = 0; core < cl->count && index < total; core++, index++) {
+            if (add_cpu(adt, cpus, index, cl, core, freq) != TRESTLE_OK)
+                return TRESTLE_ERR_NOMEM;
         }
-        trestle_adt_set_u32(adt, cpu, "AAPL,phandle",
-                            TRESTLE_PHANDLE_CPU0 + i);
-        trestle_adt_set_string(adt, cpu, "device_type", "cpu");
-        trestle_adt_set_u32(adt, cpu, "interrupt-parent", TRESTLE_PHANDLE_GIC);
-        trestle_adt_set_u32v(adt, cpu, "interrupts", cpu_interrupts,
-                             TRESTLE_ARRAY_SIZE(cpu_interrupts));
-        trestle_adt_set_u32(adt, cpu, "cpu-id", i);
-        // reg is the *physical* cpu id (the masked MPIDR_EL1), which is what
-        // the architected timer and cpu-local code compare against.
-        trestle_adt_set_u32(adt, cpu, "reg", i);
-        trestle_adt_set_u32(adt, cpu, "cpu-version", 0);
-        trestle_adt_set_u64(adt, cpu, "timebase-frequency", freq);
-        trestle_adt_set_u64(adt, cpu, "clock-frequency", freq);
-        trestle_adt_set_u64(adt, cpu, "memory-frequency", freq);
-        trestle_adt_set_u64(adt, cpu, "peripheral-frequency", freq);
-        trestle_adt_set_u64(adt, cpu, "fixed-frequency", freq);
-        trestle_adt_set_u64(adt, cpu, "bus-frequency", freq);
-        // An empty property: its presence is what is read.
-        trestle_adt_set_empty(adt, cpu, "function-enable_core");
     }
     return TRESTLE_OK;
 }

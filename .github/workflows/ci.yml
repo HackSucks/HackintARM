@@ -69,7 +69,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/service/linux-6.18.67
-          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'targets/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
+          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'machines/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
 
       - name: Compile gate
         run: ci/build.sh
@@ -121,7 +121,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/service/linux-6.18.67
-          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'targets/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
+          key: service-linux-${{ runner.os }}-${{ hashFiles('service/fetch-deps.sh', 'machines/*/kernel.fragment', 'service/irqchip/*', 'service/patches/*.patch') }}
 
       - name: Works gate
         run: ci/test.sh

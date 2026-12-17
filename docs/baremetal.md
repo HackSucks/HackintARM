@@ -16,7 +16,7 @@ Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual GPU.
 | AArch64 with EL2 | XNU runs at EL1; Gatehouse/Trestle need EL2 | essentially all AArch64 SoCs |
 | **16 KB stage-1 granule** | XNU arm64 is 16K-only; no 4K build exists for macOS userspace | **hard filter** — check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default |
 | **PAC, or a PAC plan** | modern system binaries are arm64e-only | PAC is *optional* in Armv8.3, *mandatory* only in Armv9 |
-| GICv2/v3 | XNU expects Apple's **AIC**, not GIC | needs an AIC-over-GIC shim at EL2 (or an XNU port) |
+| GICv2/v3 | the VMApple XNU binds **GIC** (AppleARMGICv2/v3); the AVP tree is `gic,vmappl1` + `ARM,gicv3` | the machine file states `[gic] version` and the tree carries the matching compatible/regions; no AIC shim is needed for the VMApple kernel (that is only true of native Apple Silicon macOS) |
 | UEFI / unlockable boot | Trestle/Gatehouse loader + ADT | locked secure-boot SoCs are out |
 | NVMe + xHCI + NIC + GPU | usable desktop | GPU needs an open Vulkan driver |
 
@@ -151,14 +151,14 @@ growing defconfig:
 
 ```sh
 make tinyconfig
-scripts/kconfig/merge_config.sh -m .config targets/$TARGET/kernel.fragment
+scripts/kconfig/merge_config.sh -m .config machines/$TARGET/kernel.fragment
 make olddefconfig
 ```
 
-`targets/$TARGET/kernel.fragment` contains only what that board needs: one DRM
+`machines/$TARGET/kernel.fragment` contains only what that board needs: one DRM
 driver, one display path, one GPU driver, one transport, and no modules,
-networking, block layer, sound, or debugfs. `targets/$TARGET/budget.json` holds
-the table above and `targets/$TARGET/mesa.json` names the single Vulkan driver
+networking, block layer, sound, or debugfs. `machines/$TARGET/budget.json` holds
+the table above and `machines/$TARGET/mesa.json` names the single Vulkan driver
 (e.g. `panvk`, `turnip`, `v3dv`) and disables `llvmpipe` and every other ICD.
 The service is one statically linked musl binary used as `/init`; there is no
 init system, no shell, and no dynamic loader.
@@ -176,7 +176,7 @@ p99 under migration before adding any capacity-aware policy.
 1. Finish QEMU bring-up: input (QMP JSON fix) and the deterministic
    no-link/no-OOBE stall.
 2. Boot XNU to a serial console on real metal: Gatehouse/Trestle + ADT +
-   AIC-over-GIC + 16K. (Validate PAC story: native on Armv9, patch on A76.)
+   16K. (Validate PAC story: native on Armv9, patch on A76.)
 3. Storage / USB / input.
 4. GPU: tiny Linux guest + doorbell scheduling + KMS presentation; land the
    per-target size and runtime budget gates.

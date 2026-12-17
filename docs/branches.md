@@ -23,7 +23,7 @@ You never push to `testing` or `main` by hand: CI fast-forwards them.
   Lantern's reims-vgpu fork cross-builds for the service's `aarch64-musl`
   target.  This is what lets a change leave `experimental`.
 - **Works** (`ci/test.sh`, job `Test`): the service's mini Linux, `/init` and
-  initramfs build, and the on-disk size gates in `targets/<target>/budget.json`
+  initramfs build, and the on-disk size gates in `machines/<target>/budget.json`
   pass.  This is what lets a change reach `main`.
 - **Boot** (`ci/boot-check.sh`, job `Boot (self-hosted)`, optional): a headless
   QEMU boot on a self-hosted runner checks that Gatehouse hands over, the

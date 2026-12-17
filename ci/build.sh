@@ -26,12 +26,19 @@ JOBS="${JOBS:-$(nproc)}"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
 step "python parses"
-python3 -m compileall -q ci gatehouse/dt machines tools targets
+python3 -m compileall -q ci gatehouse/dt machines tools
 
 step "shell parses"
 while IFS= read -r f; do
 	bash -n "$f"
 done < <(git ls-files '*.sh' buildnrun)
+
+# The machine this build is for.  Gatehouse/Trestle compile one description
+# (machines/README.md); CI builds the bring-up machine unless MACHINE says
+# otherwise.
+MACHINE="${MACHINE:-qemu-virt}"
+export MACHINE
+step "machine: $MACHINE"
 
 step "Trestle (aarch64-none-elf, and the COFF Gatehouse links)"
 make -C trestle -j"$JOBS"
@@ -44,13 +51,25 @@ sys.path.insert(0, "machines")
 import machine
 for name in machine.list_machines():
     desc = machine.load(name)
-    print("  %s: %d windows, %d CPUs, timebase %d Hz"
-          % (desc.id, len(desc.windows), desc.cpus, desc.timebase_hz))
+    print("  %-10s gicv%d  %d CPUs%s  %d windows, timebase %d Hz"
+          % (desc.id, desc.gic_version, desc.cpus,
+             " (%s)" % ", ".join("%s x%d" % (c.name, c.count)
+                                 for c in desc.cpu_clusters)
+             if desc.cpu_clusters else "",
+             len(desc.windows), desc.timebase_hz))
 PY
+# The generated data is what is committed to the build, so fail if it is stale.
+python3 machines/gen_trestle.py --machine "$MACHINE" --check \
+	-o trestle/build/machines_gen.inc
+python3 machines/gen_trestle.py --all --check \
+	-o trestle/build/machines_all.inc
 make -C trestle adt-diff
 
 step "Gatehouse (a freestanding PE32+ UEFI application)"
 make -C gatehouse -j"$JOBS"
+# gh_machine.h is generated from the selected machine; fail if it is stale.
+python3 machines/gen_gh.py --machine "$MACHINE" --check \
+	-o gatehouse/build/gh_machine.h
 
 step "Lantern's reims-vgpu fork (aarch64-musl, what the service links)"
 # The cross-build needs the musl sysroot the service also uses; fetch-deps.sh

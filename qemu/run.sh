@@ -15,6 +15,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GH="$ROOT/gatehouse"
+# The machine this harness launches; its [boot] section supplies QEMU's -M and
+# -cpu (machines/<id>/machine.toml).  A board's own front-end replaces this.
+MACHINE_ID="${MACHINE_ID:-qemu-virt}"
+boot_field() { python3 "$ROOT/machines/boot.py" --machine "$MACHINE_ID" "$1"; }
 # The kernel image.  This must be the *kernel collection* (MH_FILESET): XNU's
 # kext loading, IOKit matching and the whole boot path below depend on the
 # collection layout.  A bare kernel (e.g. kernel.development.vmapple, the
@@ -41,7 +45,7 @@ MEM="${MEM:-3G}"
 # implementation gives the same accept/reject answers.  It is a bring-up speed
 # knob only -- real hardware runs the native instructions, so this is not
 # something the target needs or the ADT describes.
-CPU="${CPU:-max,sve=off,sme=off,pauth-impdef=on}"
+CPU="${CPU:-$(boot_field qemu-cpu)}"
 # Guest CPUs.  One by default: guest secondary bring-up runs through the
 # platform PMGR/PSCI path, which is not complete yet, so publishing more CPUs
 # than the machine can actually start would only stall the boot.  When that
@@ -225,7 +229,7 @@ mcopy -s -i "$ESPIMG" "$ESP/gatehouse" ::/gatehouse
 # memory map, so MEM is the only place a capacity is chosen and every value
 # here follows it.  The host adapter learns the window from the mailbox in
 # the guest's RAM, not from a hardcoded base.
-MACHINE="virt,gic-version=3,highmem-ecam=off"
+MACHINE="$(boot_field qemu-machine)"
 LANTERN_ARGS=()
 RAMFILE=""
 HOSTPID=""

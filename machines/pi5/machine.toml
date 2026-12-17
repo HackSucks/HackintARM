@@ -1,0 +1,71 @@
+# machines/pi5/machine.toml - Raspberry Pi 5 (BCM2712).
+#
+# STATUS: planned.  These are the SoC facts a port starts from (Cortex-A76,
+# a GIC-400, the BCM2712 peripheral window); the exact UART and PCIe windows
+# are checked against the board on the bench before it boots.  The point of the
+# file today is that it describes a *GICv2* machine, which the platform layer
+# and both ADT builders now support: XNU's AppleARMGICv2 binds to it where the
+# GICv3 machines get AppleARMGICv3.
+id = "pi5"
+kind = "board"
+description = """
+Raspberry Pi 5 (BCM2712): 4x Cortex-A76, GICv2, VideoCore VII.  Planned
+bring-up board; see docs/baremetal.md.
+"""
+
+[identity]
+model = "VirtualMac2,1"
+target_type = "VMA2MACOS"
+target_sub_type = "VMA2MACOSAP"
+manufacturer = "Apple Inc."
+device_tree_tag = "EmbeddedDeviceTrees-12661.1.5"
+serial_number = "HACKINTARM0001"
+mlb_serial_number = "HACKINTARM0001MLB"
+region_info = "LL/A"
+model_number = "HACKINTARM1"
+config_number = "HACKINTARM0001"
+regulatory_model_number = "HACKINTARM1"
+country_of_origin = "US"
+model_config = "HackintARM"
+secure_root_prefix = "md"
+time_stamp = "Thu Jan 1 00:00:00 UTC 2026"
+product_name = "HackintARM"
+unique_model = "VMA2MACOSAP"
+fdr_product_type = "VirtualMac2,1"
+boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+boot_args = "debug=0x14e -v -noprogress serial=3 cpus=4 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+
+# BCM2712's peripherals live high, above RAM, so the SoC window is the
+# peripheral slice and DRAM is a separate (low) range -- the platform reads
+# DRAM from /chosen, not from this window.
+[soc]
+base = 0x7C000000
+size = 0x04000000
+# The ARM generic counter on BCM2712.
+timebase_hz = 54000000
+
+[ram]
+base = 0x00000000
+size = 0x200000000
+
+# GIC-400: a GICv2.  There is no redistributor; the second region is the
+# banked CPU interface, and the platform publishes it in that slot.
+[gic]
+version = 2
+dist = 0x7FFF9000
+dist_size = 0x1000
+cpu = 0x7FFFA000
+cpu_size = 0x2000
+cpus = 4
+
+[panic]
+base = 0x00000000
+size = 0x00000000
+
+[nvram]
+size = 8192
+
+[[window]]
+name = "uart0"
+phys = 0x7D001000
+size = 0x200

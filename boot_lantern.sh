@@ -19,10 +19,22 @@
 #   QEMU_EXTRA  extra QEMU arguments (the harness already adds the one display)
 #   MON       QEMU monitor socket (default /tmp/qmon.sock)
 #   TAG       log tag (default timestamp)
+#   MACHINE   machine id under machines/ (default qemu-virt); its [boot]
+#             section supplies -M, -cpu and the service earlycon
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
+
+# The machine this boot describes.  Everything machine-specific -- QEMU's -M
+# and -cpu, the ADT builder's machine, the service's earlycon -- comes from
+# machines/<MACHINE>/machine.toml instead of being hard-coded here.  A board's
+# own front-end replaces this script.
+MACHINE=${MACHINE:-qemu-virt}
+boot_field() { python3 "$ROOT/machines/boot.py" --machine "$MACHINE" "$1"; }
+QEMU_MACHINE=${QEMU_MACHINE:-$(boot_field qemu-machine) || exit 1}
+QEMU_CPU=${QEMU_CPU:-$(boot_field qemu-cpu) || exit 1}
+EARLYCON=${EARLYCON:-$(boot_field earlycon) || exit 1}
 
 # lantern-host opens its display window through SDL.  Without a display in its
 # environment ("No available video device") no window opens and the library
@@ -104,6 +116,7 @@ if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; the
 	fi
 	python3 "$ROOT/gatehouse/dt/build_adt.py" \
 		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
+		--machine "$MACHINE" \
 		--cpus "$CPUS" --gsrp syscfg --root "$ROOTIMG" \
 		${ADT_MODEL:+--model "$ADT_MODEL"} \
 		${ADT_CHIP:+--soc-name "$ADT_CHIP"} \
@@ -150,8 +163,8 @@ if [ "${SVC}" = 1 ]; then
 	DUMP=$ROOT/build/run/machine.dtb
 	rm -f "$DUMP"
 	timeout 10 qemu-system-aarch64 \
-		-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m,dumpdtb=$DUMP" \
-		-accel tcg -cpu "max,sve=off,sme=off,pauth-impdef=on" -m "$MEM" \
+		-M "$QEMU_MACHINE,dumpdtb=$DUMP" \
+		-accel tcg -cpu "$QEMU_CPU" -m "$MEM" \
 		-smp "$TOTAL_CPUS" -display none -S >/dev/null 2>&1 || true
 	if [ ! -s "$DUMP" ]; then
 		echo "service: could not dump QEMU's machine tree" >&2
@@ -159,7 +172,7 @@ if [ "${SVC}" = 1 ]; then
 	fi
 	python3 "$ROOT/gatehouse/dt/build_service_dtb.py" --in "$DUMP" \
 		--out "$ROOT/build/run/service.dtb" --cpu "$SVC_CPU" \
-		--bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 rdinit=/init loglevel=7$SVC_EXTRA" >/dev/null
+		--bootargs "console=ttyAMA0,115200 earlycon=$EARLYCON rdinit=/init loglevel=7$SVC_EXTRA" >/dev/null
 	mcopy -o -i "$ROOT/build/esp.img" "$SK" ::/gatehouse/service-kernel \
 		>/dev/null 2>&1 || { echo "service: ESP too small for service-kernel" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$SI" ::/gatehouse/service-initramfs \
@@ -349,9 +362,9 @@ else
 fi
 qemu-system-aarch64 \
 	-accel "tcg,thread=multi,tb-size=$TB_SIZE" \
-	-M "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m,memory-backend=lantern_ram" \
+	-M "$QEMU_MACHINE,memory-backend=lantern_ram" \
 	-object "memory-backend-file,id=lantern_ram,size=$MEM,mem-path=$SHM_FILE,share=on" \
-	-cpu "max,sve=off,sme=off,pauth-impdef=on" \
+	-cpu "$QEMU_CPU" \
 	-m "$MEM" \
 	-smp "$TOTAL_CPUS" \
 	-boot order= \

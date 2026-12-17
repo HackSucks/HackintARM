@@ -12,7 +12,7 @@ the same way locally and in GitHub Actions; the workflows in
 | `boot-check.sh` | boots a headless QEMU and checks the display path | optional self-hosted job |
 | `promote.sh` | fast-forwards one branch to another | the promotion jobs |
 | `merge-window.sh` | marks a merge window open or closed | `.github/workflows/merge-window.yml` |
-| `check-sizes.py` | the on-disk budgets in `targets/<target>/budget.json` | `make -C service check-sizes` |
+| `check-sizes.py` | the on-disk budgets in `machines/<target>/budget.json` | `make -C service check-sizes` |
 
 ## Running locally
 

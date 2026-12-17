@@ -4,7 +4,7 @@
 # service/Makefile - the co-located GPU service.
 #
 # One static musl binary as /init, packed as an initramfs, booted on top of the
-# target's mini Linux (tinyconfig + targets/$(TARGET)/kernel.fragment).  The
+# target's mini Linux (tinyconfig + machines/$(TARGET)/kernel.fragment).  The
 # first slice scans out a test pattern through KMS, which is what proves the
 # service owns the display path on a target.
 #
@@ -70,7 +70,7 @@ all: $(OUT)/service.img
 # ---- the target's mini Linux ----------------------------------------------
 kernel: $(KERNEL_IMAGE)
 
-$(KERNEL_IMAGE): $(ROOT)/targets/$(TARGET)/kernel.fragment
+$(KERNEL_IMAGE): $(ROOT)/machines/$(TARGET)/kernel.fragment
 $(KERNEL_IMAGE): $(ROOT)/service/irqchip/irq-lantern.c
 $(KERNEL_IMAGE): $(KERNEL_PATCHES)
 	for p in $(KERNEL_PATCHES); do \
@@ -92,7 +92,7 @@ $(KERNEL_IMAGE): $(KERNEL_PATCHES)
 	    echo 'obj-y += irq-lantern.o' >> $(KERNEL_SRC)/drivers/irqchip/Makefile
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) tinyconfig
 	$(KERNEL_SRC)/scripts/kconfig/merge_config.sh -m -O $(KERNEL_SRC) \
-	    $(KERNEL_SRC)/.config $(ROOT)/targets/$(TARGET)/kernel.fragment
+	    $(KERNEL_SRC)/.config $(ROOT)/machines/$(TARGET)/kernel.fragment
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) olddefconfig
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) -j$(NPROC) Image
 

@@ -50,9 +50,16 @@ def generate(m, out):
 
     w("/* The interrupt controller: distributor, redistributor frames, and the\n"
       " * paravirtual window the service's irqchip is mapped at. */\n")
+    w("#define GH_GIC_VERSION          %d\n" % m.gic_version)
     w("#define GH_GICD_BASE            %s\n" % ull(m.gic_dist))
-    w("#define GH_GICR0_BASE           %s\n" % ull(m.gic_redist))
-    w("#define GH_GICR_SIZE            %s\n" % ull(m.gic_redist_frame))
+    if m.gic_version >= 3:
+        w("#define GH_GICR0_BASE           %s\n" % ull(m.gic_redist))
+        w("#define GH_GICR_SIZE            %s\n" % ull(m.gic_redist_frame))
+    else:
+        # GICv2 has a banked CPU interface instead of per-CPU redistributor
+        # frames; the front-end's vGIC path uses it when GH_GIC_VERSION is 2.
+        w("#define GH_GICC_BASE            %s\n" % ull(m.gic_cpu))
+        w("#define GH_GICC_SIZE            %s\n" % ull(m.gic_cpu_size))
     w("#define GH_PV_BASE              GH_GICD_BASE\n\n")
 
     w("/* DRAM, for diagnostics that must not touch a non-RAM physical. */\n")

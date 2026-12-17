@@ -1,36 +1,64 @@
 # Machine descriptions
 
-A machine is one directory, `machines/<id>/`, whose `machine.toml` says where
-that machine's hardware is and what it calls itself.  Adding a machine should
-mean writing that file (and, for the co-located service, the small
-`targets/<id>/` config), not writing new code.  Everything that consumes the
-description is machine-independent:
+A machine is one directory, `machines/<id>/`.  `machine.toml` says where that
+machine's hardware is and what it calls itself; the rest of the directory is
+the co-located service's configuration for that machine (kernel fragment, Mesa
+ICD, size budget).  Adding a machine should mean writing data files, not code.
+
+```
+machines/<id>/
+  machine.toml        the hardware map and identity (this document)
+  kernel.fragment     the service's Linux config   (if it runs the service)
+  mesa.json           the one Vulkan ICD           (if it runs the service)
+  budget.json         the service's size gates     (if it runs the service)
+```
+
+Everything that consumes `machine.toml` is machine-independent:
 
 ```
 machines/<id>/machine.toml
         │
-        ├── gatehouse/dt/build_adt.py     the ADT Gatehouse hands XNU today
-        │       └── --machine <id>        (byte-for-byte the same tree as before)
+        ├── gatehouse/dt/build_adt.py     the ADT Gatehouse hands XNU
+        │       └── --machine <id>
         │
-        └── machines/gen_trestle.py       generated C for Trestle
-                └── trestle/build/machines_gen.inc
-                        └── trestle/src/machines.c
+        ├── machines/gen_trestle.py       generated C for Trestle
+        │       └── trestle/build/machines_gen.inc
+        │               └── trestle/src/machines.c
+        │
+        └── machines/gen_gh.py            Gatehouse's front-end constants
+                └── gatehouse/build/gh_machine.h
 ```
 
-Both consumers read the same file, so the two device trees can no longer drift
-(the `trestle/Makefile`'s `adt-diff` target checks that they agree, node for
-node and property for property).
+Both ADT builders read the same file, so the two trees cannot drift (the
+`trestle/Makefile`'s `adt-diff` target checks that they agree, node for node and
+property for property).  `build_adt.py` builds the bring-up (QEMU-family) tree;
+the AVP description exists for Trestle, which emulates the devices behind its
+windows.
 
-`build_adt.py` builds the bring-up (QEMU-family) tree and needs the windows
-that tree publishes; the AVP description exists for Trestle, which emulates the
-devices behind those windows.
+## One build is one machine
+
+Gatehouse and Trestle are built for **one** machine at a time: the boot path
+must be exactly that board's map, not a table of every machine.  The build sets
+`MACHINE=<id>` (default `qemu-virt`):
+
+```sh
+make -C gatehouse MACHINE=pi5
+make -C trestle   MACHINE=pi5
+```
+
+`gen_trestle.py --machine <id>` emits only that description plus
+`trestle_machine_selected()`, which the boot calls; `gen_gh.py` emits only that
+machine's console, GIC, DRAM, timer and paravirtual windows.  A machine the
+loader cannot yet back (one without the windows Gatehouse needs) fails at
+generation time, naming the missing window.  The model tests use
+`gen_trestle.py --all` to build and compare every description.
 
 ## The file
 
-`machine.toml` has three kinds of thing: scalars, the identity, and device
-windows.  Addresses are **absolute physical addresses** (what a board's manual
-gives you); each consumer subtracts the SoC base where its format wants a
-relative one.
+`machine.toml` has scalars, the identity, the CPU/interrupt-controller geometry,
+and device windows.  Addresses are **absolute physical addresses** (what a
+board's manual gives you); each consumer subtracts the SoC base where its format
+wants a relative one.
 
 ```toml
 id = "qemu-virt"          # also the directory name
@@ -51,12 +79,34 @@ timebase_hz = 1000000000  # CNTFRQ: the kernel's whole time base
 base = 0x40000000         # a template; the boot's firmware map overrides it
 size = 0x180000000
 
-[gic]                     # GICv3 distributor and redistributor frames
+# The interrupt controller.  version = 3 (the default) is GICv3: a
+# redistributor frame per CPU.  version = 2 is GICv2: no redistributor, a banked
+# CPU interface instead.  XNU ships both drivers (AppleARMGICv3/v2); the tree
+# publishes the matching compatible strings and the second "reg" region.
+[gic]
+version = 3
 dist = 0x08000000
 dist_size = 0x10000
-redist = 0x080A0000
-redist_frame = 0x20000     # one 128 KiB frame per CPU
+redist = 0x080A0000        # GICv3 only
+redist_frame = 0x20000     # one 128 KiB frame per CPU (GICv3 only)
+# cpu = 0x...              # GICv2 only: the banked CPU interface
+# cpu_size = 0x2000
 cpus = 6
+
+# A heterogeneous SoC lists its clusters.  Each CPU node then gets its MPIDR
+# affinity level 1 (aff1 = the cluster), its linear cpu-id, and the Apple
+# topology properties XNU's ml_parse_cpu_topology() reads.  A homogeneous
+# machine omits this table and gets one implicit linear cluster, which is
+# exactly what the reference platform describes.
+# [[cpu-cluster]]
+# name = "efficiency"
+# count = 4
+# aff1 = 0                 # MPIDR_EL1 affinity level 1
+# type = "E"              # "cluster-type" (optional)
+# frequency_hz = 1800000000
+# die = 0                  # "die-cluster-id" (optional, default 0)
+# l2_cache_size = 0x100000 # "l2-cache-size" (optional)
+# compatible = "ARM,v8"    # optional, default ARM,v8
 
 [panic]                   # iBoot's panic region; boot layout may override
 base = 0x86804000
@@ -82,32 +132,38 @@ size = 0x2eff0000
 pci = 0x10000000
 ```
 
-The `--check` mode of the generator fails if the committed description does not
-regenerate; the loader (`machines/machine.py`) validates sizes, overlaps and
-that every non-bus window is inside the SoC window.
+The `--check` mode of each generator fails if the committed output would
+change; the loader (`machines/machine.py`) validates sizes, overlaps, that every
+non-bus window and GIC region is inside the SoC window, and that cluster ids are
+unique.
 
 ## Adding a machine
 
 1. Copy the closest `machines/<id>/machine.toml` and change the hardware.
-2. If it runs the co-located service, add `targets/<id>/` (kernel fragment,
-   `mesa.json`, `budget.json`); the two share the id.
+2. If it runs the co-located service, add `kernel.fragment`, `mesa.json` and
+   `budget.json` beside it in the same directory.
 3. Provide a boot/flash path for it (today `boot_lantern.sh` is QEMU; a board's
-   is the next piece of the port, see below).
+   is still a seam, see below).
 4. `make -C trestle adt-diff` and `ci/build.sh` prove the two trees still agree
    and every description loads.
 
+`machines/pi5` and `machines/rk3588` are the two planned boards.  They exist to
+exercise the parts of the schema the QEMU bring-up does not: Pi 5 is a GICv2
+machine, and RK3588 is heterogeneous (4x Cortex-A55 + 4x Cortex-A76).  Their
+addresses are marked "planned" and are checked against the board on the bench
+before it boots.
+
 ## What is still machine-specific code (the road to bare metal)
 
-The machine file covers the ADT and Trestle.  The remaining QEMU coupling, in
-the order it has to be retired for a board:
+The machine file covers both device trees and the loader's front-end constants.
+The remaining coupling, in the order a board port retires it:
 
 | Where | What | Next step |
 |---|---|---|
-| `gatehouse/include/gh.h`, `src/uart.c`, `src/stage2.c`, `src/svgic.c`, `src/pvirq.c`, `src/sched.c`, `src/lib.c` | compile-time addresses (GIC bases, PL011, AES, Lantern windows, RAM bounds) | have Gatehouse select a `trestle_machine` at boot and read these from it (`lantern.c` already does this for the Lantern windows) |
-| `trestle/src/boot.c`, `trestle/src/platform_nodes.c` | the device list and the irq-controller/MSI-frame *kind* | put the device set and the irqchip kind on `trestle_machine`; add an AIC-over-GIC shim for XNU on non-Apple hardware |
+| `trestle/src/boot.c`, `trestle/src/platform_nodes.c` | the registered device-model list; nodes are already conditional on the machine's windows | a board supplies only the models it has; the list is machine-independent today, but a board with no PCIe must be able to say so (it does, by omitting the window) |
 | `gatehouse/src/main.c` | the EDK2 VirtioGpuDxe GOP shim | keep it behind a firmware/board `kind`; a native loader or a board UEFI needs its own framebuffer discovery |
-| `boot_lantern.sh`, `qemu/run.sh`, `dt/build_service_dtb.py` | the QEMU boot/flash flow and the service DTB derived from QEMU's dumped tree | a per-machine `boot` script and a real board FDT source for the service |
-| `targets/<id>` | separate from `machines/<id>` today | fold the service target into the machine directory |
+| `boot_lantern.sh`, `qemu/run.sh`, `dt/build_service_dtb.py` | the QEMU boot/flash flow and the service DTB derived from QEMU's dumped tree | a per-machine (`kind`) boot script and a real board FDT source for the service |
+| `gatehouse/src/stage2.c`, `src/svgic.c`, `src/pvirq.c` | the EL2 GICv3 vGIC path | a GICv2 variant behind `GH_GIC_VERSION`, which `gen_gh.py` already emits |
 
 None of those are needed to add a *machine description*: the description is
 already the input both tree builders use.

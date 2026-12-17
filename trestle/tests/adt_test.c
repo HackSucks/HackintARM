@@ -9,9 +9,11 @@
 // bring-up machine, asserts the properties the boot path actually depends on
 // (the console phandle, the GIC's two regions, the panic log, the boot seed,
 // the NVRAM store), then does the same for the Apple virtual platform's
-// description and checks the AVP devices appear there and only there.  Finally
-// it exercises the device models directly: the PL031's registers and match
-// interrupt, and the PSCI conduit.
+// description and checks the AVP devices appear there and only there.  It also
+// builds the two planned boards' trees, which exercises a GICv2 controller
+// (Pi 5) and a heterogeneous CPU topology (RK3588).  Finally it exercises the
+// device models directly: the PL031's registers and match interrupt, and the
+// PSCI conduit.
 //
 // Given a path argument it also writes the serialised bring-up tree there so
 // tools/adt_diff.py can compare it property by property with the tree
@@ -69,6 +71,22 @@ static u64 prop_u64(const trestle_adt *adt, const char *path, const char *name)
     for (int i = 7; i >= 0; i--)
         value = (value << 8) | v[i];
     return value;
+}
+
+// Whether a concatenated string-list property ("compatible") contains `s`.
+static int string_list_has(const u8 *v, usize length, const char *s)
+{
+    usize i = 0;
+
+    while (i < length) {
+        const char *p = (const char *)(v + i);
+        usize       n = strlen(p);
+
+        if (strcmp(p, s) == 0)
+            return 1;
+        i += n + 1;
+    }
+    return 0;
 }
 
 static void build_into(trestle_adt *adt, const trestle_machine *m)
@@ -300,6 +318,8 @@ int main(int argc, char **argv)
     const u8                  *v;
     u64                        value;
     u64                        base;
+    usize                      report_nodes = 0;
+    usize                      report_props = 0;
 
     // ------------------------------------------------------------------
     // The bring-up machine's tree.
@@ -318,6 +338,12 @@ int main(int argc, char **argv)
            TRESTLE_OK);
     assert(written > 0);
     assert(written == trestle_adt_size(&adt));
+
+    // Keep the bring-up tree's stats for the final line: the tree written for
+    // adt_diff is this one, even though the later sections build the other
+    // machines into the same builder.
+    report_nodes = adt.node_count;
+    report_props = adt.prop_count;
 
     // This machine has QEMU's devices and the paravirtual ones its windows
     // back (the AES/XART engine, the sealed registers and the Lantern GPU),
@@ -412,6 +438,74 @@ int main(int argc, char **argv)
     assert(prop_u64(&adt, "/pram", "reg") == 0x80000000ull);
 
     // ------------------------------------------------------------------
+    // The two planned boards: the same platform, two controllers and two
+    // CPU topologies.  Pi 5 is a GICv2 machine, so the second GIC region is
+    // the banked CPU interface and the compatible list selects
+    // AppleARMGICv2.  RK3588 is heterogeneous: two clusters, MPIDR affinity
+    // level 1 in "reg", and the Apple topology properties.
+    // ------------------------------------------------------------------
+    assert(trestle_adt_init(&adt, data, sizeof(data), props,
+                            TRESTLE_ARRAY_SIZE(props), nodes,
+                            TRESTLE_ARRAY_SIZE(nodes)) == TRESTLE_OK);
+    m = trestle_machine_pi5();
+    build_into(&adt, m);
+    check_platform_contract(&adt, m);
+    assert(m->gic_version == 2);
+    v = prop(&adt, "/arm-io/gic", "compatible", &length);
+    assert(v != 0 && string_list_has(v, length, "ARM,gicv2"));
+    assert(!string_list_has(v, length, "ARM,gicv3"));
+    v = prop(&adt, "/arm-io/gic", "reg", &length);
+    assert(v != 0 && length == 32);
+    // The second region is the CPU interface, SoC-relative; "reg" is
+    // <dist offset, dist size, cpu offset, cpu size>, each a 64-bit cell.
+    {
+        u64 r0 = 0, r2 = 0;
+
+        for (int i = 7; i >= 0; i--)
+            r0 = (r0 << 8) | v[i];
+        for (int i = 7; i >= 0; i--)
+            r2 = (r2 << 8) | v[16 + i];
+        assert(r0 == m->gic_dist_offset);
+        assert(r2 == m->gic_cpu_offset);
+    }
+    assert(trestle_adt_find(&adt, "/cpus/cpu3") != TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/cpus/cpu4") == TRESTLE_ADT_NO_NODE);
+    assert(prop_u32(&adt, "/cpus/cpu0", "reg") == 0);
+
+    assert(trestle_adt_init(&adt, data, sizeof(data), props,
+                            TRESTLE_ARRAY_SIZE(props), nodes,
+                            TRESTLE_ARRAY_SIZE(nodes)) == TRESTLE_OK);
+    m = trestle_machine_rk3588();
+    build_into(&adt, m);
+    check_platform_contract(&adt, m);
+    assert(m->gic_version == 3);
+    assert(m->cpu_cluster_count == 2);
+    v = prop(&adt, "/arm-io/gic", "compatible", &length);
+    assert(v != 0 && string_list_has(v, length, "ARM,gicv3"));
+    v = prop(&adt, "/arm-io/gic", "reg", &length);
+    assert(v != 0 && length == 32);
+    assert(trestle_adt_find(&adt, "/cpus/cpu7") != TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/cpus/cpu8") == TRESTLE_ADT_NO_NODE);
+    // cpu0..3 are cluster 0 (aff1 0), cpu4..7 cluster 1 (aff1 1).
+    assert(prop_u32(&adt, "/cpus/cpu0", "reg") == 0x000);
+    assert(prop_u32(&adt, "/cpus/cpu3", "reg") == 0x003);
+    assert(prop_u32(&adt, "/cpus/cpu4", "reg") == 0x100);
+    assert(prop_u32(&adt, "/cpus/cpu7", "reg") == 0x103);
+    assert(prop_u32(&adt, "/cpus/cpu5", "cpu-id") == 5);
+    assert(prop_u32(&adt, "/cpus/cpu5", "cluster-core-id") == 1);
+    assert(prop_u32(&adt, "/cpus/cpu5", "die-cluster-id") == 0);
+    assert(prop_u32(&adt, "/cpus/cpu0", "cluster-core-id") == 0);
+    v = prop(&adt, "/cpus/cpu5", "cluster-type", &length);
+    assert(v != 0 && strcmp((const char *)v, "P") == 0);
+    v = prop(&adt, "/cpus/cpu0", "cluster-type", &length);
+    assert(v != 0 && strcmp((const char *)v, "E") == 0);
+    // The timer is one machine-wide counter; the cluster clock is per cluster.
+    assert(prop_u64(&adt, "/cpus/cpu5", "timebase-frequency") ==
+           m->timebase_hz);
+    assert(prop_u64(&adt, "/cpus/cpu5", "clock-frequency") == 2400000000ull);
+    assert(prop_u64(&adt, "/cpus/cpu0", "clock-frequency") == 1800000000ull);
+
+    // ------------------------------------------------------------------
     // The models themselves.
     // ------------------------------------------------------------------
     m = trestle_machine_qemu_virt();
@@ -488,7 +582,7 @@ int main(int argc, char **argv)
            TRESTLE_PSCI_NOT_SUPPORTED);
 
     printf("adt_test: OK (%lu bytes, %lu nodes, %lu props)\n",
-           (unsigned long)written, (unsigned long)adt.node_count,
-           (unsigned long)adt.prop_count);
+           (unsigned long)written, (unsigned long)report_nodes,
+           (unsigned long)report_props);
     return 0;
 }

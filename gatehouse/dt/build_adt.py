@@ -539,10 +539,17 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
     UART_SIZE = machine.win("uart0").size
     GICD_PHYS = machine.gic_dist
     GICD_SIZE = machine.gic_dist_size
+    # GICv3 has a redistributor frame per CPU; GICv2 has a banked CPU
+    # interface instead.  Either way the platform maps the distributor then
+    # that second region, and the machine file says which one it has.
+    GIC_VERSION = machine.gic_version
     GICR_PHYS = machine.gic_redist
     GICR_FRAME = machine.gic_redist_frame
-    GICV2M_PHYS = machine.win("gic-msi-frame").phys
-    GICV2M_SIZE = machine.win("gic-msi-frame").size
+    GICC_PHYS = machine.gic_cpu
+    GICC_SIZE = machine.gic_cpu_size
+    GICV2M = machine.window("gic-msi-frame")
+    GICV2M_PHYS = GICV2M.phys if GICV2M else 0
+    GICV2M_SIZE = GICV2M.size if GICV2M else 0
     PL031_PHYS = machine.win("pl031-rtc").phys
     PL031_SIZE = machine.win("pl031-rtc").size
     AES0_PHYS = machine.win("aes0").phys
@@ -595,27 +602,38 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
         ("reg", u64(UART_PHYS - SOC_BASE, UART_SIZE)),
     )
 
-    # pe_init_fiq() walks the GICR frames at 0x20000 stride looking for the
-    # frame whose GICR_TYPER affinity matches MPIDR_EL1 & 0xffff, so the
-    # region has to cover CPU 0's frame (0x080A0000) with room to spare.
+    # pe_init_fiq() maps the distributor and then the second region out of
+    # this node's "reg": on a GICv3 that is a run of redistributor frames at
+    # 0x20000 stride, and it looks for the frame whose GICR_TYPER affinity
+    # matches MPIDR_EL1 & 0xffff, so the region has to cover CPU 0's frame with
+    # room to spare.  On a GICv2 the second region is the banked CPU interface
+    # (there is no redistributor), and XNU's AppleARMGICv2 binds to the v2
+    # compatible strings.  The machine file says which controller it has.
     #
     # The "interrupt-controller"/"device_type"/"#interrupt-cells" properties
     # are what Apple's own interrupt-controller driver (AppleARMGIC on Apple
     # Silicon, gic,vmappl1 on the AVP) matches on; without them IOKit never
     # publishes an IOInterruptController and every client of
-    # IOService::registerInterrupt waits for it.  "arm,gic-v3" is kept in the
-    # compatible list for iBoot-compatible matchers.
+    # IOService::registerInterrupt waits for it.  The generic "arm,gic-vN" is
+    # kept in the compatible list for iBoot-compatible matchers.
+    gic_regions = [GICD_PHYS - SOC_BASE, GICD_SIZE]
+    if GIC_VERSION >= 3:
+        gic_regions += [GICR_PHYS - SOC_BASE, GICR_FRAME * cpus]
+        gic_compat = s("gic,vmappl1") + s("ARM,gicv3") + s("arm,gic-v3")
+    else:
+        gic_regions += [GICC_PHYS - SOC_BASE, GICC_SIZE]
+        gic_compat = s("gic,vmappl1") + s("ARM,gicv2") + s("arm,cortex-a15-gic")
+    if GICV2M is not None:
+        gic_regions += [GICV2M_PHYS - SOC_BASE, GICV2M_SIZE]
     gic = node(
         "gic",
-        ("compatible", s("gic,vmappl1") + s("ARM,gicv3") + s("arm,gic-v3")),
+        ("compatible", gic_compat),
         ("interrupt-controller", s("master")),
         ("#interrupt-cells", u32(2)),
         ("#address-cells", u32(0)),
         ("device_type", s("interrupt-controller")),
         ("AAPL,phandle", u32(PHANDLE_GIC)),
-        ("reg", u64(GICD_PHYS - SOC_BASE, GICD_SIZE,
-                    GICR_PHYS - SOC_BASE, GICR_FRAME * cpus,
-                    GICV2M_PHYS - SOC_BASE, GICV2M_SIZE)),
+        ("reg", u64(*gic_regions)),
     )
 
     # The RTC.  QEMU virt has a real PL031; the authentic AVP carries both
@@ -687,7 +705,9 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
     # behind it, so it is published.  The machine also backs the MSI frame now
     # (QEMU's GICv2m, published as the GIC's third reg region and selected by
     # msi-frame-index below), so the virtio transport uses MSI rather than
-    # INTx; see PCIE_INTX_LINES and GICV2M_PHYS above.
+    # INTx; see PCIE_INTX_LINES and GICV2M above.
+    msi_index_props = ((("msi-frame-index", u32(2)),)
+                       if GICV2M is not None else ())
     pcie = node(
         "pcie",
         ("compatible", s("pcie,vmapple1")),
@@ -725,10 +745,11 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
         # PCIE_INTX_LINES above.  A driver that does not know the property
         # ignores it, and Gatehouse reads it back before it patches the kernel.
         ("interrupt-line-count", u32(PCIE_INTX_LINES)),
-        # Select the GIC's third reg region (see GICV2M_PHYS) as the MSI
+        # Select the GIC's third reg region (see GICV2M above) as the MSI
         # frame.  This is the authentic AVP value: the reference tree has the
         # same property with the same 2, pointing at its own v2m-shaped frame.
-        ("msi-frame-index", u32(2)),
+        # A machine without the frame has no MSI path and no property.
+        *msi_index_props,
         ("device-interrupt-parent", u32(PHANDLE_GIC)),
     )
 
@@ -825,33 +846,77 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
     # -- and the count is chosen once, by the caller, so the boot-arg below and
     # the GICR region size stay in step with it.
     cpu_nodes = []
-    for i in range(cpus):
-        cpu_nodes.append(node(
-            "cpu%d" % i,
-            # cpu0 is the boot CPU; every other CPU is "waiting" for XNU to
-            # bring it online through PSCI, exactly as iBoot's ADT describes
-            # the real machine (cpu0 running, cpu1.. cpuN waiting).  Marking a
-            # secondary "running" makes XNU believe it is already up: it counts
-            # the CPU but never issues CPU_ON, and then dlil_init waits forever
-            # for a dlil thread that can never be scheduled.
-            ("state", s("running") if i == 0 else s("waiting")),
-            ("compatible", s("ARM,v8")),
+
+    def cpu_node(index, cluster, core):
+        if cluster is not None and cluster.state:
+            state = s(cluster.state)
+        else:
+            state = s("running") if index == 0 else s("waiting")
+        if cluster is not None and cluster.compatible:
+            compat = cluster.compatible
+            if isinstance(compat, str):
+                compat = [compat]
+            compat = b"".join(s(x) for x in compat)
+        else:
+            compat = s("ARM,v8")
+        freq = TIMEBASE_HZ
+        if cluster is not None and cluster.frequency_hz:
+            freq = cluster.frequency_hz
+        # reg is the MPIDR the CPU reports: affinity level 1 is the cluster,
+        # level 0 is the core within it.  A homogeneous machine's implicit
+        # cluster has aff1 0, so reg is the linear index there.
+        if cluster is not None:
+            mpidr = (cluster.aff1 << 8) | (core & 0xff)
+        else:
+            mpidr = index
+        props = [
+            ("state", state),
+            ("compatible", compat),
             ("interrupt-parent", u32(PHANDLE_GIC)),
             ("interrupts", u32(0x1, 0x1, 0x17, 0x1, 0x1, 0x1)),
-            ("cpu-id", u32(i)),
-            ("reg", u32(i)),
+            ("cpu-id", u32(index)),
+            ("reg", u32(mpidr)),
             ("device_type", s("cpu")),
-            ("AAPL,phandle", u32(PHANDLE_CPU0 + i)),
+            ("AAPL,phandle", u32(PHANDLE_CPU0 + index)),
             ("timebase-frequency", u64(TIMEBASE_HZ)),
-            ("clock-frequency", u64(TIMEBASE_HZ)),
+            ("clock-frequency", u64(freq)),
             ("memory-frequency", u64(TIMEBASE_HZ)),
             ("peripheral-frequency", u64(TIMEBASE_HZ)),
             ("fixed-frequency", u64(TIMEBASE_HZ)),
             ("bus-frequency", u64(TIMEBASE_HZ)),
-            ("cpu-version", u32(0)),
-            # An empty property: XNU reads its presence, not its value.
-            ("function-enable_core", b""),
-        ))
+            ("cpu-version", u32(cluster.cpu_version if cluster else 0)),
+        ]
+        # The Apple topology properties.  A heterogeneous SoC declares them per
+        # cluster; a homogeneous machine leaves them out, so its tree is exactly
+        # what the reference platform describes.
+        if cluster is not None:
+            props += [
+                ("die-cluster-id", u32(cluster.die)),
+                ("cluster-core-id", u32(core)),
+            ]
+            if cluster.type:
+                props.append(("cluster-type", s(cluster.type)))
+            if cluster.l2_cache_size:
+                props.append(("l2-cache-size", u32(cluster.l2_cache_size)))
+        # An empty property: XNU reads its presence, not its value.
+        props.append(("function-enable_core", b""))
+        return node("cpu%d" % index, *props)
+
+    if machine.cpu_clusters:
+        # A heterogeneous machine: walk the clusters, truncating at the count
+        # the boot actually provides.
+        index = 0
+        for cluster in machine.cpu_clusters:
+            for core in range(cluster.count):
+                if index >= cpus:
+                    break
+                cpu_nodes.append(cpu_node(index, cluster, core))
+                index += 1
+            if index >= cpus:
+                break
+    else:
+        for i in range(cpus):
+            cpu_nodes.append(cpu_node(i, None, i))
 
     cpus_node = node(
         "cpus",

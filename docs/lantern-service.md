@@ -4,7 +4,7 @@ This is a separate subproject from the XNU bring-up. Linux is not ours; the
 part we design is **this use of it**: a firmware-class service that owns the
 GPU and scanout for Lantern while XNU keeps the whole SoC.
 
-The SoC-side reasons (16K granule, PAC, AIC shim, ADT) are in
+The SoC-side reasons (16K granule, PAC, GIC, ADT) are in
 [`baremetal.md`](baremetal.md). This page records the service's own decisions.
 
 ## Shape
@@ -72,7 +72,7 @@ an idle service costs nothing. The HVC's `x0` tells the thread whether a slice
 ran and whether the service parked, so it sleeps instead of spinning.
 
 The service itself has a development shelf that needs no real hardware:
-`service/` boots a mini Linux on QEMU `virt` (target `targets/qemu-virt`) whose
+`service/` boots a mini Linux on QEMU `virt` (target `machines/qemu-virt`) whose
 musl `/init` owns KMS scanout through virtio-gpu, with no Lantern host
 and no Apple guest. See `service/README.md`.
 
@@ -92,11 +92,11 @@ actually needs.
 
 ```sh
 make tinyconfig
-scripts/kconfig/merge_config.sh -m .config targets/$TARGET/kernel.fragment
+scripts/kconfig/merge_config.sh -m .config machines/$TARGET/kernel.fragment
 make olddefconfig
 ```
 
-`targets/$TARGET/` holds:
+`machines/$TARGET/` holds:
 
 - `kernel.fragment` — one DRM driver, one display path, no modules, no
   networking/block/sound/USB/PCI;

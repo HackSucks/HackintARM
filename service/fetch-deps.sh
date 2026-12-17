@@ -7,7 +7,7 @@
 # large), musl, and the target's uapi headers (installed by the service
 # Makefile).  This fetches the first two and builds an aarch64 musl sysroot
 # using the host's `aarch64-linux-gnu-` cross prefix.  The kernel is built by
-# `make -C service kernel`, from tinyconfig plus targets/<target>/kernel.fragment.
+# `make -C service kernel`, from tinyconfig plus machines/<target>/kernel.fragment.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

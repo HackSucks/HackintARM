@@ -8,7 +8,7 @@ budgets are in [`docs/lantern-service.md`](../docs/lantern-service.md) and
 
 ## First slice: scanout on QEMU `virt`
 
-`targets/qemu-virt` is the one target that needs no real hardware.  Its display
+`machines/qemu-virt` is the one target that needs no real hardware.  Its display
 path is QEMU's own virtio-gpu, so the service's KMS scanout lands on the QEMU GTK
 window -- the same shape the bare-metal targets use, with a different panel.
 This slice proves the service can own scanout on a target:
@@ -23,15 +23,15 @@ machine, a stock virtio-gpu, and the service as PID 1.
 ```sh
 service/fetch-deps.sh          # Linux 6.18 LTS + an aarch64 musl sysroot
 lantern/build-reims-aarch64.sh # cross-build the reims-vgpu fork for the service
-make -C service kernel         # tinyconfig + targets/<target>/kernel.fragment
+make -C service kernel         # tinyconfig + machines/<target>/kernel.fragment
 make -C service                # the static /init and its initramfs
-make -C service check-sizes    # the on-disk gates in targets/<target>/budget.json
+make -C service check-sizes    # the on-disk gates in machines/<target>/budget.json
 make -C service boot           # run it on QEMU (GTK)
 ```
 
-`TARGET=` selects a directory under `targets/` (default `qemu-virt`).  Nothing
+`TARGET=` selects a directory under `machines/` (default `qemu-virt`).  Nothing
 accumulates in a shared defconfig: the kernel is exactly `tinyconfig` merged
-with `targets/$TARGET/kernel.fragment`.
+with `machines/$TARGET/kernel.fragment`.
 
 ## Layout
 

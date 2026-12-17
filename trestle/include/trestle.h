@@ -64,6 +64,27 @@ typedef struct {
     u32         irq;
 } trestle_machine_window;
 
+// One cluster of CPUs.  A homogeneous machine leaves the machine's table NULL
+// and the platform lays its CPUs out as one linear cluster (what the AVP
+// describes).  A heterogeneous SoC lists its clusters: each CPU node then gets
+// the MPIDR affinity level 1 for its cluster, and the Apple topology
+// properties (die-cluster-id, cluster-core-id, and cluster-type/l2-cache-size
+// when the machine supplies them) that XNU's ml_parse_cpu_topology() reads.
+typedef struct {
+    const char *name;          // "efficiency"/"performance", for logs
+    u32         first_cpu;     // linear CPU index of the cluster's first CPU
+    u32         count;
+    u32         aff1;          // MPIDR_EL1 affinity level 1 (the cluster id)
+    u32         cpu_version;
+    u32         frequency_hz;  // 0 -> the machine's timebase
+    const char *const *compatible;
+    u32         compatible_count;
+    const char *type;          // "cluster-type"; NULL omits it
+    const char *state;         // "running"/"waiting"; NULL = boot CPU only
+    u32         die;           // "die-cluster-id"
+    u32         l2_cache_size; // "l2-cache-size"; 0 omits it
+} trestle_cpu_cluster;
+
 // The machine's identity, as the platform expert publishes it
 // (IOPlatformSerialNumber, hw.model, ...).  iBoot fills these in from the
 // syscfg region on a real Apple machine; a machine port supplies its own.
@@ -119,16 +140,26 @@ typedef struct {
     u64  soc_size;
 
     // The interrupt controller's two regions, as offsets from soc_base:
-    // pe_init_fiq() maps exactly these two out of /arm-io/gic's "reg".
+    // pe_init_fiq() maps exactly these two out of /arm-io/gic's "reg".  On a
+    // GICv3 those are the distributor and the redistributor; on a GICv2 the
+    // second region is the banked CPU interface and gic_cpu_* is set instead.
     u64  gic_dist_offset;
     u64  gic_dist_size;
     u64  gic_redist_offset;
     u64  gic_redist_size;
+    u32  gic_version;         // 2 or 3
+    u64  gic_cpu_offset;      // GICv2 CPU interface; 0 on a GICv3
+    u64  gic_cpu_size;
 
     // How many CPUs the platform publishes.  One "cpuN" node is built per CPU,
     // and the count also sizes the GIC redistributor region (one 128 KiB frame
     // per CPU) and the cpus= boot argument, so the three always agree.
     u32  cpu_count;
+
+    // The CPU topology.  NULL means one implicit linear cluster; a
+    // heterogeneous machine lists its clusters here.
+    const trestle_cpu_cluster *cpu_clusters;
+    usize                       cpu_cluster_count;
 
     // How many INTx lines the root complex folds a slot onto, published as
     // /arm-io/pcie "interrupt-line-count".  A standard four-line complex makes

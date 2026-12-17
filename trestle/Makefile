@@ -26,15 +26,38 @@ OBJS := $(SRCS:.c=.o)
 HDRS := $(wildcard include/*.h)
 
 # Trestle's machine descriptions are generated from the machine files, the same
-# data gatehouse/dt/build_adt.py reads.  machines.c includes this.
+# data gatehouse/dt/build_adt.py reads.  machines.c includes one of these:
+#
+#   machines_gen.inc   the machine this build is for (MACHINE=<id>), plus
+#                      trestle_machine_selected().  The library and the COFF
+#                      image link this one.
+#   machines_all.inc   every machine, for the model tests, which build and
+#                      compare both trees.
+MACHINE      ?= qemu-virt
 MACHINES_DIR := ../machines
 MACHINES_INC := build/machines_gen.inc
+MACHINES_ALL := build/machines_all.inc
 MACHINES_SRC := $(wildcard $(MACHINES_DIR)/*/machine.toml) \
                 $(MACHINES_DIR)/machine.py $(MACHINES_DIR)/gen_trestle.py
+MACHINE_STAMP := build/machine.stamp
 
-$(MACHINES_INC): $(MACHINES_SRC)
+.PHONY: FORCE
+FORCE:
+
+# make cannot see a variable change, so a stamp records MACHINE.  Rewriting the
+# stamp only when it changes keeps switching back and forth from rebuilding
+# every object.
+$(MACHINE_STAMP): FORCE
 	@mkdir -p build
-	python3 $(MACHINES_DIR)/gen_trestle.py -o $@
+	@printf '%s\n' "$(MACHINE)" | cmp -s - $@ || printf '%s\n' "$(MACHINE)" > $@
+
+$(MACHINES_INC): $(MACHINE_STAMP) $(MACHINES_SRC)
+	@mkdir -p build
+	python3 $(MACHINES_DIR)/gen_trestle.py --machine $(MACHINE) -o $@
+
+$(MACHINES_ALL): $(MACHINES_SRC)
+	@mkdir -p build
+	python3 $(MACHINES_DIR)/gen_trestle.py --all -o $@
 
 # The generated file is compiled in by machines.c.
 src/machines.o: $(MACHINES_INC)
@@ -115,10 +138,12 @@ tests/pauth_test: tests/pauth_test.c src/pauth.c $(HDRS)
 # boot path depends on, exercises the device models' MMIO, and (given a path)
 # writes the serialised tree out so tools/adt_diff.py can compare it with
 # gatehouse/dt/build_adt.py's.
-tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_INC)
-	$(CC) -O2 -g -Wall -Wextra -Iinclude -Ibuild tests/adt_test.c $(MODEL_SRCS) -o $@
+tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_ALL)
+	$(CC) -O2 -g -Wall -Wextra -Iinclude -Ibuild \
+	      -DMACHINES_INC='"machines_all.inc"' \
+	      tests/adt_test.c $(MODEL_SRCS) -o $@
 
 clean:
 	rm -f $(OBJS) $(LIB) tests/nvram_test tests/adt_test tests/pauth_test
-	rm -f $(MACHINES_INC)
+	rm -f $(MACHINES_INC) $(MACHINES_ALL) $(MACHINE_STAMP)
 	rm -rf build/coff $(COFF_LIB)

@@ -70,7 +70,7 @@ trestle_status trestle_main(const trestle_machine *machine, usize *written_out)
     usize              i;
 
     if (machine == 0)
-        machine = trestle_machine_qemu_virt();
+        machine = trestle_machine_selected();
 
     st = trestle_adt_init(&g_adt, g_adt_data, sizeof(g_adt_data),
                           g_adt_props, TRESTLE_ARRAY_SIZE(g_adt_props),

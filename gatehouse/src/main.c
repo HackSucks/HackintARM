@@ -1463,7 +1463,7 @@ static int load_and_jump(void)
 	 * description carries the rest.
 	 */
 	{
-		trestle_machine *tm = trestle_machine_qemu_virt();
+		trestle_machine *tm = trestle_machine_selected();
 		usize twritten = 0;
 
 		tm->dt_base = dt_phys;

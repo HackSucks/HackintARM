@@ -33,6 +33,20 @@
 trestle_machine *trestle_machine_qemu_virt(void);
 trestle_machine *trestle_machine_avp(void);
 
+// The planned bare-metal boards (docs/baremetal.md).  They describe the
+// hardware the port is heading for, and the tests build their trees to keep
+// the GICv2 and heterogeneous paths honest.  Their addresses are marked
+// "planned" until the board is on the bench.
+trestle_machine *trestle_machine_pi5(void);
+trestle_machine *trestle_machine_rk3588(void);
+
+// The machine this build was configured for.  Gatehouse is built for one
+// machine at a time (MACHINE=<id>), and this returns that machine's
+// description; a build that has not chosen one defaults to the bring-up
+// machine.  Trestle's tests compile every description and use the named
+// functions above.
+trestle_machine *trestle_machine_selected(void);
+
 // Fill in the boot's memory facts.  Gatehouse reads the firmware memory map
 // and passes the largest usable run; the /arm-io window is kept ending where
 // RAM begins.  A boot with no firmware map leaves the description's defaults,

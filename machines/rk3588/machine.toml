@@ -1,0 +1,88 @@
+# machines/rk3588/machine.toml - Rockchip RK3588.
+#
+# STATUS: planned.  The SoC facts are the well-known ones (4x Cortex-A55 +
+# 4x Cortex-A76, a GIC-600/GICv3, the RK3588 peripheral window); the exact
+# UART and PCIe windows are checked against the board on the bench before it
+# boots.  This is the heterogeneous example: two CPU clusters with different
+# MPIDR affinity levels, clock rates and cluster types, which the platform
+# publishes as the Apple topology properties XNU's ml_parse_cpu_topology()
+# reads.
+id = "rk3588"
+kind = "board"
+description = """
+Rockchip RK3588: 4x Cortex-A55 + 4x Cortex-A76, GICv3, Mali-G610.  Planned
+bring-up board; see docs/baremetal.md.
+"""
+
+[identity]
+model = "VirtualMac2,1"
+target_type = "VMA2MACOS"
+target_sub_type = "VMA2MACOSAP"
+manufacturer = "Apple Inc."
+device_tree_tag = "EmbeddedDeviceTrees-12661.1.5"
+serial_number = "HACKINTARM0001"
+mlb_serial_number = "HACKINTARM0001MLB"
+region_info = "LL/A"
+model_number = "HACKINTARM1"
+config_number = "HACKINTARM0001"
+regulatory_model_number = "HACKINTARM1"
+country_of_origin = "US"
+model_config = "HackintARM"
+secure_root_prefix = "md"
+time_stamp = "Thu Jan 1 00:00:00 UTC 2026"
+product_name = "HackintARM"
+unique_model = "VMA2MACOSAP"
+fdr_product_type = "VirtualMac2,1"
+boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+boot_args = "debug=0x14e -v -noprogress serial=3 cpus=8 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+
+# The RK3588 peripheral window: GIC and the UARTs sit inside it.
+[soc]
+base = 0xFD000000
+size = 0x02000000
+timebase_hz = 24000000
+
+[ram]
+base = 0x00200000
+size = 0x1FFE00000
+
+# GIC-600: a GICv3.  Eight CPUs, one 128 KiB redistributor frame each.
+[gic]
+version = 3
+dist = 0xFE000000
+dist_size = 0x00010000
+redist = 0xFE100000
+redist_frame = 0x00020000
+cpus = 8
+
+[panic]
+base = 0x00000000
+size = 0x00000000
+
+[nvram]
+size = 8192
+
+# ---------------------------------------------------------------------------
+# The heterogeneous CPU topology.  cpu0..3 are the A55 cluster (affinity level
+# 1 = 0, MPIDR 0x0..0x3); cpu4..7 are the A76 cluster (affinity level 1 = 1,
+# MPIDR 0x100..0x103).  The machine publishes the linear cpu-id, the MPIDR in
+# "reg", and the cluster's die/core ids, exactly as an Apple-class ADT does.
+# ---------------------------------------------------------------------------
+[[cpu-cluster]]
+name = "efficiency"
+count = 4
+aff1 = 0
+type = "E"
+frequency_hz = 1800000000
+
+[[cpu-cluster]]
+name = "performance"
+count = 4
+aff1 = 1
+type = "P"
+frequency_hz = 2400000000
+
+[[window]]
+name = "uart0"
+phys = 0xFEB50000
+size = 0x100

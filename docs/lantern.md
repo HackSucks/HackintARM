@@ -433,8 +433,9 @@ carry over to the real machine.
 ### Where each layer runs
 
 - **Trestle at EL2** owns the two windows, the ADT nodes, the stage-2 mappings
-  that trap them, MMIO dispatch, and interrupt injection through the GICv3
-  virtual interface (`ICH_*` list registers). This is the same code that will
+  that trap them, MMIO dispatch, and interrupt injection through the GIC's
+  virtual interface (`ICH_*` list registers; GICv3 today, GICv2 behind
+  `GH_GIC_VERSION`). This is the same code that will
   run on hardware.
 - **The reims-vgpu core and its Vulkan backend** need an OS (Vulkan, files,
   windowing), which EL2 does not have. In the default QEMU bring-up they run in
@@ -541,7 +542,7 @@ The Lantern Trestle model:
 - `mmio_read` / `mmio_write` forward to the PVG core.
 - `deinit` tears the transport down.
 - The trap layer routes stage-2 faults for the two windows to the model, and
-  interrupt injection uses the machine's GICv3 virtual interface.
+  interrupt injection uses the machine's GIC virtual interface.
 
 The display sink on bare metal is a framebuffer or scanout buffer owned by the
 native GPU backend, not a window. The front-end is shared with the hosted

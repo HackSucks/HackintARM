@@ -89,6 +89,16 @@ fold_intx_lines = 4
 [nvram]
 size = 8192
 
+# How this machine is launched.  These are front-end facts, not device-tree
+# facts: the boot harness reads them instead of hard-coding QEMU's command
+# line, and a board's own front-end replaces them.  `kind` above says which
+# front-end the facts belong to.
+[boot]
+qemu_machine = "virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m"
+qemu_cpu = "max,sve=off,sme=off,pauth-impdef=on"
+# Linux earlycon for the service guest (its DTB is derived from QEMU's).
+earlycon = "pl011,0x09000000"
+
 # ---------------------------------------------------------------------------
 # Device windows.  name, absolute physical address, size, and the raw interrupt
 # id the machine's controller uses (0 = none).  "pci" is the PCI-side address

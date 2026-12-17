@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce the on-disk size gates in targets/<target>/budget.json.
+"""Enforce the on-disk size gates in machines/<target>/budget.json.
 
 Usage:
   ci/check-sizes.py --target rk3588 \
@@ -32,7 +32,7 @@ def main() -> int:
     ap.add_argument("--total")
     args = ap.parse_args()
 
-    budget_path = os.path.join(ROOT, "targets", args.target, "budget.json")
+    budget_path = os.path.join(ROOT, "machines", args.target, "budget.json")
     with open(budget_path, "r", encoding="utf-8") as f:
         budget = json.load(f)["sizes_mib"]
 

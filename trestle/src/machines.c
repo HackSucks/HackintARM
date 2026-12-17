@@ -61,15 +61,23 @@ void trestle_machine_set_memory(trestle_machine *m, u64 base, u64 size)
 
 // The redistributor is a run of 128 KiB frames, one per CPU (AppleARMGICv3
 // refuses a region that is not a multiple of 128K), so the count and the
-// region move together.
+// region move together.  A GICv2 machine has no redistributor; its CPU
+// interface is one banked region and does not scale with the count.
 void trestle_machine_set_cpus(trestle_machine *m, u32 count)
 {
     if (m == 0 || count == 0)
         return;
     m->cpu_count = count;
-    m->gic_redist_size = (u64)count * 0x20000ull;
+    if (m->gic_version >= 3)
+        m->gic_redist_size = (u64)count * 0x20000ull;
 }
 
-// The generated descriptions: g_<id>_windows[], g_<id>_identity and
-// trestle_machine_<id>() for every machines/<id>/machine.toml.
-#include "machines_gen.inc"
+// The generated descriptions: g_<id>_windows[], g_<id>_identity,
+// g_<id>_clusters[] and trestle_machine_<id>() for the machine this build is
+// for, plus trestle_machine_selected().  The model tests compile the same file
+// with MACHINES_INC pointing at the --all output, so they can build and compare
+// every description.
+#ifndef MACHINES_INC
+#define MACHINES_INC "machines_gen.inc"
+#endif
+#include MACHINES_INC
