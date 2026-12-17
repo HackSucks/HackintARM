@@ -330,6 +330,7 @@ kexts/            Gatehouse-time kext injection and TrestleSEP
 tools/mkcombined/ image assembly; firmlink-flag repair; inspectflags/inspectvol
 tools/quiet-oobe/ TCG-only hang/Spotlight toggles
 ci/               gates (build/test/boot) and size-gate checks
+machines/         machine descriptions (the single source of truth for a board)
 qemu/             run.sh and GDB helpers
 docs/             bring-up, Lantern, two-guest, bare metal, IPSW and configuration docs
 docs/branches.md  the branch ladder, gates and merge windows

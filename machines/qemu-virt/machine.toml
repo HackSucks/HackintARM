@@ -1,0 +1,190 @@
+# machines/qemu-virt/machine.toml - QEMU's `virt` machine under AAVMF (EDK2).
+#
+# The bring-up target: it has the platform's *shape* (a PL011 console, a
+# PL031, a GICv3, a GPEX root complex) and none of the AVP's paravirtual
+# devices, which Trestle emulates.  Launched by qemu/run.sh and boot_lantern.sh
+# with -M virt,gic-version=3,virtualization=on,highmem-ecam=off,msi=gicv2m.
+#
+# This file is the single source of truth for the machine's hardware map and
+# identity; both gatehouse/dt/build_adt.py and Trestle's generated machine
+# description read it.  See machines/README.md.  Addresses are absolute
+# physical addresses.
+id = "qemu-virt"
+kind = "qemu"
+description = """
+QEMU's `virt` machine under AAVMF.  The bring-up target for Gatehouse, Trestle
+and the co-located service.
+"""
+
+# ---------------------------------------------------------------------------
+# Identity.  This is the reference VMApple platform's, because the platform
+# expert and the AVP kexts compare against these strings; only the serials,
+# the user-facing model and the boot facts are ours.  The root volume's UUID
+# stands in for a boot policy iBoot would read (see build_args' boot_uuid).
+# ---------------------------------------------------------------------------
+[identity]
+model = "VirtualMac2,1"
+target_type = "VMA2MACOS"
+target_sub_type = "VMA2MACOSAP"
+manufacturer = "Apple Inc."
+device_tree_tag = "EmbeddedDeviceTrees-12661.1.5"
+serial_number = "HACKINTARM0001"
+mlb_serial_number = "HACKINTARM0001MLB"
+region_info = "LL/A"
+model_number = "HACKINTARM1"
+config_number = "HACKINTARM0001"
+regulatory_model_number = "HACKINTARM1"
+country_of_origin = "US"
+model_config = "HackintARM"
+secure_root_prefix = "md"
+time_stamp = "Thu Jan 1 00:00:00 UTC 2026"
+product_name = "HackintARM"
+unique_model = "VMA2MACOSAP"
+fdr_product_type = "VirtualMac2,1"
+# The bring-up root volume's APFS volume UUID.  iBoot reads the boot volume's
+# UUID out of the boot policy; Gatehouse has none, so the machine states the
+# volume it was told to boot, or IOKitBSDInit never matches the media and the
+# boot stops in the picker.
+boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+boot_args = "debug=0x14e -v -noprogress serial=3 cpus=1 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+
+# ---------------------------------------------------------------------------
+# The SoC and its device window.  gPESoCBasePhys is the GIC's base; every
+# device "reg" is an offset from it, and the /arm-io window runs from here to
+# the start of RAM.
+# ---------------------------------------------------------------------------
+[soc]
+base = 0x08000000
+size = 0x38000000
+timebase_hz = 1000000000
+
+# DRAM.  A template: Gatehouse reads the firmware memory map at boot, picks the
+# largest usable run and rewrites this, /pram and /arm-io in place.  The QEMU
+# MEM=6G bring-up value.
+[ram]
+base = 0x40000000
+size = 0x180000000
+
+# The GICv3.  gic-redist is a run of 128 KiB frames, one per CPU; the count
+# sizes it (AppleARMGICv3 refuses a region that is not a multiple of 128 KiB).
+[gic]
+dist = 0x08000000
+dist_size = 0x00010000
+redist = 0x080A0000
+redist_frame = 0x00020000
+cpus = 6
+
+# iBoot's panic region: /pram reg[0] and /chosen embedded-panic-log-size.
+# kernel_img_base is the template /pram value Gatehouse patches.
+[panic]
+base = 0x86804000
+size = 0x00080000
+kernel_img_base = 0x81004000
+
+# The GPEX root complex folds four INTx lines (INTA..INTD); Gatehouse rewrites
+# the guest resolver's fold from this.
+[pcie]
+fold_intx_lines = 4
+
+[nvram]
+size = 8192
+
+# ---------------------------------------------------------------------------
+# Device windows.  name, absolute physical address, size, and the raw interrupt
+# id the machine's controller uses (0 = none).  "pci" is the PCI-side address
+# of a bus window (a PCIe MMIO aperture); a non-bus window has none.
+#
+# These names are the contract: Trestle's device models resolve them through
+# trestle_machine_find_window(), and the ADT builder names them too, so a
+# device model and the tree it publishes always agree on where the device is.
+# ---------------------------------------------------------------------------
+
+# The console.  pe_serial.c maps soc_base + reg.offset, so the offset must be
+# < soc.size.
+[[window]]
+name = "uart0"
+phys = 0x09000000
+size = 0x1000
+
+# A real PL031; the authentic AVP carries both this and its own avp-rtc.
+[[window]]
+name = "pl031-rtc"
+phys = 0x09010000
+size = 0x1000
+
+# The root complex.  ECAM in reg; the low one (highmem-ecam=off), inside the
+# SoC window, or IODTResolveAddressing publishes no IODeviceMemory and
+# AppleVirtualPlatformPCIE::start() panics on "fEcamMM != NULL".  Its irq is
+# the first INTx GIC id (SPI 3 => raw id 35).
+[[window]]
+name = "pcie"
+phys = 0x3F000000
+size = 0x01000000
+irq = 35
+
+# The PCIe MMIO32 aperture: the CPU window UEFI puts the 64-bit virtio BARs
+# inside when highmem is off.  pci is the PCI-side base the "ranges" group maps
+# from.
+[[window]]
+name = "pcie-mmio"
+phys = 0x10000000
+size = 0x2eff0000
+pci = 0x10000000
+
+# The 64-bit PCIe aperture highmem adds.  Present so the guest can resolve a
+# root disk whose transport UEFI placed above 4G.
+[[window]]
+name = "pcie-mmio64"
+phys = 0x8000000000
+size = 0x8000000000
+pci = 0x8000000000
+
+# The GICv2m MSI frame (`-M virt,msi=gicv2m`), published as the GIC's third
+# "reg" region and selected by /arm-io/pcie msi-frame-index.  A virtio device's
+# MSI write lands here and raises the SPI, so devices do not share an INTx line.
+[[window]]
+name = "gic-msi-frame"
+phys = 0x08020000
+size = 0x1000
+
+# The virtual AES/XART crypto engine ("aes,s8000"), emulated by Trestle.  Two
+# 16 KiB windows in the unused peripheral window below the PCIe MMIO32
+# aperture, so stage 2 can leave them out without shadowing a real device.  The
+# raw GIC id is kept clear of the service's virtio-mmio ids (0x30 upwards):
+# both guests share one physical distributor.
+[[window]]
+name = "aes0"
+phys = 0x0B020000
+size = 0x4000
+irq = 0xC2
+
+[[window]]
+name = "aes1"
+phys = 0x0B032000
+size = 0x4000
+
+# AppleVirtualPlatformSealedRegisters ("avp,sealed-registers"): AppleKeyStore's
+# avp_late_init waits for the service this node's driver publishes.
+[[window]]
+name = "avp-sealed-registers"
+phys = 0x0B040000
+size = 0x100
+
+# Lantern's two paravirtual windows; stage 2 traps exactly these addresses, so
+# this table and the page-table holes have to agree.  The authentic AVP puts
+# gfx/iosurface-mapper at physical 0x30200000/0x30210000, inside virt's PCIe
+# MMIO32 window where UEFI places BARs, so the bring-up machine moves the same
+# two 64 KiB windows into the unused part of virt's peripheral window.  The
+# interrupt ids are raw GIC ids (0xC1 = SPI 17, 0xC0 = SPI 16), at the top of
+# virt's 256-INTID space.
+[[window]]
+name = "gfx"
+phys = 0x0B000000
+size = 0x10000
+irq = 0xC1
+
+[[window]]
+name = "iosurface-mapper"
+phys = 0x0B010000
+size = 0x10000
+irq = 0xC0

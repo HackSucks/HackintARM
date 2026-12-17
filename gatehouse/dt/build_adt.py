@@ -90,205 +90,21 @@ import struct
 import subprocess
 import sys
 
-# ---------------------------------------------------------------------------
-# The platform we are synthesizing.
-#
-# QEMU virt's MMIO lives at 0x0..0x8000000; picking the GIC as the SoC base
-# keeps every device offset positive while staying a real address.
-# ---------------------------------------------------------------------------
-SOC_BASE = 0x08000000              # gPESoCBasePhys: QEMU virt GIC base
-# /arm-io ranges: child 0 -> parent SOC_BASE, and the window is what makes a
-# device address resolvable at all.  The platform resolves a child's "reg"
-# through the parent chain (IODTResolveAddressCell(), iokit/Kernel/
-# IODeviceTreeSupport.cpp): each level must find the address inside one of its
-# "ranges" windows, and a node whose address falls outside every window ends up
-# with no IODeviceMemory at all.  So every "reg" offset below has to be <
-# SOC_SIZE, and for a bus whose window the guest sizes itself (see PCIe below)
-# that constrains where the machine may put it.
-SOC_SIZE = 0x38000000              # /arm-io ranges: 0x08000000..0x40000000
+# The machine description (machines/<id>/machine.toml) is the single source of
+# truth for the hardware map; see machines/README.md.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "machines"))
+import machine as machine_desc  # noqa: E402
 
-UART_PHYS = 0x09000000             # QEMU virt PL011
-UART_SIZE = 0x1000
-
-# QEMU virt's GICv3 (hw/arm/virt.c, memmap[]): the distributor and the
-# redistributor frames.  pe_init_fiq() (pexpert/pexpert/arm64/pe_fiq.c) looks
-# up "/arm-io/gic", requires a "reg" property of exactly 32 bytes
-# ({GICD base, GICD size, GICR base, GICR size}, each u64 and each an offset
-# from the SoC base) and maps both regions.  The GICv3 CPU interface is
-# reachable through the ICC_* system registers, so the legacy GICC frame at
-# 0x8010000 is not described.
-GICD_PHYS = 0x08000000
-GICD_SIZE = 0x10000
-GICR_PHYS = 0x080A0000
-# The redistributor region is a run of 128 KiB frames, one per CPU, and
-# AppleARMGICv3.cpp:182 panics outright unless the size we publish is a
-# multiple of 128K:
+# The hardware map -- the SoC and its window, RAM, the GIC, the timer, the
+# panic reservation and every device window -- lives in
+# machines/<id>/machine.toml and is bound to the names the tree below uses at
+# the top of build().  The machine file is the single source of truth for it,
+# shared with Trestle; see machines/README.md.
 #
-#     "Redistributor region size is not multiple of 128K."
-#
-# The reference platform's tree follows the same rule (32 cpus * 0x20000 =
-# 0x400000), and so does QEMU, whose own region covers its 123 possible vCPUs
-# (0xF60000).  We describe exactly the CPUs we publish -- the `cpus=N` boot
-# argument below is the --cpus count -- so the region is N frames.
-GICR_FRAME = 0x20000
-# QEMU's GICv2m frame, instantiated with the machine's `msi=gicv2m` option
-# (its own DTB calls it v2m@8020000, compatible "arm,gic-v2m-frame").  The
-# AVP describes its MSI frame as the GIC's *third* reg region, selected by
-# /arm-io/pcie's msi-frame-index; that is what the guest's
-# AppleVirtualPlatformPCIEMSIController maps.  Publishing QEMU's frame there
-# makes MSI work with a real host device: the guest reads MSI_TYPER at
-# frame+8 for its SPI base/count (init()) and programs each device's MSI-X
-# table with getMessagedInterruptAddress() = frame+0x40, so a virtio device's
-# MSI write lands in QEMU's v2m and raises the SPI -- no INTx line, and no
-# sharing, so the NIC and every input/disk device get their own vector.
-# On a real machine Trestle, not QEMU, backs this window (see trestle/pcie.h).
-GICV2M_PHYS = 0x08020000
-GICV2M_SIZE = 0x1000
-
-# The rest of QEMU virt's device window, from the machine's own DTB
-# (-M virt,dumpdtb=...).  The authentic VMApple platform carries the same two
-# devices; its other *paravirtual* devices (avp-rtc, avp-ctrr,
-# avp-sealed-registers, pvpanic, aes, ...) have no QEMU backing and are left to
-# Trestle, which emulates them on the real machine.
-PL031_PHYS = 0x09010000            # PL031 RTC
-PL031_SIZE = 0x1000
-
-# The virtual AES/XART crypto engine ("aes,s8000"), emulated by Trestle.  Two
-# 16 KiB windows, 0x12000 apart as on the AVP; placed in the same unused
-# peripheral window as Lantern (below the PCIe MMIO32 window) so stage 2 can
-# leave them out without shadowing a real device.  Keep in step with gh.h.
-AES0_PHYS = 0x0B020000
-AES1_PHYS = 0x0B032000
-AES_SIZE = 0x4000
-# Raw GIC id for the virtual AES.  Kept at the top of QEMU virt's 256-INTID
-# space, clear of the service's virtio-mmio devices (raw ids 0x30 upwards):
-# both guests share one physical distributor, so the ids gatehouse pends for
-# XNU must not name an INTID the service owns.  Keep in step with gh.h.
-AES_SPI = 0xC2
-
-# The virtual platform's "sealed registers" (AppleVirtualPlatformSealedRegisters,
-# compatible "avp,sealed-registers").  AppleKeyStore's avp_late_init waits for
-# the service this node's driver publishes, so the key store open stalls without
-# it.  A 256-byte window in the same unused peripheral window as the AES.
-SEALED_PHYS = 0x0B040000
-SEALED_SIZE = 0x100
-
-# Lantern's two windows.  Stage 2 (gatehouse/src/stage2.c) traps exactly these
-# addresses, so this table and the page-table holes have to agree.
-#
-# The addresses the authentic AVP publishes are physical 0x30200000 (gfx) and
-# 0x30210000 (iosurface-mapper): its ADT's reg fields are SoC-relative
-# (0x20200000 and 0x20210000 from a 0x10000000 SoC base), and that is what
-# QEMU's vmapple machine maps (hw/arm/vmapple.c memmap[]).  On QEMU virt those
-# physical addresses sit inside the PCIe MMIO32 window (0x10000000..
-# 0x3EFF0000), where UEFI places BARs, so the bring-up machine puts the same
-# two 64 KiB windows in the unused part of virt's peripheral window instead.
-# Only the machine description changes; the ADT contract and the guest driver
-# do not.
-LANTERN_GFX_PHYS = 0x0B000000
-LANTERN_IOSFC_PHYS = 0x0B010000
-LANTERN_WINDOW_SIZE = 0x00010000
-# GIC ids, not SPI numbers: the property holds the raw id XNU's "interrupts"
-# cells use.  The reference ADT carries 0x31/0x30 for these nodes, but since
-# both guests share the physical distributor those ids are exactly the
-# service's first two virtio-mmio devices (its virtio-gpu and xART disk), so
-# gatehouse could not pend them for XNU without also signalling the service's
-# hard IRQs.  Use the top of QEMU virt's 256-INTID space instead.  The
-# property is two cells, <id 0>, because the GIC node says
-# #interrupt-cells = 2: a single cell holds no complete specifier.
-LANTERN_IRQ_GFX = 0xC1
-LANTERN_IRQ_IOSFC = 0xC0
-
-# QEMU virt's PCIe host bridge (hw/pci-host/gpex.c + hw/arm/virt.c).  This one
-# *is* backed, and it is how the root disk attaches: XNU's storage stack is
-# AppleVirtIOStorageDevice behind AppleVirtIOTransport, whose PCI transport
-# matches the generic virtio vendor (AppleVirtIOBlock carries
-# IOVirtIOPrimaryMatch = 0x00021af4, i.e. virtio device type 2 vendor 0x1af4),
-# so a plain QEMU virtio-blk-pci is the right device.  The AVP's own root disk
-# is the same concept dressed in Apple's PCI ids (106b:1a00), which this QEMU
-# has no device for; see trestle/include/pcie.h for the whole path.
-#
-# The host bridge node below reproduces the authentic /arm-io/pcie (13
-# properties) with this machine's addresses.  Its own register window is the
-# ECAM, and "ranges" carries the CPU-side MMIO window:
-#
-#     reg            -> ECAM                  (QEMU: hw/arm/virt.c memmap)
-#     ranges[0]      -> MMIO32 PCI 0x10000000 -> CPU 0x10000000, 0x2eff0000
-#     interrupt-base -> first INTx GIC id      (QEMU: SPI 3..6 => ids 35..38)
-#
-# The ECAM is the low one (QEMU virt places it at 0x3f000000 with
-# highmem-ecam=off: 16 MB, 16 buses) and that is what the machine is launched
-# with.  It has to be low, and inside /arm-io "ranges": with the default
-# 0x4010000000 ECAM the node's offset (0x4008000000) is far outside the
-# 0x38000000-byte SoC window, IODTResolveAddressing() publishes an empty
-# IODeviceMemory array, and AppleVirtualPlatformPCIE::start() panics with
-#
-#     AppleVirtualPlatformPCIE.cpp:34 Assertion failed: fEcamMM != NULL
-#
-# Low is also the faithful choice: the AVP's ECAM is physical 0x40000000.
-PCIE_ECAM_PHYS = 0x3F000000         # QEMU virt: low ECAM (highmem-ecam=off)
-PCIE_ECAM_SIZE = 0x01000000         # 16 MB: 16 buses of 1 MB
-PCIE_MMIO_PCI_BASE = 0x10000000    # PCI side of the 32-bit MMIO window
-PCIE_MMIO_CPU_BASE = 0x10000000    # ... and its CPU side (identity mapped)
-PCIE_MMIO_SIZE = 0x2eff0000
-# With highmem on -- required for more than 3 GiB of guest RAM -- QEMU's 64-bit
-# PCIe MMIO window is at 0x80_0000_0000 (512 GiB).  UEFI puts the modern-only
-# virtio 64-bit BARs there, so /arm-io/pcie must translate that window too or
-# the guest cannot resolve the root disk's transport (the boot then stops in
-# the boot picker waiting for a root).  The parent is SoC-relative, like the
-# low window.
-PCIE_MMIO64_PCI_BASE = 0x8000000000
-PCIE_MMIO64_CPU_BASE = 0x8000000000
-PCIE_MMIO64_SIZE = 0x8000000000
-# INTx pin 0 of device 0 is GIC id 35 (SPI 3); gpex swizzles (dev + pin) % 4.
-# The AVP publishes 0x40 here because its first INTx is raw GIC id 0x40, which
-# is exactly what QEMU's own vmapple wires (irqmap[VMAPPLE_PCIE] = 0x20 SPI).
-PCIE_INTX_BASE = 35
-# How many INTx lines this machine's root complex swizzles a slot onto.  A
-# standard PCIe root complex has four (INTA..INTD), so a device in slot 4 or
-# above shares the line of the slot four lower -- QEMU virt's pcie node says
-# exactly that with interrupt-map-mask = <0x1800 ...>, which keeps only the
-# low two device-number bits.  Apple's AVP instead gives every slot its own
-# line (its resolver computes interrupt-base + slot with no fold), which is
-# why this is a *machine* value and not a fixed kernel constant: the guest's
-# AppleVirtualPlatformPCIEInterruptResolver must fold the line only when the
-# host root complex does.  Gatehouse reads this and, when it is a power of
-# two, rewrites that fold into the resolver (see patch.c); 0 means "lines are
-# unique per slot, leave the resolver alone".
-PCIE_INTX_LINES = 4
-# The MSI frame is now published: QEMU virt can carry a real GICv2m alongside
-# GICv3 (`-M virt,msi=gicv2m`), so /arm-io/pcie sets msi-frame-index=2 and the
-# GIC node's third reg region points at it (see GICV2M_PHYS).  Without the
-# property the guest's AppleVirtualPlatformPCIEMSIController would map the
-# GIC's first region instead, MSI messages would go nowhere, and the virtio
-# transport would fall back to INTx -- which this guest cannot share, so a
-# fifth device (the keyboard) stops the boot.
-# QEMU virt's device tree advertises a PL061 at 0x09030000 with a gpio-keys
-# child, but the machine does not instantiate the controller, so no node for it
-# is published here: see the note above /arm-io in build().
-
-# The architected counter's frequency -- the value the machine's firmware
-# reports in CNTFRQ_EL0 and the frequency its CNTVCT actually counts at.  This
-# is a *machine-specific* value and it must match the counter QEMU really runs.
-#
-# pe_identify_machine() (pexpert/arm/pe_identify_machine.c) reads /cpus/cpu0's
-# timebase-frequency -- and the sibling bus-/memory-/peripheral-/fixed-/
-# clock-frequency properties -- straight into gPEClockFrequencyInfo.  That is
-# the kernel's time base: mach_absolute_time(), the clock conversions and the
-# deadlines the kernel arms its timer with all come from it (it is *not* just
-# the clock description published to userland), so a wrong value here does not
-# merely mislabel anything: the kernel's tick period becomes wrong by the same
-# ratio.
-#
-# QEMU's `max` CPU clears ARM_FEATURE_BACKCOMPAT_CNTFRQ
-# (target/arm/tcg/cpu64.c), so with -cpu max -- and with the unversioned `virt`
-# machine type on QEMU >= 9.0 -- the counter runs at the architectural 1 GHz,
-# *not* the 62.5 MHz that older QEMU used.  Declaring the authentic AVP value
-# (24 MHz) here made every kernel interval 41.7x too long and armed the timer
-# 41.7x too often, which starved the CPU and made device timeouts fire before
-# the device could answer.  Keep this in step with trestle_machine_qemu_virt()
-# and with CPU=/MEM= in qemu/run.sh.
-TIMEBASE_HZ = 1000000000
+# What stays in this file is the ADT's own policy: the phandle numbering, the
+# /product and /chosen firmware tables, and the shape of the tree.  None of
+# that is board-specific.
 
 # ---------------------------------------------------------------------------
 # Phandles.  XNU resolves a node by its AAPL,phandle property only, so the
@@ -416,14 +232,14 @@ def u64(*values):
     return struct.pack("<%dQ" % len(values), *values)
 
 
-def pcie_ranges_entry(flags, pci_base, cpu_base, size):
+def pcie_ranges_entry(flags, pci_base, cpu_base, size, soc_base):
     """One <child:3, parent:2, size:2> ranges group, cells low-word first.
 
     The ADT stores the 64-bit address words little-endian (low word first),
     unlike a DTB's big-endian cells; the existing 32-bit window and the working
     reg encoding confirm it.  The parent address is SoC-relative.
     """
-    parent = cpu_base - SOC_BASE
+    parent = cpu_base - soc_base
     return u32(flags,
                pci_base & 0xFFFFFFFF, (pci_base >> 32) & 0xFFFFFFFF,
                parent & 0xFFFFFFFF, (parent >> 32) & 0xFFFFFFFF,
@@ -663,7 +479,7 @@ def _u32(value):
     return value.to_bytes(4, "little")
 
 
-def nvram_proxy_data(size=NVRAM_SIZE):
+def nvram_proxy_data(size):
     image = bytearray(size)
     image[0x00:0x04] = _u32(NVRAM_V3_MAGIC)
     image[0x04:0x08] = _u32(size)               # total image size
@@ -706,10 +522,61 @@ def detect_host_cpu():
     return "Apple Silicon"
 
 
-def build(lantern=True, gsrp="syscfg", cpus=1, model="HackintARM",
-          soc_name=None, serial=None, boot_uuid=None):
+def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
+          model="HackintARM", soc_name=None, serial=None, boot_uuid=None):
+    if machine is None:
+        machine = machine_desc.load()
+    if cpus is None:
+        cpus = machine.cpus
     if cpus < 1:
         raise SystemExit("cpus must be at least 1")
+
+    # Bind the machine's hardware map to the names the tree below uses, so the
+    # builder reads machines/<id>/machine.toml and never a literal address.
+    SOC_BASE = machine.soc_base
+    SOC_SIZE = machine.soc_size
+    UART_PHYS = machine.win("uart0").phys
+    UART_SIZE = machine.win("uart0").size
+    GICD_PHYS = machine.gic_dist
+    GICD_SIZE = machine.gic_dist_size
+    GICR_PHYS = machine.gic_redist
+    GICR_FRAME = machine.gic_redist_frame
+    GICV2M_PHYS = machine.win("gic-msi-frame").phys
+    GICV2M_SIZE = machine.win("gic-msi-frame").size
+    PL031_PHYS = machine.win("pl031-rtc").phys
+    PL031_SIZE = machine.win("pl031-rtc").size
+    AES0_PHYS = machine.win("aes0").phys
+    AES1_PHYS = machine.win("aes1").phys
+    AES_SIZE = machine.win("aes0").size
+    AES_SPI = machine.win("aes0").irq
+    SEALED_PHYS = machine.win("avp-sealed-registers").phys
+    SEALED_SIZE = machine.win("avp-sealed-registers").size
+    LANTERN_GFX_PHYS = machine.win("gfx").phys
+    LANTERN_IOSFC_PHYS = machine.win("iosurface-mapper").phys
+    LANTERN_WINDOW_SIZE = machine.win("gfx").size
+    LANTERN_IRQ_GFX = machine.win("gfx").irq
+    LANTERN_IRQ_IOSFC = machine.win("iosurface-mapper").irq
+    PCIE_ECAM_PHYS = machine.win("pcie").phys
+    PCIE_ECAM_SIZE = machine.win("pcie").size
+    PCIE_MMIO_PCI_BASE = machine.win("pcie-mmio").pci
+    PCIE_MMIO_CPU_BASE = machine.win("pcie-mmio").phys
+    PCIE_MMIO_SIZE = machine.win("pcie-mmio").size
+    PCIE_MMIO64_PCI_BASE = machine.win("pcie-mmio64").pci
+    PCIE_MMIO64_CPU_BASE = machine.win("pcie-mmio64").phys
+    PCIE_MMIO64_SIZE = machine.win("pcie-mmio64").size
+    PCIE_INTX_BASE = machine.win("pcie").irq
+    PCIE_INTX_LINES = machine.fold_intx_lines
+    TIMEBASE_HZ = machine.timebase_hz
+    PANIC_PHYS = machine.panic_base
+    PANIC_SIZE = machine.panic_size
+    RAM_BASE = machine.ram_base
+    RAM_SIZE = machine.ram_size
+    NVRAM_SIZE = machine.nvram_size
+
+    # Identity strings the machine supplies stand in for the ones iBoot would
+    # fill in from the SEP; the rest of the tree's identity is policy.
+    if serial is None:
+        serial = machine.identity.get("serial_number", "HACKINTARM0001")
 
     # ---------------------------------------------------------------------
     # /arm-io: the SoC's device window.
@@ -848,9 +715,9 @@ def build(lantern=True, gsrp="syscfg", cpus=1, model="HackintARM",
         # group is the 64-bit window highmem adds; see PCIE_MMIO64_* above.
         ("ranges",
          pcie_ranges_entry(0x02000000, PCIE_MMIO_PCI_BASE,
-                           PCIE_MMIO_CPU_BASE, PCIE_MMIO_SIZE) +
+                           PCIE_MMIO_CPU_BASE, PCIE_MMIO_SIZE, SOC_BASE) +
          pcie_ranges_entry(0x03000000, PCIE_MMIO64_PCI_BASE,
-                           PCIE_MMIO64_CPU_BASE, PCIE_MMIO64_SIZE)),
+                           PCIE_MMIO64_CPU_BASE, PCIE_MMIO64_SIZE, SOC_BASE)),
         # XNU's "interrupts" cells are raw GIC ids, so the INTx base is a raw
         # id too: SPI 3 is GIC id 35.
         ("interrupt-base", u32(PCIE_INTX_BASE)),
@@ -1114,7 +981,7 @@ def build(lantern=True, gsrp="syscfg", cpus=1, model="HackintARM",
         # IONVRAMV3Handler::create() as the image size, so the bank geometry,
         # nvram-total-size and the image size all have to agree.
         ("nvram-total-size", u32(NVRAM_SIZE)),
-        ("nvram-proxy-data", nvram_proxy_data()),
+        ("nvram-proxy-data", nvram_proxy_data(NVRAM_SIZE)),
         ("nvram-bank-size", u32(NVRAM_SIZE)),
         ("nvram-bank-count", u32(1)),
         ("nvram-current-bank", u32(0)),
@@ -1354,7 +1221,8 @@ def build(lantern=True, gsrp="syscfg", cpus=1, model="HackintARM",
         ("target-type", s("VMA2MACOS")),
         ("target-sub-type", s("VMA2MACOSAP")),
         ("serial-number", s(serial or "HACKINTARM0001")),
-        ("mlb-serial-number", s((serial or "HACKINTARM0001") + "MLB")),
+        ("mlb-serial-number", s(machine.identity.get(
+            "mlb_serial_number", (serial or "HACKINTARM0001") + "MLB"))),
         ("config-number", s(serial or "HACKINTARM0001")),
         ("regulatory-model-number", s(_ident(model, "1"))),
         ("region-info", s("LL/A")),
@@ -1441,11 +1309,16 @@ def main():
                     default=os.environ.get("LANTERN_GSRP", "syscfg"),
                     help="gpu-sysmem-reserve-percent: 'syscfg' (authentic "
                          "unresolved string, default), 'omit', or a number")
+    ap.add_argument("--machine",
+                    default=os.environ.get("GH_MACHINE", "qemu-virt"),
+                    help="machine description under machines/ "
+                         "(default qemu-virt)")
     ap.add_argument("--cpus", type=int,
-                    default=int(os.environ.get("ADT_CPUS", "1")),
+                    default=(int(os.environ["ADT_CPUS"])
+                             if os.environ.get("ADT_CPUS") else None),
                     help="number of CPUs to publish: one /cpus child each, "
                          "a GICR region of that many frames, and cpus=N in "
-                         "the command line (default 1)")
+                         "the command line (default: the machine's)")
     ap.add_argument("--model",
                     default=os.environ.get("MODEL", "HackintARM"),
                     help="computer model name (About This Mac); also "
@@ -1463,12 +1336,13 @@ def main():
                     help="explicit /chosen boot-uuid (overrides --root detection)")
     args = ap.parse_args()
 
-    if not args.soc_name:
+    machine = machine_desc.load(args.machine)
+    if args.soc_name is None:
         args.soc_name = detect_host_cpu()
     boot_uuid = args.boot_uuid
     if not boot_uuid and args.root:
         boot_uuid = read_boot_uuid(args.root)
-    root = build(lantern=args.lantern, gsrp=args.gsrp, cpus=args.cpus,
+    root = build(machine, lantern=args.lantern, gsrp=args.gsrp, cpus=args.cpus,
                  model=args.model, soc_name=args.soc_name,
                  serial=args.serial, boot_uuid=boot_uuid)
     blob = emit(root)

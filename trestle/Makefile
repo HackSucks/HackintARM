@@ -11,16 +11,33 @@ LIB      := libtrestle.a
 CC       := clang
 AR       := llvm-ar
 
+.DEFAULT_GOAL := all
+
 TARGETFLAGS := --target=aarch64-none-elf
 CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
            -mno-red-zone -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-           -Iinclude -ffunction-sections -fdata-sections -march=armv8-a+pauth
+           -Iinclude -Ibuild -ffunction-sections -fdata-sections \
+           -march=armv8-a+pauth
 
 SRCS := src/main.c src/boot.c src/adt.c src/machines.c src/platform.c \
         src/platform_nodes.c src/nvram.c src/rtc.c src/pmgr.c src/panic.c \
         src/aprr.c src/pcie.c src/pauth.c
 OBJS := $(SRCS:.c=.o)
 HDRS := $(wildcard include/*.h)
+
+# Trestle's machine descriptions are generated from the machine files, the same
+# data gatehouse/dt/build_adt.py reads.  machines.c includes this.
+MACHINES_DIR := ../machines
+MACHINES_INC := build/machines_gen.inc
+MACHINES_SRC := $(wildcard $(MACHINES_DIR)/*/machine.toml) \
+                $(MACHINES_DIR)/machine.py $(MACHINES_DIR)/gen_trestle.py
+
+$(MACHINES_INC): $(MACHINES_SRC)
+	@mkdir -p build
+	python3 $(MACHINES_DIR)/gen_trestle.py -o $@
+
+# The generated file is compiled in by machines.c.
+src/machines.o: $(MACHINES_INC)
 
 # Everything except the entry point is machine-independent and host-buildable,
 # which is what the model tests link.
@@ -47,12 +64,12 @@ $(LIB): $(OBJS)
 COFF_LIB    := libtrestle-coff.a
 COFF_CFLAGS := --target=aarch64-unknown-windows -ffreestanding \
                -fno-stack-protector -fno-builtin -mno-red-zone -O2 -g \
-               -Wall -Wextra -Wno-unused-parameter -Iinclude \
+               -Wall -Wextra -Wno-unused-parameter -Iinclude -Ibuild \
                -ffunction-sections -fdata-sections -march=armv8-a+pauth
 
 coff: $(COFF_LIB)
 
-$(COFF_LIB): $(SRCS) $(HDRS)
+$(COFF_LIB): $(SRCS) $(HDRS) $(MACHINES_INC)
 	@mkdir -p build/coff
 	@for f in $(SRCS); do \
 		$(CC) $(COFF_CFLAGS) -c $$f -o build/coff/$$(basename $$f .c).o || exit 1; \
@@ -76,7 +93,9 @@ test: tests/nvram_test tests/adt_test tests/pauth_test
 # honest, and it is what let the two trees drift (the gfx/AES/sealed nodes, the
 # GICv2m frame, the PCIe 64-bit window, the CPU count).
 ADT_CPUS ?= 6
-ADT_ARGS := --cpus $(ADT_CPUS) --gsrp syscfg
+# --soc-name "" omits /product/product-soc-name: the host CPU's name is a
+# boot fact, not machine data, and adt_test builds the tree without one.
+ADT_ARGS := --cpus $(ADT_CPUS) --gsrp syscfg --soc-name ""
 
 adt-diff: tests/adt_test
 	@mkdir -p build
@@ -96,9 +115,10 @@ tests/pauth_test: tests/pauth_test.c src/pauth.c $(HDRS)
 # boot path depends on, exercises the device models' MMIO, and (given a path)
 # writes the serialised tree out so tools/adt_diff.py can compare it with
 # gatehouse/dt/build_adt.py's.
-tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS)
-	$(CC) -O2 -g -Wall -Wextra -Iinclude tests/adt_test.c $(MODEL_SRCS) -o $@
+tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_INC)
+	$(CC) -O2 -g -Wall -Wextra -Iinclude -Ibuild tests/adt_test.c $(MODEL_SRCS) -o $@
 
 clean:
 	rm -f $(OBJS) $(LIB) tests/nvram_test tests/adt_test tests/pauth_test
+	rm -f $(MACHINES_INC)
 	rm -rf build/coff $(COFF_LIB)

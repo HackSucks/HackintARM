@@ -28,7 +28,7 @@ Trestle is:
 | Device tree builder (`adt.c`) | done, host-tested |
 | The platform's own nodes (`platform_nodes.c`) | done, host-tested |
 | Early platform devices (RTC, power manager, panic log, CTRR) | done, host-tested |
-| Machine descriptions (QEMU virt, the AVP) | done |
+| Machine descriptions (QEMU virt, the AVP) | done — generated from `machines/*/machine.toml` |
 | EL2 trap layer (MMIO routing to device models) | done in Gatehouse (`src/el2.S`, `lib.c`, `stage2.c`, `lantern.c`); this library's version is in progress |
 | Bring-up tree parity with `gatehouse/dt/build_adt.py` | done — `make adt-diff` reports 45 nodes in agreement |
 | Trestle on the boot path | done, opt-in — Gatehouse builds the tree with `trestle_main` under `make TRESTLE_TREE=1` (linking `libtrestle-coff.a`); the default build still reads the ESP's `gatehouse.adt` |

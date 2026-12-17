@@ -26,7 +26,7 @@ JOBS="${JOBS:-$(nproc)}"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
 step "python parses"
-python3 -m compileall -q ci gatehouse/dt tools targets
+python3 -m compileall -q ci gatehouse/dt machines tools targets
 
 step "shell parses"
 while IFS= read -r f; do
@@ -36,6 +36,18 @@ done < <(git ls-files '*.sh' buildnrun)
 step "Trestle (aarch64-none-elf, and the COFF Gatehouse links)"
 make -C trestle -j"$JOBS"
 make -C trestle coff -j"$JOBS"
+
+step "machine descriptions load, and both tree builders agree"
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "machines")
+import machine
+for name in machine.list_machines():
+    desc = machine.load(name)
+    print("  %s: %d windows, %d CPUs, timebase %d Hz"
+          % (desc.id, len(desc.windows), desc.cpus, desc.timebase_hz))
+PY
+make -C trestle adt-diff
 
 step "Gatehouse (a freestanding PE32+ UEFI application)"
 make -C gatehouse -j"$JOBS"

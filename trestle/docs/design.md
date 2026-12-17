@@ -82,7 +82,7 @@ windows; a window that the machine does not have means the device is not
 present, and the model then contributes no nodes at all. `adt_contribute` is
 where it publishes what it *does* have, into the shared builder. So the same
 model serves QEMU's virt machine and the Apple virtual platform, and the only
-file that changes between them is `src/machines.c`.
+thing that changes between them is `machines/<id>/machine.toml`.
 
 ## 4. Case study: NVRAM
 
@@ -189,9 +189,10 @@ the bring-up machine the two are currently identical, byte for byte.
 
 Two descriptions exist: `trestle_machine_qemu_virt()` (the bring-up target) and
 `trestle_machine_avp()` (the Apple virtual platform, whose windows come from the
-reference device tree). No file under `src/` other than `machines.c` mentions a
-board, and `tests/adt_test.c` builds both trees from the same models to keep it
-that way.
+reference device tree).  No file under `src/` mentions a board any more: the
+descriptions are generated from `machines/*/machine.toml` into
+`build/machines_gen.inc`, which `src/machines.c` includes; `tests/adt_test.c`
+builds both trees from the same models to keep it that way.
 
 The devices Trestle currently models, and what each one is for:
 

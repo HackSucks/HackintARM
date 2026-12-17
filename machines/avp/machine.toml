@@ -1,0 +1,140 @@
+# machines/avp/machine.toml - the Apple virtual platform (VMA2MACOSAP).
+#
+# The device windows the *reference* device tree (kernel/DeviceTree.vma2macosap.adt)
+# publishes.  The devices behind them are the ones the AVP kexts bind to and
+# Trestle has to emulate on real Apple-class hardware; where a window has a
+# real device behind it on a given board, the board's own description points at
+# it instead.  Addresses are absolute physical addresses; the reference tree's
+# SoC base is 0x10000000.
+id = "avp"
+kind = "avp"
+description = """
+The Apple virtual platform (VMA2MACOSAP): the reference VMApple device tree's
+windows, which Gatehouse/Trestle synthesise on non-Apple hardware.
+"""
+
+# The identity is the reference platform's; see machines/qemu-virt/machine.toml
+# for what each field is for.  On the AVP the platform would fill the serials
+# and the boot facts in from the SEP and iBoot.
+[identity]
+model = "VirtualMac2,1"
+target_type = "VMA2MACOS"
+target_sub_type = "VMA2MACOSAP"
+manufacturer = "Apple Inc."
+device_tree_tag = "EmbeddedDeviceTrees-12661.1.5"
+serial_number = "HACKINTARM0001"
+mlb_serial_number = "HACKINTARM0001MLB"
+region_info = "LL/A"
+model_number = "HACKINTARM1"
+config_number = "HACKINTARM0001"
+regulatory_model_number = "HACKINTARM1"
+country_of_origin = "US"
+model_config = "HackintARM"
+secure_root_prefix = "md"
+time_stamp = "Thu Jan 1 00:00:00 UTC 2026"
+product_name = "HackintARM"
+unique_model = "VMA2MACOSAP"
+fdr_product_type = "VirtualMac2,1"
+boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+boot_args = "debug=0x14e -v -noprogress serial=3 cpus=1 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+
+[soc]
+base = 0x10000000
+size = 0x70000000
+# The authentic Apple timebase.
+timebase_hz = 24000000
+
+[ram]
+base = 0x40000000
+size = 0x100000000
+
+[gic]
+dist = 0x10000000
+dist_size = 0x01000000
+redist = 0x10010000
+redist_frame = 0x00020000
+# The reference platform declares 32 CPUs, so its redistributor region is
+# 32 * 128 KiB = 4 MiB.
+cpus = 32
+
+# RAM, the tree's placement and the panic reservation are boot facts on this
+# platform (they come out of boot_args and Gatehouse fills them in); no /pram
+# region is declared.
+[panic]
+base = 0x00000000
+size = 0x00000000
+
+# The AVP gives every PCIe slot its own INTx line (its resolver adds the slot
+# with no fold), so the guest must not fold: 0 means "unique per slot".
+[pcie]
+fold_intx_lines = 0
+
+[nvram]
+size = 8192
+
+# ---------------------------------------------------------------------------
+# Device windows (absolute physical addresses).
+# ---------------------------------------------------------------------------
+
+[[window]]
+name = "uart0"
+phys = 0x20010000
+size = 0x10000
+
+[[window]]
+name = "pl031-rtc"
+phys = 0x20050000
+size = 0x1000
+
+# A real PL061 with a gpio-keys child: the reference platform has the
+# controller, where QEMU virt advertises but never instantiates one.
+[[window]]
+name = "pl061-buttons"
+phys = 0x20060000
+size = 0x1000
+irq = 0x25
+
+# The AVP's pvpanic-compatible port.
+[[window]]
+name = "pvpanic"
+phys = 0x20070000
+size = 0x1000
+
+# The AVP's own RTC and CTRR (the reference platform has both this RTC and the
+# PL031).
+[[window]]
+name = "avp-rtc"
+phys = 0x30240000
+size = 0x1000
+irq = 0x33
+
+[[window]]
+name = "avp-ctrr"
+phys = 0x30260000
+size = 0x100
+
+[[window]]
+name = "avp-sealed-registers"
+phys = 0x30270000
+size = 0x100
+
+# The PCIe host bridge: ECAM here, the bus decodes 0x50000000, and its first
+# INTx line is raw GIC id 0x40.
+[[window]]
+name = "pcie"
+phys = 0x40000000
+size = 0x10000000
+irq = 0x40
+
+[[window]]
+name = "pcie-mmio"
+phys = 0x50000000
+size = 0x2fff0000
+pci = 0x50000000
+
+# The GIC's third reg region: message-based interrupts are a write of the SPI
+# number to frame+0x40, GICv2m-shaped, selected by msi-frame-index.
+[[window]]
+name = "gic-msi-frame"
+phys = 0x1FFF0000
+size = 0x10000
