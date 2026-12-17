@@ -8,6 +8,8 @@
 #   SIZE       APFS container size in bytes (default 40 GiB)
 #   DATA_SRC   existing combined image whose Data volume is preserved (optional)
 #   QUIET_OOBE 1 (default) or 0
+#   MACHINE    machine id under machines/ (default qemu-virt); Gatehouse, the
+#              ADT and the ESP are built for that one machine
 #   CPUS       vCPU count for the generated ADT (default 6)
 #   BUILD_ESP  1 (default) or 0
 
@@ -31,6 +33,7 @@ OUT=${OUT:-build/bnr/combined.img}
 SIZE=${SIZE:-42949672960}
 DATA_SRC=${DATA_SRC:-}
 QUIET_OOBE=${QUIET_OOBE:-1}
+MACHINE=${MACHINE:-qemu-virt}
 CPUS=${CPUS:-6}
 BUILD_ESP=${BUILD_ESP:-1}
 
@@ -63,11 +66,11 @@ if [ ! -s kernel/kernelcache.release.vma2.kc ]; then
 	exit 0
 fi
 
-echo "== build Gatehouse and the ESP =="
-make -C gatehouse
+echo "== build Gatehouse and the ESP for $MACHINE =="
+make -C gatehouse MACHINE="$MACHINE"
 mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
 python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
-	--cpus "$CPUS" --gsrp syscfg
+	--machine "$MACHINE" --cpus "$CPUS" --gsrp syscfg
 cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt

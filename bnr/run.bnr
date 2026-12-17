@@ -20,6 +20,13 @@ label = Where to run
 choices = qemu | QEMU virt (Lantern), bare | Bare metal
 default = qemu
 
+[option machine]
+type = choice
+label = Machine
+choices = qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (planned), rk3588 | RK3588 (planned)
+default = qemu-virt
+when = target == qemu
+
 [option image]
 type = path
 label = Image
@@ -47,6 +54,7 @@ interactive = yes
 run:
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
     ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
+      MACHINE="$OPT_MACHINE" \
       TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 
 [step bare]
