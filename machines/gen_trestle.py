@@ -141,6 +141,7 @@ def emit_machine(m, out):
         a("    m.cpu_clusters = 0;\n")
         a("    m.cpu_cluster_count = 0;\n")
     a("    m.intx_line_count = %d;\n" % m.fold_intx_lines)
+    a("    m.pcie_passthrough = %d;\n" % (1 if m.pcie_passthrough else 0))
     a("    m.windows = g_%s_windows;\n" % s)
     a("    m.window_count = TRESTLE_ARRAY_SIZE(g_%s_windows);\n" % s)
     a("    m.timebase_hz = %d;\n" % m.timebase_hz)

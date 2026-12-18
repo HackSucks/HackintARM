@@ -1581,6 +1581,35 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 * map, not a device access: report it rather than returning
 		 * a plausible-looking zero.
 		 */
+		/*
+		 * The virtual PCIe root complex: ECAM config space and any
+		 * BAR the guest has assigned to a Trestle virtio function.
+		 * Both are left absent from stage 2 by stage2.c/pci.c, so the
+		 * access arrives here and is answered by the device model.
+		 */
+		if ((iss & (1u << 24)) && gh_pci_owns(ipa)) {
+			u64 value = is_write ? ((srt == 31) ? 0 : regs[srt]) :
+			    0;
+
+			if (gh_pci_mmio(ipa, (u32)size, is_write, &value)) {
+				if (!is_write) {
+					value &= mask;
+					if (!(iss & (1u << 15)))	/* SF */
+						value &= 0xffffffffull;
+					if (iss & (1u << 21)) {	/* SSE */
+						u32 sh = 64 -
+						    (u32)(size * 8);
+
+						value = (u64)((i64)(value << sh)
+						    >> sh);
+					}
+					if (srt != 31)
+						regs[srt] = value;
+				}
+				return elr + 4;
+			}
+		}
+
 		if ((iss & (1u << 24)) && gh_aes_owns(ipa)) {
 			if (is_write) {
 				u64 value = (srt == 31) ? 0 : regs[srt];

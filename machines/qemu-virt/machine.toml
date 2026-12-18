@@ -85,6 +85,10 @@ kernel_img_base = 0x81004000
 # the guest resolver's fold from this.
 [pcie]
 fold_intx_lines = 4
+# Keep the bring-up QEMU devices reachable while the virtual root complex
+# takes over ECAM: config accesses for slots it does not own are forwarded to
+# QEMU's GPEX at the same address.  Boards do not set this.
+passthrough = true
 
 [nvram]
 size = 8192

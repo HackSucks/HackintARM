@@ -159,7 +159,13 @@ class Machine:
         self.kernel_img_base = int(panic.get("kernel_img_base", 0))
 
         self.nvram_size = int(data.get("nvram", {}).get("size", 8192))
-        self.fold_intx_lines = int(data.get("pcie", {}).get("fold_intx_lines", 0))
+        pcie = data.get("pcie", {})
+        self.fold_intx_lines = int(pcie.get("fold_intx_lines", 0))
+        # Bring-up only: forward config accesses for slots the Trestle root
+        # complex does not own to the physical ECAM at the same address (what
+        # QEMU's GPEX supplies).  Real boards leave this false and present
+        # their hardware as virtual functions backed by Trestle drivers.
+        self.pcie_passthrough = bool(pcie.get("passthrough", False))
 
         # Front-end facts: how the boot harness launches this machine.  These
         # are not device-tree data, and a board's own front-end ignores them.

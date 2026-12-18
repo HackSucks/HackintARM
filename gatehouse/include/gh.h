@@ -66,6 +66,21 @@ void gh_stage2_init(void);
  * address; gh_stage2_page_set() splits blocks down to 4 KiB as needed. */
 int  gh_stage2_page_state(u64 ipa, int *writable, int *executable);
 int  gh_stage2_page_set(u64 ipa, int writable, int executable);
+/* Leave [base, base+size) absent from stage 2 so the byte accesses trap to
+ * EL2.  Used for the root complex's ECAM and for BARs as the guest assigns
+ * them. */
+void gh_stage2_unmap_range(u64 base, u64 size);
+
+/*
+ * pci.c - the virtual PCIe root complex.  Trestle owns the register model
+ * (trestle/src/pci.c); this side is the EL2 trap bridge and the hooks that
+ * deliver MSI/INTx through the machine's GIC, plus the small built-in
+ * bring-up block device.
+ */
+void gh_pci_init(void);
+int  gh_pci_owns(u64 ipa);
+int  gh_pci_mmio(u64 ipa, u32 size, int is_write, u64 *value);
+int  gh_pci_ecam_hit(u64 lo, u64 hi);
 
 /* pac.c - first-fetch PAC patch-out and the rare HVC emulation path. */
 int  gh_pac_rewrite_page(u64 pa, u64 va, int is_user);

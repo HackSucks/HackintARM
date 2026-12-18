@@ -14,19 +14,20 @@
 // "interrupt-base", and resolves "device-interrupt-parent" to register the
 // interrupt.
 //
-// What this model does *not* do yet is back the device: the ECAM, the config
-// space, the BAR decode windows, INTx delivery and the GICv2m-shaped MSI frame
-// (the GIC's third "reg" region, selected by "msi-frame-index") are the work
-// items for a machine that has to emulate the AVP, and they are why the AVP
-// description here publishes nodes for devices this tree cannot yet service.
-// For the bring-up machine QEMU supplies the bridge (GPEX) and the model only
-// has to describe it, which is what the node below is for -- the two trees
-// have to agree (tools/adt_diff.py), and a machine with no "pcie" window
-// publishes nothing.
+// The ADT node publishes the machine's ECAM, decode windows and interrupt
+// geometry.  The runtime model in pci.c is the DesignWare/GPEX-shaped root
+// complex itself: config space, BAR sizing/routing, MSI-X and INTx, with
+// virtio endpoints added by Trestle device classes.  Gatehouse routes trapped
+// ECAM/BAR accesses into it and leaves assigned BAR ranges out of stage 2.
+// The QEMU bring-up machine can forward unowned config accesses to its GPEX
+// with [pcie] passthrough = true; boards leave that off and expose their
+// hardware as virtual functions.  A machine with no "pcie" window publishes
+// nothing.
 #ifndef TRESTLE_PCIE_H
 #define TRESTLE_PCIE_H
 
 #include "trestle.h"
+#include "pci.h"
 
 typedef struct {
     trestle_device device;
@@ -45,6 +46,9 @@ typedef struct {
     u64 msi_frame_size;
     u32 intx_base;          // raw GIC id of INTx pin 0, e.g. 35 or 0x40
     u32 intx_line_count;    // 4 when the root complex folds a slot onto a line
+
+    // The runtime root complex (ECAM/config, BARs, virtio functions).
+    trestle_pci_host host;
 } trestle_pcie;
 
 // Install the model.  Nothing to configure: the windows come from the machine.

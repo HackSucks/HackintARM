@@ -167,6 +167,12 @@ typedef struct {
     // machine gives every slot its own line and the guest must not fold.
     u32  intx_line_count;
 
+    // Bring-up switch for a machine whose host physical ECAM already exists:
+    // the virtual root complex owns its virtual functions and forwards every
+    // other config access to the ECAM at the same address.  Boards present
+    // real hardware as virtio functions and leave this zero.
+    int  pcie_passthrough;
+
     const trestle_machine_window *windows;
     usize                         window_count;
 

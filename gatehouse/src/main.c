@@ -2066,6 +2066,10 @@ static int load_and_jump(void)
 	gh_loghex("boot_args phys  : ", ba_phys);
 	gh_loghex("jump entry (PA) : ", img + (m.entry - m.link_base));
 
+	/* The virtual PCIe root complex must exist before gh_stage2_init(),
+	 * which leaves its ECAM out of the identity map. */
+	gh_pci_init();
+
 	/* The image must be fetchable before we branch into it. */
 	make_range_executable(img, alloc_sz);
 

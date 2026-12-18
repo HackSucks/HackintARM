@@ -75,6 +75,18 @@ trestle_status trestle_pcie_start(trestle_device *dev,
         pcie->msi_frame_offset = w->offset;
         pcie->msi_frame_size = w->size;
     }
+    {
+        u64 ecam = pcie->ecam_offset ? m->soc_base + pcie->ecam_offset : 0;
+        u64 mmio = pcie->mmio_offset ? m->soc_base + pcie->mmio_offset : 0;
+        u64 mmio64 = pcie->mmio64_offset ? m->soc_base +
+                                            pcie->mmio64_offset : 0;
+
+        trestle_pci_host_init(&pcie->host, ecam, pcie->ecam_size,
+                              mmio, pcie->mmio_size,
+                              mmio64, pcie->mmio64_size,
+                              pcie->intx_base, pcie->intx_line_count,
+                              m->pcie_passthrough);
+    }
     return TRESTLE_OK;
 }
 

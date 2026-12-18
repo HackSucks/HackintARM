@@ -29,14 +29,14 @@ ifneq ($(LANTERN),0)
 CFLAGS += -DGH_LANTERN_HOST_TRANSPORT=1
 endif
 
-# TRESTLE_TREE=1 builds the device tree with Trestle (the standalone platform
-# library) in place of the ESP's gatehouse.adt.  The library is compiled for the
-# UEFI target and linked in; see trestle/Makefile's `coff` target.
-TRESTLE_INCLUDES :=
-ifdef TRESTLE_TREE
-CFLAGS += -DGH_TREE_FROM_TRESTLE=1
+# Trestle is always linked: its virtual PCIe root complex is part of the EL2
+# runtime even when the device tree still comes from the ESP.  TRESTLE_TREE=1
+# additionally builds the tree with Trestle in place of gatehouse.adt; see
+# trestle/Makefile's `coff` target.
 TRESTLE_LIB := ../trestle/libtrestle-coff.a
 TRESTLE_INCLUDES := $(wildcard ../trestle/include/*.h)
+ifdef TRESTLE_TREE
+CFLAGS += -DGH_TREE_FROM_TRESTLE=1
 endif
 
 ifdef STALL
@@ -55,7 +55,8 @@ endif
 
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
-        src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c
+        src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
+        src/pci.c
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o

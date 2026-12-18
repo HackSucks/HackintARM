@@ -139,6 +139,10 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 		return 1;
 	if (lo < GH_AES1_BASE + GH_AES_WINDOW_SIZE && hi > GH_AES1_BASE)
 		return 1;
+	/* The virtual PCIe root complex's ECAM: config accesses are decoded by
+	 * Trestle, not by the physical host bridge. */
+	if (gh_pci_ecam_hit(lo, hi))
+		return 1;
 	/*
 	 * Core 0's redistributor is NOT trapped.  It was only trapped to protect
 	 * the EL2 preempt PPI, and the cooperative scheduler has no such PPI:
@@ -524,4 +528,27 @@ int gh_stage2_page_set(u64 ipa, int writable, int executable)
 	*p = e;
 	s2_flush_ipa(ipa);
 	return 0;
+}
+
+/*
+ * Leave [base, base+size) absent.  A BAR is assigned by the guest while it
+ * enumerates the virtual root complex; every later access faults to EL2 and
+ * is routed to the device model.  The range is 4 KiB-granular because the
+ * guest's allocator may place it anywhere in the decode window.
+ */
+void gh_stage2_unmap_range(u64 base, u64 size)
+{
+	u64 start = base & ~(S2_PAGE_4K - 1);
+	u64 end = (base + size + S2_PAGE_4K - 1) & ~(S2_PAGE_4K - 1);
+	u64 p;
+
+	if (end <= start)
+		return;
+	for (p = start; p < end; p += S2_PAGE_4K) {
+		u64 *e = s2_page_entry(p);
+
+		if (e)
+			*e = 0;
+	}
+	s2_flush_all();
 }
