@@ -127,7 +127,8 @@ checksum         SHA-256
 ```
 
 Decrypting needs a Python with `cryptography` and an LZFSE decoder (`lzfse`,
-or `liblzfse.so`):
+or `liblzfse.so`).  `./buildnrun` creates a private venv for these when the
+system Python lacks them; for a manual extraction:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install cryptography lzfse
@@ -205,7 +206,10 @@ PYTHON=.venv/bin/python tools/grab_vmapple_rootfs.sh /mnt/windows2/vmapple-rootf
 ```
 
 The BNR prepare step reads the member names from the release's
-`BuildManifest.plist` instead of hardcoding `043-...`/`141-...` filenames:
+`BuildManifest.plist` instead of hardcoding `043-...`/`141-...` filenames.
+The wizard's first step installs the decoders into `build/bnr/venv` when the
+system Python lacks them, and builds the Linux service and reims-vgpu library
+before the IPSW step:
 
 ```sh
 ./buildnrun

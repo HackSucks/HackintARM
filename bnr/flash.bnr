@@ -1,8 +1,8 @@
 [plugin]
-title = 3. Write to disk
+title = 4. Write to disk
 about = Copy the built image to a file or a physical block device
 group = Deploy
-order = 30
+order = 40
 needs = build
 
 [doc]

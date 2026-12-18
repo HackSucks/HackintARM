@@ -1,0 +1,117 @@
+[plugin]
+title = 1. Build service and tools
+about = Prepare Python helpers, the Linux service kernel and the reims-vgpu library
+group = Build
+order = 10
+
+[doc]
+Builds everything the boot needs besides the macOS image itself:
+
+  * the Python decoder modules the IPSW step uses (`cryptography` and `lzfse`,
+    installed into build/bnr/venv only when the system Python lacks them);
+  * the Linux 6.18 tree and the aarch64 musl sysroot;
+  * the QEMU-only lavapipe Vulkan ICD the service dlopens;
+  * Lantern's reims-vgpu fork, cross-built for aarch64-musl;
+  * the service mini-kernel and its initramfs.
+
+Every step is incremental or idempotent, so re-running the wizard after a
+source change rebuilds only what changed.
+
+[require python]
+any = python3
+hint = install Python 3 (the IPSW and build helpers are Python programs)
+
+[require go]
+any = go
+hint = install Go (tools/mkcombined and tools/mkisc are Go programs)
+
+[require make]
+any = make
+hint = install GNU make
+
+[require clang]
+any = clang
+hint = install clang and lld (Gatehouse, the service /init and the kexts)
+
+[require lld]
+any = lld-link
+hint = install lld (Gatehouse links as a PE32+ UEFI application)
+
+[require objcopy]
+any = llvm-objcopy
+hint = install llvm (Trestle and Gatehouse use llvm-objcopy)
+
+[require llvm-ar]
+any = llvm-ar
+hint = install llvm (Trestle archives its objects with llvm-ar)
+
+[require cross-gcc]
+any = aarch64-linux-gnu-gcc
+hint = install the aarch64-linux-gnu cross toolchain
+
+[require cargo]
+any = cargo
+hint = install Rust and cargo, with rustup target add aarch64-unknown-linux-musl (reims-vgpu is a Rust library)
+
+[require curl]
+any = curl
+hint = install curl (the service and IPSW downloads use it)
+
+[require tar]
+any = tar
+hint = install tar (the service and kernel sources are tarballs)
+
+[require mtools]
+any = mcopy
+hint = install mtools (the ESP is a FAT image)
+
+[require dosfstools]
+any = mkfs.vfat
+hint = install dosfstools (the ESP is a FAT image)
+
+[step python]
+title = Python IPSW modules
+run:
+    if python3 -c 'import cryptography, lzfse' >/dev/null 2>&1; then
+        bnr_export PYTHON python3
+        bnr_log "system Python already has cryptography and lzfse"
+        exit 0
+    fi
+    venv="$BNR_BUILD/venv"
+    if [ ! -x "$venv/bin/python" ]; then
+        bnr_log "creating $venv"
+        python3 -m venv "$venv" || bnr_die "could not create a venv; install python3-venv"
+    fi
+    if ! "$venv/bin/python" -c 'import cryptography, lzfse' >/dev/null 2>&1; then
+        bnr_log "installing cryptography and lzfse into $venv"
+        "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+            cryptography lzfse || bnr_die "pip install failed"
+    fi
+    "$venv/bin/python" -c 'import cryptography, lzfse' >/dev/null 2>&1 || \
+        bnr_die "the venv still cannot import cryptography and lzfse"
+    bnr_export PYTHON "$venv/bin/python"
+
+[step service-deps]
+title = Linux and musl build inputs
+run:
+    service/fetch-deps.sh
+
+[step lavapipe]
+title = Vulkan software ICD
+run:
+    service/fetch-lavapipe.sh
+
+[step reims]
+title = reims-vgpu (aarch64-musl)
+run:
+    lantern/build-reims-aarch64.sh
+
+[step service-kernel]
+title = Service kernel
+run:
+    make -C service kernel
+
+[step service-initramfs]
+title = Service initramfs
+run:
+    make -C service

@@ -8,10 +8,9 @@
 # push to `testing` that also passes the works gate is fast-forwarded to
 # `main`, and the same run publishes a pre-release with the built artifacts
 # and GitHub-generated notes.  Promotion is done with the job's own token, so
-# it deliberately
-# re-dispatches CI on the target branch (a push made with GITHUB_TOKEN does
-# not start a run by itself).  Set a `PROMOTE_TOKEN` secret with `repo` scope
-# if you would rather the push started the run directly.
+# it deliberately re-dispatches CI on the target branch (a push made with
+# GITHUB_TOKEN does not start a run by itself).  Set a `PROMOTE_TOKEN` secret
+# with `repo` scope if you would rather the push started the run directly.
 name: CI
 
 on:

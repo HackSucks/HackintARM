@@ -26,7 +26,7 @@ SYSROOT="${SYSROOT:-$ROOT/build/service/musl-aarch64}"
 SRC="${SRC:-$ROOT/third_party/reims-vgpu}"
 OUT="${OUT:-$ROOT/build/service/reims-aarch64}"
 TARGET=aarch64-unknown-linux-musl
-HDR="${HDR:-$ROOT/build/reims-dist-2/include/reims_vgpu.h}"
+HDR="${HDR:-$ROOT/third_party/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h}"
 
 [ -f "$SYSROOT/lib/libc.a" ] || { echo "no musl sysroot at $SYSROOT (service/fetch-deps.sh)" >&2; exit 1; }
 

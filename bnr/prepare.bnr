@@ -1,8 +1,9 @@
 [plugin]
-title = 1. Fetch IPSW
+title = 2. Fetch IPSW
 about = Resolve a VirtualMac2,1 IPSW, grab only the needed members, decrypt and extract them
 group = Build
-order = 10
+order = 20
+needs = deps
 
 [doc]
 Picks a VirtualMac2,1 (vma2macosap) restore image, reads its BuildManifest to
@@ -52,23 +53,25 @@ hint = install Python 3 (plistlib, urllib and cryptography are used)
 [step resolve]
 title = Resolve IPSW
 run:
+    PY="${PYTHON:-python3}"
     mkdir -p "$BNR_IPSW"
     case "$OPT_SOURCE" in
       url)   printf '%s\n' "$OPT_URL" > "$BNR_IPSW/ipsw.url"; bnr_log "using $OPT_URL" ;;
       local) printf '%s\n' "$OPT_IPSW" > "$BNR_IPSW/ipsw.path"; bnr_log "using $OPT_IPSW" ;;
-      auto)  python3 tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --build "$OPT_BUILD" --out "$BNR_IPSW/ipsw.url" ;;
+      auto)  "$PY" tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --build "$OPT_BUILD" --out "$BNR_IPSW/ipsw.url" ;;
     esac
 
 [step manifest]
 title = Read BuildManifest
 run:
+    PY="${PYTHON:-python3}"
     if [ -f "$BNR_IPSW/ipsw.path" ]; then
       unzip -p "$(cat "$BNR_IPSW/ipsw.path")" BuildManifest.plist > "$BNR_IPSW/BuildManifest.plist"
     else
-      python3 tools/ipsw_extract.py --url "$(cat "$BNR_IPSW/ipsw.url")" \
+      "$PY" tools/ipsw_extract.py --url "$(cat "$BNR_IPSW/ipsw.url")" \
         --extract BuildManifest.plist --out "$BNR_IPSW/BuildManifest.plist"
     fi
-    python3 tools/bnr/members.py "$BNR_IPSW/BuildManifest.plist" > "$BNR_IPSW/members.env"
+    "$PY" tools/bnr/members.py "$BNR_IPSW/BuildManifest.plist" > "$BNR_IPSW/members.env"
     cat "$BNR_IPSW/members.env"
 
 [step fetch]
@@ -77,4 +80,5 @@ run:
     IPSW_URL=$(cat "$BNR_IPSW/ipsw.url" 2>/dev/null || true)
     IPSW_FILE=$(cat "$BNR_IPSW/ipsw.path" 2>/dev/null || true)
     export IPSW_URL IPSW_FILE
+    export PYTHON="${PYTHON:-python3}"
     tools/bnr/prepare.sh "$BNR_IPSW"

@@ -45,6 +45,23 @@ LSS=${LSS:-$WORK/lss.dylib}
 [ -s "$WORK/root.dmg" ] || { echo "assemble: $WORK/root.dmg missing" >&2; exit 1; }
 [ -s "$WORK/isc.img" ] || { echo "assemble: $WORK/isc.img missing" >&2; exit 1; }
 
+# Check the ESP inputs before the expensive disk-image write.
+if [ "$BUILD_ESP" = 1 ]; then
+	KERNEL_KC=${KERNEL_KC:-$WORK/kernel.kc}
+	[ -s "$KERNEL_KC" ] || KERNEL_KC=kernel/kernelcache.release.vma2.kc
+	if [ ! -s "$KERNEL_KC" ]; then
+		echo "assemble: no kernel collection found (checked $WORK/kernel.kc and kernel/)" >&2
+		echo "assemble: the IPSW step must produce $WORK/kernel.kc before the ESP can be built" >&2
+		exit 1
+	fi
+	LD=${LD:-aarch64-apple-darwin-ld}
+	if ! command -v "$LD" >/dev/null 2>&1; then
+		echo "assemble: '$LD' not found; the injected kexts need cctools-port's ld64" >&2
+		echo "assemble: install cctools-port and put aarch64-apple-darwin-ld on PATH, or set LD=" >&2
+		exit 1
+	fi
+fi
+
 echo "== build mkcombined =="
 (cd tools/mkcombined && go build -o mkcombined .)
 
@@ -60,13 +77,11 @@ if [ "$BUILD_ESP" != 1 ]; then
 	exit 0
 fi
 
-KERNEL_KC=${KERNEL_KC:-$WORK/kernel.kc}
-[ -s "$KERNEL_KC" ] || KERNEL_KC=kernel/kernelcache.release.vma2.kc
-if [ ! -s "$KERNEL_KC" ]; then
-	echo "assemble: no kernel collection found (checked $WORK/kernel.kc and kernel/)" >&2
-	echo "assemble: the image itself is complete; provide the kernel and re-run" >&2
-	exit 0
-fi
+echo "== build injected kexts =="
+for b in "$ROOT"/kexts/*/build.sh; do
+	[ -x "$b" ] || continue
+	KC="$KERNEL_KC" "$b"
+done
 
 echo "== build Gatehouse and the ESP for $MACHINE =="
 make -C gatehouse MACHINE="$MACHINE"
@@ -80,15 +95,11 @@ cp "$KERNEL_KC" build/esp/gatehouse/kernel
 PRISTINE="$KERNEL_KC" STAGED=build/esp/gatehouse/kernel \
 	python3 tools/patch_kernel.py mrs
 # Gatehouse injects kexts from \gatehouse into an in-memory auxiliary kernel
-# collection.  Build the general fixup kext for this kernel collection and
-# stage it; it samples its kernel symbols from $KC, so it is not tied to an
-# old macOS build.
-kex=kexts/HackintARMFixup.kext
-if [ ! -s "$kex" ]; then
-	other=$(ls kexts/*.kext 2>/dev/null | head -1)
-	[ -n "$other" ] && kex=$other
-fi
-[ -s "$kex" ] && cp "$kex" build/esp/gatehouse/
+# collection.  Every kext was just rebuilt against this kernel collection
+# above, so stage them all; boot_lantern.sh also refreshes them at boot.
+for k in kexts/*.kext; do
+	[ -s "$k" ] && cp "$k" build/esp/gatehouse/
+done
 if [ -s "$WORK/trustcache.done" ]; then
 	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
 elif [ -s "$WORK/trustcache.release.vma2" ]; then

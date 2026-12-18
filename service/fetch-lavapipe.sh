@@ -24,6 +24,14 @@ ARCH="${ARCH:-aarch64}"
 REPOS="${REPOS:-main community}"
 PKGS="${PKGS:-mesa-vulkan-swrast vulkan-loader}"
 
+# The staging root is complete when both the Vulkan loader and the lvp ICD are
+# present.  Re-running the wizard then costs nothing.
+if [ -n "$(find "$OUT/usr/lib" -name 'libvulkan.so.1.*' -print -quit 2>/dev/null)" ] && \
+   [ -n "$(find "$OUT/usr/share/vulkan/icd.d" -name '*lvp*.json' -print -quit 2>/dev/null)" ]; then
+	echo "lavapipe ready (cached): $OUT"
+	exit 0
+fi
+
 mkdir -p "$WORK"
 cd "$WORK"
 

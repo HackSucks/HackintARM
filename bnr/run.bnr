@@ -1,8 +1,8 @@
 [plugin]
-title = 4. Run
+title = 5. Run
 about = Boot under QEMU/Lantern, or hand off a bare-metal device
 group = Deploy
-order = 40
+order = 50
 needs = build
 
 [doc]
@@ -47,14 +47,24 @@ choices = 4G, 6G, 8G
 default = 6G
 when = target == qemu
 
+[require qemu]
+any = qemu-system-aarch64
+hint = install QEMU (on Debian/Ubuntu: qemu-system-arm)
+
 [step qemu]
 title = Boot under QEMU
 when = target == qemu
 interactive = yes
 run:
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
+    FW="${FW_CODE:-/usr/share/edk2/aarch64/QEMU_EFI.fd}"
+    for f in "$FW" /usr/share/AAVMF/AAVMF_CODE.fd \
+             /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; do
+        if [ -f "$f" ]; then FW="$f"; break; fi
+    done
+    [ -f "$FW" ] || bnr_die "EDK2 AAVMF firmware not found; install qemu-efi-aarch64"
     ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
-      MACHINE="$OPT_MACHINE" \
+      MACHINE="$OPT_MACHINE" FW_CODE="$FW" \
       TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 
 [step bare]

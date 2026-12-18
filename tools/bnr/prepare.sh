@@ -90,9 +90,14 @@ fetch "$KERNELCACHE" "$WORK/kernelcache.release.vma2"
 fetch "$STATIC_TRUSTCACHE" "$WORK/trustcache.release.vma2"
 if [ ! -s "$WORK/kernel.kc" ] && [ -s "$WORK/kernelcache.release.vma2" ]; then
 	"$PYTHON" tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
-		--decompress "$WORK/kernel.kc" 2>/dev/null ||
-		echo "prepare: kernel decompression skipped (install the lzfse module or tool); assemble.sh can use kernel/"
+		--decompress "$WORK/kernel.kc" ||
+		echo "prepare: kernel decompression failed" >&2
 fi
+[ -s "$WORK/kernel.kc" ] || {
+	echo "prepare: $WORK/kernel.kc missing; install the lzfse Python module" >&2
+	echo "prepare: (the build service creates build/bnr/venv automatically)" >&2
+	exit 1
+}
 
 echo "== root volume (AEA) =="
 decrypt "$OS" "$WORK/root.dmg"

@@ -1,8 +1,8 @@
 [plugin]
-title = 2. Build image
+title = 3. Build image
 about = Assemble the System + Data + Preboot APFS disk and the Gatehouse ESP
 group = Build
-order = 20
+order = 30
 needs = prepare
 
 [doc]

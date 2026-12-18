@@ -15,6 +15,9 @@ The implementation is [`gatehouse/src/kext.c`](../gatehouse/src/kext.c).
 
 ## Building
 
+`./buildnrun` rebuilds every kext against the kernel collection it fetched
+(`build/bnr/ipsw/kernel.kc`) before it assembles the ESP.  To build one by hand:
+
 ```
 LD=/path/to/cctools/bin/aarch64-apple-darwin-ld ./kexts/HackintARMFixup/build.sh
 ```

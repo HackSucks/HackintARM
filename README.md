@@ -7,6 +7,15 @@ isn't a virtual machine and it doesn't use Apple's hypervisor: a small
 bootloader and platform layer sit underneath macOS and present the machine it
 expects to find.
 
+<p align="center">
+  <a href="https://github.com/HackSucks/HackintARM/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HackSucks/HackintARM/actions/workflows/ci.yml/badge.svg?branch=experimental"></a>
+  <a href="https://github.com/HackSucks/HackintARM/releases"><img alt="Latest pre-release" src="https://img.shields.io/github/v/release/HackSucks/HackintARM?include_prereleases&label=pre-release&color=blue"></a>
+  <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
+  <img alt="Platform: AArch64" src="https://img.shields.io/badge/platform-AArch64-informational">
+  <img alt="macOS 27.0 and 27.3" src="https://img.shields.io/badge/macOS-27.0%20%7C%2027.3-blueviolet">
+  <a href="LICENSE"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/github/license/HackSucks/HackintARM?color=blue"></a>
+</p>
+
 ![macOS desktop running under HackintARM](docs/desktop.png)
 
 ## Where things stand
@@ -41,9 +50,12 @@ macOS loads.
 
 ## Getting started
 
-You'll need a Linux PC with QEMU, EDK2 AAVMF firmware, Go, Rust and a Vulkan
-driver, plus 8 GiB of RAM or more. You also supply your own macOS restore
-image (IPSW) from Apple; this repo contains no Apple software.
+You'll need a Linux PC with QEMU and EDK2 AAVMF firmware, Go, Rust (with the
+`aarch64-unknown-linux-musl` target), clang/lld, the
+`aarch64-linux-gnu-` cross toolchain, mtools and dosfstools, cctools-port's
+`aarch64-apple-darwin-ld` (for the injected kexts), Python 3 with venv, and a
+Vulkan driver, plus 8 GiB of RAM or more. You also supply your own macOS
+restore image (IPSW) from Apple; this repo contains no Apple software.
 
 Then run the wizard:
 
@@ -51,9 +63,10 @@ Then run the wizard:
 ./buildnrun
 ```
 
-It downloads the restore image, builds the disk and boot partition, and can
-boot the result in QEMU for you. When macOS comes up, sign in with username
-`nvme` and password `nvme`.
+It fetches the service and GPU build inputs, builds the Linux service, the
+reims-vgpu library and the injected kexts, downloads the restore image, and
+assembles the disk and ESP. Choose **Run** and it boots the result in QEMU.
+When macOS comes up, sign in with username `nvme` and password `nvme`.
 
 The first boot can take a long time, so a spinner or a black screen usually
 means it's still working rather than stuck.

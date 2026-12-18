@@ -44,6 +44,15 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/1000}
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
 export DISPLAY=${DISPLAY:-:0}
 
+# EDK2 AAVMF firmware.  Debian/Ubuntu installs it under either the edk2 or the
+# AAVMF name depending on the package; accept both.
+FW_CODE=${FW_CODE:-/usr/share/edk2/aarch64/QEMU_EFI.fd}
+if [ ! -f "$FW_CODE" ]; then
+	for f in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; do
+		[ -f "$f" ] && { FW_CODE=$f; break; }
+	done
+fi
+
 ROOTIMG=${ROOTIMG:-/mnt/windows2/combined_lss2.img}
 ROOTFMT=${ROOTFMT:-raw}
 MEM=${MEM:-6G}
@@ -370,7 +379,7 @@ qemu-system-aarch64 \
 	-m "$MEM" \
 	-smp "$TOTAL_CPUS" \
 	-boot order= \
-	-bios /usr/share/edk2/aarch64/QEMU_EFI.fd \
+	-bios "$FW_CODE" \
 	"${GPU_ARGS[@]}" \
 	"${DISK_ARGS[@]}" \
 	"${INPUT_ARGS[@]}" \

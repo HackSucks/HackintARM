@@ -207,7 +207,9 @@ Any kernel-space `-seg1addr` works; the injector slides the image. The existing
 scripts use `0xfffffe000bdac000`.
 
 `ci/build.sh` builds Gatehouse, Trestle and the service, but it does not build
-the kexts. Build the kext you are changing explicitly and stage it.
+the kexts. `./buildnrun` rebuilds all of them against the IPSW kernel
+collection before assembling the ESP. Build the kext you are changing
+explicitly and stage it when working outside the wizard.
 
 ## 7. Stage and boot
 
