@@ -225,7 +225,7 @@ int gh_guest_pa_el1(u64 va, u64 *pa)
 }
 
 /* Same, but with EL0 permissions: reads the *current process's* user memory. */
-static int gh_guest_user_pa(u64 va, u64 *pa)
+int gh_guest_pa_el0(u64 va, u64 *pa)
 {
 	u64 par, saved;
 
@@ -421,7 +421,7 @@ static void gh_log_exit_reason(u64 *regs)
 		u64 pa;
 		u8 c;
 
-		if (gh_guest_user_pa(str + i, &pa)) {
+		if (gh_guest_pa_el0(str + i, &pa)) {
 			gh_uart_puts("<unreadable>");
 			break;
 		}
@@ -1276,6 +1276,9 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		/* A rare LDRA form that could not be rewritten in place. */
 		if (gh_pac_emulate_hvc(imm, elr, regs))
 			return elr;
+		/* EL0 undefined instruction dispatched through the kernel hook. */
+		if (imm == GH_UNDEF_HVC)
+			return gh_emulate_user_undef(elr, regs);
 		if ((imm & 0xfff8u) == GH_XART_HVC) {
 			gh_xart_hvc(imm & 7u, regs);
 			/* HVC's preferred return address is the next insn. */

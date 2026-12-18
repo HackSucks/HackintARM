@@ -70,10 +70,24 @@ int  gh_stage2_page_set(u64 ipa, int writable, int executable);
 /* pac.c - first-fetch PAC patch-out and the rare HVC emulation path. */
 int  gh_pac_rewrite_page(u64 pa, u64 va, int is_user);
 int  gh_pac_rewriting(void);
+int  gh_pac_needs_undef_hook(void);
 int  gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs);
+u64  gh_emulate_user_undef(u64 elr, u64 *regs);
 void gh_pac_begin_step(u64 pa, u64 va);
 void gh_pac_step_done(void);
 int  gh_guest_pa_el1(u64 va, u64 *pa);
+int  gh_guest_pa_el0(u64 va, u64 *pa);
+
+/*
+ * HVC installed over the kernel's `bl handle_uncategorized` call site.  An
+ * EL0 undefined-instruction fault reaches EL2 here so that instructions the
+ * CPU lacks (SHA3, rare LDRA, PACGA with SP) can be emulated against the
+ * thread's saved state.  gh_undef_handler_va is the original function, used
+ * as the fallback when the fault is a genuine SIGILL.
+ */
+#define GH_UNDEF_HVC        0x6a00u
+extern u64 gh_undef_handler_va;
+extern u64 gh_sign_thread_state_va;
 
 /* Lantern's device windows.  Stage 2 leaves
  * [GFX_BASE, IOSFC_BASE + WINDOW_SIZE) unmapped, so every access to either

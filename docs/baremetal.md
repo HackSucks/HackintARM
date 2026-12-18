@@ -115,21 +115,51 @@ false positive inside an executed page is still possible.  `unsupported=` in
 the `pac:` log counts instructions that could not be rewritten (rare EL0
 `LDRA` forms); a nonzero count in executed code is a bug to chase.
 
+### EL0 (userland): the kernel's own undefined-instruction path
+
+`hvc` is UNDEFINED at EL0, so userland cannot be trapped to EL2 directly.
+Instead the kernel's handler for undefined instructions is used as the entry
+point: `sleh_synchronous` has exactly one `bl handle_uncategorized`, and
+`patch.c` replaces it with `hvc #GH_UNDEF_HVC`.  On the HVC:
+
+1. `regs[0]` is the `arm_saved_state_t *` the kernel was about to pass;
+   `elr` is the instruction after the HVC (where the call would return).
+2. The saved state is checked for the internal flavor `ARM_SAVED_STATE64`
+   (21, *not* the user thread-state flavor 6) and EL0t mode, and the
+   faulting instruction is read through the process's own stage-1 mapping.
+3. `EOR3`/`BCAX`/`RAX1`/`XAR` are evaluated from the EL2 frame's `q0..q31`;
+   an emulated `LDRA` form is executed against the saved `x[]`/`sp`; and
+   `PACGA` with `Rm=SP` becomes the identity-model `EOR` (the three PAC
+   forms the in-place rewriter deliberately leaves alone).
+4. The saved PC (and any destination register) is written back, and the
+   saved state is re-signed by entering EL1 at `ml_sign_thread_state(...)`
+   with LR set to the continuation.  This is required: XNU's JOP hash covers
+   PC, CPSR, LR, x16 and x17, so advancing the PC without it panics with
+   "JOP Hash Mismatch Detected".  `ml_sign_thread_state` is a tiny asm
+   function with no symbol; `patch.c` finds it through the panic string in
+   the adjacent `ml_check_signed_state` and the `str x1, [x0, #SS64_JOPHASH]`
+   store.  Its `pacga` sequence is rewritten to `EOR` by the same page
+   rewriter, so it stays consistent with `ml_check_signed_state`.
+5. Anything else falls back by entering `handle_uncategorized` with LR set
+   to the return address, which preserves XNU's SIGILL path byte for byte.
+
+The hook is installed only when something can actually fault
+(`gh_pac_needs_undef_hook()`), so a CPU with PAuth and SHA3 keeps the kernel
+completely untouched.
+
+### Armv8.5 speculation barriers (SB, SSBB, PSSBB)
+
+macOS userland (and some kernel paths) execute `sb`, which is UNDEFINED
+before Armv8.5.  All three are speculation-control only and architecturally
+no-ops, so `pac_compat_rewrite()` turns them into NOPs when
+`ID_AA64ISAR1.SB[39:36]` is zero.  This was the other instruction that killed
+userland on a Cortex-A76-class model, alongside SHA3.
+
 ### Not yet handled
 
-- **SHA3/SM3/SM4** (`EOR3`, `BCAX`, `RAX1`, `XAR`; `ID_AA64ISAR0.SHA3` at
-  bits [35:32]): kernel text is covered — the page rewriter turns each one
-  into an `hvc` and `gh_pac_emulate_hvc()` evaluates it from the EL2 frame's
-  saved `q0..q31`, which unblocks `FairPlayIOKit` on QEMU's `cortex-a76`.
-  EL0 cannot use `hvc`, so a SHA3 instruction in userland text is counted in
-  `unsupported=` and left in place; the process that executes it takes an
-  UNDEFINED-instruction fault.  Note that a real Cortex-A76 *does* implement
-  SHA3, so this gap is specific to cores that really lack it (QEMU's
-  `cortex-a76` model is one).  Fixing it needs an EL0-reachable trap that
-  reaches EL2 — e.g. an implementation-defined `MRS` with `HCR_EL2.TIDCP`
-  set, plus a PC-keyed side table — or in-kernel emulation in XNU's
-  SIGILL path.
-- **SM3/SM4** are unused by macOS in practice; no emulation is planned.
+- **SM3/SM4** are absent from Cortex-A76-class cores too, but macOS does not
+  use them in practice; no emulation is planned.  An `LDRA` form that reaches
+  the hook is emulated; anything undecodable falls back to XNU's SIGILL.
 - **DIT/SSBS/TCO** and **range `TLBI`** are rewritten to NOP / mov-zero /
   `hvc` when the CPU lacks them, with runtime ID-register checks.
 

@@ -23,8 +23,13 @@
 #define ARM64_PACIBSP	0xd503237fu	/* sign LR with the B key and SP */
 #define ARM64_RETAB	0xd65f0fffu	/* authenticate LR (B key, SP) and return */
 #define ARM64_MOV_W0_0	0x52800000u	/* "mov w0, #0" */
+#define ARM64_HVC(imm)	(0xd4000002u | (((u32)(imm) & 0xffffu) << 5))
 #define ARM64_MOV_W15_0	0x2a1f03efu	/* "mov w15, wzr" */
 #define PAGE_MASK	(~(u64)0xfff)	/* 4 KiB page base (~int would truncate) */
+
+/* EL1 addresses used by the EL0 undefined-instruction hook. */
+u64 gh_undef_handler_va;
+u64 gh_sign_thread_state_va;
 
 static u32 rd32(const u8 *p)
 {
@@ -2063,6 +2068,126 @@ static int patch_cs_accept_patched_text(u8 *img, u64 span, const gh_macho *m)
 	return applied + 1;
 }
 
+/*
+ * Route EL0 undefined-instruction faults through EL2.
+ *
+ * The kernel's `handle_uncategorized(state)` is called from exactly one place
+ * in sleh_synchronous (`bl handle_uncategorized`).  Replacing that `bl` with
+ * an HVC leaves the kernel's original behavior one branch away: if the
+ * instruction is not one we emulate, gh_emulate_user_undef() re-enters the
+ * handler with LR set to the return address, exactly as the `bl` would have.
+ *
+ * The function is found through the "Undefined kernel instruction" panic
+ * string it contains; the caller is the unique `bl` that targets it.  The
+ * shape is verified and anything unexpected is left alone.
+ */
+/*
+ * ml_sign_thread_state recomputes XNU's JOP hash over PC/CPSR/LR/x16/x17 and
+ * stores it in the saved state.  The hook must call it after advancing the
+ * saved PC, or the next state check panics with "JOP Hash Mismatch Detected".
+ *
+ * It is a tiny asm function with no symbol in the collection, immediately
+ * before ml_check_signed_state, which is reachable through the panic string
+ * it contains.  ml_sign_thread_state's body ends with `str x1, [x0, #296]`
+ * (SS64_JOPHASH); walking back from that store to the hash sequence
+ * (tst x2, #0xc; b.ne; and x2, x2, #~CF) finds its entry.
+ */
+static u64 find_jop_sign_thread_state(const u8 *img, u64 span, u64 delta)
+{
+	static const char str[] =
+	    "JOP Hash Mismatch Detected (PC, CPSR, or LR corruption)";
+	u64 s = find_cstring(img, span, str);
+	u64 ref = (u64)-1, i, at;
+
+	if (s == (u64)-1) {
+		return (u64)-1;
+	}
+	for (i = 0; i + 4 <= span; i += 4) {
+		u32 w = rd32(img + i);
+		i64 imm;
+
+		if ((w & 0x9f000000u) != 0x10000000u)	/* ADR */
+			continue;
+		imm = (i64)((((u64)(w >> 5) & 0x7ffffu) << 2) |
+		    ((w >> 29) & 3u));
+		if (imm & (1 << 20))
+			imm -= (1 << 21);
+		if ((u64)((i64)(delta + i) + imm) == delta + s) {
+			ref = i;
+			break;
+		}
+	}
+	if (ref == (u64)-1) {
+		return (u64)-1;
+	}
+	for (i = ref; i >= 4; i -= 4) {
+		if (rd32(img + i) == 0xf9009401u)	/* str x1,[x0,#296] */
+			break;
+	}
+	if (i < 4) {
+		return (u64)-1;
+	}
+	at = i;
+	while (at >= 12) {
+		if (rd32(img + at) == 0xf27e045fu &&	/* tst x2,#0xc */
+		    rd32(img + at + 4) == 0x54000041u &&	/* b.ne +4 */
+		    rd32(img + at + 8) == 0x9262f842u)	/* and x2,.. */
+			return delta + at;
+		at -= 4;
+	}
+	return (u64)-1;
+}
+
+static int patch_user_undef_hook(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char fmt[] =
+	    "Undefined kernel instruction: pc=%p instr=%x @%s:%d";
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, fn, calls[8];
+	u32 n, i;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+	str = find_cstring(img, span, fmt);
+	if (str == (u64)-1) {
+		gh_uart_puts("user undef: panic message not found\n");
+		return 0;
+	}
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1) {
+		gh_uart_puts("user undef: panic message reference not found\n");
+		return 0;
+	}
+	fn = find_function_entry(img, ref);
+	if (fn == (u64)-1) {
+		gh_uart_puts("user undef: handler entry not found\n");
+		return 0;
+	}
+	n = find_bl_callers(img, span, delta, delta + fn, calls, 8);
+	if (n == 0 || n > 8) {
+		gh_uart_puts("user undef: unexpected caller count\n");
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		if ((rd32(img + calls[i]) & 0xfc000000u) != 0x94000000u) {
+			gh_uart_puts("user undef: caller shape unexpected\n");
+			return 0;
+		}
+		wr32(img + calls[i], ARM64_HVC(GH_UNDEF_HVC));
+	}
+	gh_undef_handler_va = delta + fn;
+	gh_sign_thread_state_va = find_jop_sign_thread_state(img, span, delta);
+	if (gh_sign_thread_state_va == (u64)-1) {
+		gh_sign_thread_state_va = 0;
+		gh_uart_puts("user undef: JOP sign function not found\n");
+	} else {
+		gh_loghex("JOP sign state  : ", gh_sign_thread_state_va);
+	}
+	gh_loghex("user undef hook : ", (u64)n);
+	return (int)n;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -2128,6 +2253,11 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 	 */
 	if (gh_pac_rewriting()) {
 		applied += patch_cs_accept_patched_text(img, span, m);
+	}
+
+	/* EL0 undefined-instruction hook (SHA3, rare LDRA, PACGA/SP). */
+	if (gh_pac_needs_undef_hook()) {
+		applied += patch_user_undef_hook(img, span, m);
 	}
 
 	return applied;
