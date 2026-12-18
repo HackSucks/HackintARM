@@ -115,6 +115,7 @@ kernel_img_base = 0x81004000
 
 [pcie]
 fold_intx_lines = 4       # 0 = every slot has its own INTx line
+passthrough = false       # QEMU bring-up uses true; boards use false
 
 [nvram]
 size = 8192
@@ -153,17 +154,31 @@ machine, and RK3588 is heterogeneous (4x Cortex-A55 + 4x Cortex-A76).  Their
 addresses are marked "planned" and are checked against the board on the bench
 before it boots.
 
+## The virtual root complex on a board
+
+Trestle's virtual PCIe root complex is always linked. The machine file's
+`pcie`, `pcie-mmio`, optional `pcie-mmio64` and `gic-msi-frame` windows tell it
+where the guest's ECAM and BAR apertures are. The physical host bridge is
+hidden from macOS; a board registers its real storage or other boot-critical
+hardware as a Trestle backend (see [`docs/backends.md`](../docs/backends.md)).
+
+`[pcie] passthrough = true` is only for the QEMU bring-up: it forwards config
+accesses for unowned slots to QEMU's GPEX at the same address so QEMU's own
+devices stay reachable. Board descriptions must leave it `false`.
+
 ## What is still machine-specific code (the road to bare metal)
 
-The machine file covers both device trees and the loader's front-end constants.
-The remaining coupling, in the order a board port retires it:
+The machine file covers both device trees, the loader's front-end constants and
+the root complex windows. The remaining coupling, in the order a board port
+retires it:
 
 | Where | What | Next step |
 |---|---|---|
-| `trestle/src/boot.c`, `trestle/src/platform_nodes.c` | the registered device-model list; nodes are already conditional on the machine's windows | a board supplies only the models it has; the list is machine-independent today, but a board with no PCIe must be able to say so (it does, by omitting the window) |
+| `trestle/src/boot.c`, `trestle/src/platform_nodes.c` | the registered device-model list; nodes are already conditional on the machine's windows | a board supplies only the models it has; a board with no PCIe omits the window |
 | `gatehouse/src/main.c` | the EDK2 VirtioGpuDxe GOP shim | keep it behind a firmware/board `kind`; a native loader or a board UEFI needs its own framebuffer discovery |
 | `boot_lantern.sh`, `qemu/run.sh`, `dt/build_service_dtb.py` | the QEMU boot/flash flow and the service DTB derived from QEMU's dumped tree | a per-machine (`kind`) boot script and a real board FDT source for the service |
-| `gatehouse/src/stage2.c`, `src/svgic.c`, `src/pvirq.c` | the EL2 GICv3 vGIC path | a GICv2 variant behind `GH_GIC_VERSION`, which `gen_gh.py` already emits |
+| `gatehouse/src/pci.c` | the built-in QEMU RAM test disk | a board registers its real `trestle_block_ops` backend instead; no trap code changes |
 
-None of those are needed to add a *machine description*: the description is
-already the input both tree builders use.
+GICv2 and GICv3 are both supported by Gatehouse/Trestle and the VMApple XNU
+path. None of these are needed to add a *machine description*: the description
+is already the input both tree builders use.

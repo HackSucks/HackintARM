@@ -167,9 +167,9 @@ carrying their NUL -- and every device contributes into it through
 `adt_contribute`. The platform's own nodes, and the phandle numbering, are in
 `src/platform_nodes.c`; `src/boot.c` lists the devices and assembles them.
 
-`gatehouse/dt/build_adt.py` still produces the tree Gatehouse hands XNU on the
-bring-up, because Trestle is not on the boot path yet. It is now the *stand-in*
-for the Trestle builder, and the two are held in step by
+`gatehouse/dt/build_adt.py` still produces the tree Gatehouse hands XNU by
+default; `TRESTLE_TREE=1` selects Trestle's builder instead. The two are held in
+step by
 
     tools/adt_diff.py build/gatehouse.adt <Trestle's tree>
 
@@ -203,18 +203,21 @@ The devices Trestle currently models, and what each one is for:
 | Power manager | `pmgr.c` | the root power domain Image4 waits for; the PSCI conduit |
 | Panic log | `panic.c` | `/pram` + `embedded-panic-log-size`, and `qemu,pvpanic-mmio` |
 | CTRR / sealed registers | `aprr.c` | `/chosen` `kernel-ctrr-to-be-enabled`, `/chosen/lock-regs` |
+| Virtual PCIe root complex | `pci.c`, `pcie.c`, `virtio.c`, `virtio_blk.c` | GPEX-shaped bridge, ECAM/BARs/MSI-X/INTx, modern virtio transport and a block class over a backend |
 
 ## 7. Relationship to Gatehouse
 
 ```
 Gatehouse (UEFI)  ->  load + lay out kernel collection
-                  ->  build/obtain the device tree  (build_adt.py today, Trestle later)
+                  ->  build/obtain the device tree  (build_adt.py default, Trestle with TRESTLE_TREE=1)
+                  ->  initialize the virtual root complex before stage 2
                   ->  hand control to XNU
 ```
 
-Trestle is loaded and brought up by Gatehouse before the jump. Which exception
-level Trestle sits at (EL2 as a hypervisor, EL1 as a platform library) is a
-bring-up decision, not a design one: the device models are the same either way.
+Trestle is linked into Gatehouse and runs at EL2. Its virtual PCIe root complex
+is always present; Gatehouse routes trapped ECAM/BAR accesses into it and
+delivers MSI/INTx through the machine's GIC. The standalone library and its
+model tests build the same device models for host-side testing.
 
 ## 8. Roadmap
 
@@ -222,16 +225,14 @@ bring-up decision, not a design one: the device models are the same either way.
 2. ~~**Device tree builder** — ADT construction inside Trestle, devices
    contributing their own nodes~~ done (`src/adt.c`); kept in step with
    `build_adt.py` by `tools/adt_diff.py`.
-3. **The early platform** — the RTC, the power manager, the panic log and the
-   configuration registers are modelled (`src/rtc.c`, `src/pmgr.c`,
-   `src/panic.c`, `src/aprr.c`). Still to do: the AVP's graphics and
-   `iosurface-mapper` roles, the AES window, and `pcie` — the last of which is
-   wanted for attaching a root volume.
-4. **Trap/route layer** — only once a device must be emulated rather than
-   described. The `mmio_*` contract is already the shape it feeds.
-5. **Put Trestle on the boot path** — Gatehouse calls `trestle_main()` and
-   plants the returned tree at `boot_args->deviceTreeP`, at which point
-   `build_adt.py` retires to being a reference.
+3. ~~**The early platform** — RTC, power manager, panic log, configuration
+   registers, AES window and the virtual PCIe root complex.~~ Done; the
+   graphics/`iosurface-mapper` path is Lantern's.
+4. ~~**Trap/route layer** — ECAM/BAR traps into the root complex and GIC
+   MSI/INTx delivery.~~ Done for PCIe; the `mmio_*` contract remains for other
+   emulated devices.
+5. **Put Trestle's tree on the default boot path** — `TRESTLE_TREE=1` exists;
+   switching the default retires `build_adt.py` to a reference.
 
 ## 9. Non-goals
 

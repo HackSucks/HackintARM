@@ -1,11 +1,17 @@
-# Bare-metal AArch64 plan
+# Bare-metal AArch64
 
-This is the agreed design for taking HackintARM off QEMU `virt` and onto real
-AArch64 hardware. It records the decisions we settled on, the hardware floor
-they imply, and the one deliberately deferred technique.
+This is the design and porting guide for taking HackintARM off QEMU `virt` and
+onto real AArch64 hardware. It records the decisions we settled on, the
+hardware floor they imply, what a board has to supply, and the one deliberately
+deferred technique.
 
 Target: stock macOS 27 "Golden Gate" VMApple XNU, booted at EL1 by
 Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual GPU.
+
+The core architecture is complete and QEMU-validated: PAC/code-signing,
+GICv2/v3, stage 2, the virtual PCIe root complex and virtio-blk. What remains
+for bare metal is board bring-up, physical device backends and macOS-side
+kexts — not another hypervisor layer.
 
 ---
 
@@ -18,7 +24,7 @@ Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual GPU.
 | **PAC, or a PAC plan** | modern system binaries are arm64e-only | PAC is *optional* in Armv8.3, *mandatory* only in Armv9 |
 | GICv2/v3 | the VMApple XNU binds **GIC** (AppleARMGICv2/v3); the AVP tree is `gic,vmappl1` + `ARM,gicv3` | the machine file states `[gic] version` and the tree carries the matching compatible/regions; no AIC shim is needed for the VMApple kernel (that is only true of native Apple Silicon macOS) |
 | UEFI / unlockable boot | Trestle/Gatehouse loader + ADT | locked secure-boot SoCs are out |
-| NVMe + xHCI + NIC + GPU | usable desktop | GPU needs an open Vulkan driver |
+| Storage controller + xHCI + display/GPU | usable desktop | storage and xHCI can be Trestle-backed or native; GPU needs an open Vulkan driver |
 
 ### Test hardware
 
@@ -32,6 +38,60 @@ Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual GPU.
 
 Agreed: a first real target is an **A76-class board (Pi 5 or RK3588)** because it
 is cheap and available; the PAC patcher is what makes it viable.
+
+---
+
+## The virtual root complex: what a board supplies
+
+macOS does not see the board's physical PCIe topology. Trestle owns a
+DesignWare/GPEX-shaped virtual root complex:
+
+- bus 0 device 0 function 0 is a host bridge with the IDs macOS expects
+  (`1b36:0008`, subsystem `1af4:1100`);
+- endpoints are Trestle `trestle_pci_dev` models, normally modern virtio
+  functions;
+- Trestle handles ECAM decoding, config space, BAR sizing/assignment, MSI-X
+  tables/PBA and INTx folding;
+- Gatehouse leaves the ECAM and every assigned BAR out of stage 2, routes the
+  resulting data aborts into Trestle, and turns MSI/INTx callbacks into GIC
+  operations.
+
+That boundary is deliberate. A board with an NVMe controller, a USB host, a NIC
+and an audio codec does not need to reproduce that topology for the guest. The
+boot-critical devices become Trestle virtio functions backed by real hardware;
+optional devices can be native kexts or service-backed.
+
+### Boot-critical and optional devices
+
+| Device | Recommended shape | Why |
+|---|---|---|
+| Root storage (NVMe/SATA/USB/SD) | Trestle virtio-blk + `trestle_block_ops` backend | macOS needs it before userland; the KC already has `AppleVirtIOBlockStorageDevice` |
+| xHCI / USB HID | Native xHCI + HID stack | Standard controller; no virtio class needed on SBCs/MiniPCs |
+| Laptop PS/2 keyboard | Native VoodooPS2-family kext | No PS/2 virtio transport; 8042/ACPI glue |
+| Laptop I2C trackpad | Native VoodooI2C/VoodooInput-family kext | I2C HID, GPIO/pinctrl and multitouch need a real driver |
+| Audio, WiFi, Ethernet | Native kext or service-backed | Not required to boot; either is cleaner than a boot-critical shim |
+| GPU | Lantern / co-located service | XNU keeps the SoC; see [`lantern-service.md`](lantern-service.md) |
+
+The backend contract and examples are in [`backends.md`](backends.md); the
+macOS-side driver contract is in [`kexts.md`](kexts.md).
+
+### QEMU bring-up passthrough
+
+QEMU's machine file sets `[pcie] passthrough = true`. Config accesses for slots
+the virtual root complex does not own are forwarded to QEMU's GPEX at the same
+ECAM address, so the bring-up keeps QEMU's root disk, xHCI and NIC while the
+virtual bridge owns the config window. A real board must leave this **false**:
+its hardware is exposed through Trestle functions and backends, not forwarded
+from a host bridge that happens to share an address.
+
+### Alignment
+
+Trestle and Gatehouse both build with `-mstrict-align`. The EL2 runtime runs
+with its MMU and caches off, so accesses are Device-nGnRnE; an unaligned access
+is an alignment fault. The optimiser will otherwise merge adjacent stores into
+a wider unaligned store. Do not remove the flag from `trestle/Makefile` or
+`gatehouse/Makefile`; a new backend must not introduce vector or unaligned
+accesses either.
 
 ---
 
@@ -279,14 +339,19 @@ p99 under migration before adding any capacity-aware policy.
 
 ## Milestones
 
-1. Finish QEMU bring-up: input (QMP JSON fix) and the deterministic
-   no-link/no-OOBE stall.
-2. Boot XNU to a serial console on real metal: Gatehouse/Trestle + ADT +
-   16K. (Validate PAC story: native on Armv9, patch on A76.)
-3. Storage / USB / input.
-4. GPU: tiny Linux guest + doorbell scheduling + KMS presentation; land the
-   per-target size and runtime budget gates.
-5. (Last) Shadow page tables for 4K-only cores.
+1. ~~Finish QEMU bring-up: GICv2/v3, PAC, EL0 handling, input and the display
+   path.~~ Done.
+2. ~~Virtual PCIe root complex, virtio-pci transport and virtio-blk backend
+   contract.~~ Done; macOS drives a virtual endpoint and completes requests.
+3. First real board: Gatehouse/Trestle + ADT + 16K to a serial console.
+   Validate the PAC story on A76 (patch) or Armv9 (native) and the board's GIC.
+4. Root storage: a physical NVMe/SATA/USB/SD backend behind
+   `trestle_block_ops`, registered as virtual virtio-blk, and a cold boot from
+   it. Add xHCI/USB HID; port PS/2 or I2C input for laptops.
+5. GPU: tiny Linux guest + doorbell scheduling + KMS presentation on the
+   board's panel; land the per-target size and runtime budget gates.
+6. Audio, WiFi and Ethernet as native kexts or service-backed devices.
+7. (Last) Shadow page tables for 4K-only cores.
 
 ## References
 
