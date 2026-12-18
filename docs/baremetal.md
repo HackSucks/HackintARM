@@ -117,12 +117,21 @@ the `pac:` log counts instructions that could not be rewritten (rare EL0
 
 ### Not yet handled
 
-- **SHA3/SM3/SM4** (`EOR3`, `BCAX`, `RAX1`, `XAR`; `ID_AA64ISAR0.SHA3`): a
-  Cortex-A76 has none, and arm64e userland (FairPlay, corecrypto) uses them.
-  They need `hvc` emulation with q0–q31 saved, like the TLBI forms.  Until
-  then such a board stops at the first `EOR3` after `FairPlayIOKit`.
-- **DIT/SSBS/TCO** and **range `TLBI`** are already rewritten to NOP /
-  mov-zero / `hvc` when the CPU lacks them, with runtime ID-register checks.
+- **SHA3/SM3/SM4** (`EOR3`, `BCAX`, `RAX1`, `XAR`; `ID_AA64ISAR0.SHA3` at
+  bits [35:32]): kernel text is covered — the page rewriter turns each one
+  into an `hvc` and `gh_pac_emulate_hvc()` evaluates it from the EL2 frame's
+  saved `q0..q31`, which unblocks `FairPlayIOKit` on QEMU's `cortex-a76`.
+  EL0 cannot use `hvc`, so a SHA3 instruction in userland text is counted in
+  `unsupported=` and left in place; the process that executes it takes an
+  UNDEFINED-instruction fault.  Note that a real Cortex-A76 *does* implement
+  SHA3, so this gap is specific to cores that really lack it (QEMU's
+  `cortex-a76` model is one).  Fixing it needs an EL0-reachable trap that
+  reaches EL2 — e.g. an implementation-defined `MRS` with `HCR_EL2.TIDCP`
+  set, plus a PC-keyed side table — or in-kernel emulation in XNU's
+  SIGILL path.
+- **SM3/SM4** are unused by macOS in practice; no emulation is planned.
+- **DIT/SSBS/TCO** and **range `TLBI`** are rewritten to NOP / mov-zero /
+  `hvc` when the CPU lacks them, with runtime ID-register checks.
 
 Fallback (debugging only, not production): trap and return the pointer unchanged
 ("always authenticates").

@@ -25,9 +25,20 @@
 #include "gh.h"
 #include "pauth.h"
 
-#define GH_PAC_HVC_BASE     0x6f00u
-#define GH_PAC_HVC_MASK     0xff00u
-#define GH_PAC_HVC_MAX      256u
+#define GH_PAC_HVC_BASE     0x6800u
+#define GH_PAC_HVC_MASK     0xfe00u
+#define GH_PAC_HVC_MAX      512u
+#define GH_PAC_HVC_QOFF     32u	/* q0 is frame u64 slot 32 (byte 256) */
+
+/*
+ * FEAT_SHA3 (ARMv8.2) is optional as well: EOR3, BCAX, RAX1 and XAR are
+ * UNDEFINED on a Cortex-A76, while XNU (corecrypto, FairPlay) and arm64e
+ * userland use them unconditionally.  They cannot be re-expressed in one
+ * instruction, so they become an HVC and are emulated with the guest's q
+ * registers, which the EL2 frame already preserves.  HVC is UNDEFINED at EL0,
+ * so only kernel text can take this path; a user-mode site is counted as
+ * unsupported instead of being left to fault.
+ */
 
 /*
  * CPUs without FEAT_TLBIRANGE (for example Cortex-A76) treat the range forms
@@ -59,6 +70,7 @@ static u64 g_pac_unsupported;
 static u64 g_tlbi_rewritten;
 static u64 g_tlbi_emulated;
 static u64 g_compat_rewritten;
+static u64 g_sha3_rewritten;
 
 static int pac_has_tlbi_range(void)
 {
@@ -169,6 +181,110 @@ static int pac_has_mte(void)
 		cached = ((pfr1 >> 8) & 0xfu) != 0;
 	}
 	return cached;
+}
+
+static int pac_has_sha3(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		u64 isar0;
+
+		__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+		/* ID_AA64ISAR0_EL1.SHA3[35:32]. */
+		cached = ((isar0 >> 32) & 0xfu) != 0;
+	}
+	return cached;
+}
+
+/*
+ * Decode EOR3/BCAX/RAX1/XAR.  Fields are the same four registers across the
+ * three-register forms (Ra is absent from RAX1, replaced by the imm6 of XAR).
+ * The masks are the ones the architecture manual gives, cross-checked against
+ * the encodings this assembler emits.
+ */
+static int pac_sha3_decode(u32 insn, u32 *var, u32 *rd, u32 *rn, u32 *rm,
+    u32 *ra, u32 *imm)
+{
+	*rd = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	*ra = (insn >> 10) & 0x1fu;
+	*rm = (insn >> 16) & 0x1fu;
+	*imm = (insn >> 10) & 0x3fu;
+
+	if ((insn & 0xffe08000u) == 0xce000000u) {
+		*var = 0;			/* EOR3: d = n ^ m ^ a */
+	} else if ((insn & 0xffe08000u) == 0xce200000u) {
+		*var = 1;			/* BCAX: d = n ^ (m & ~a) */
+	} else if ((insn & 0xffe0fc00u) == 0xce608c00u) {
+		*var = 2;			/* RAX1: d = n ^ rol(m, 1) */
+	} else if ((insn & 0xffe00000u) == 0xce800000u) {
+		*var = 3;			/* XAR:  d = ror(n ^ m, imm6) */
+	} else {
+		return 0;
+	}
+	return 1;
+}
+
+/* q registers live in the EL2 frame; the low/high halves are read directly
+ * because EL2 runs with the MMU off and a 16-byte access would have to be
+ * 16-byte aligned device memory. */
+static void pac_q_read(u64 *regs, u32 r, u64 *lo, u64 *hi)
+{
+	u64 *slot = regs + GH_PAC_HVC_QOFF + 2u * r;
+
+	*lo = slot[0];
+	*hi = slot[1];
+}
+
+static void pac_q_write(u64 *regs, u32 r, u64 lo, u64 hi)
+{
+	u64 *slot = regs + GH_PAC_HVC_QOFF + 2u * r;
+
+	slot[0] = lo;
+	slot[1] = hi;
+}
+
+static u64 pac_rol64(u64 v, u32 n)
+{
+	return (v << n) | (v >> (64u - n));
+}
+
+static u64 pac_ror64(u64 v, u32 n)
+{
+	return (v >> n) | (v << (64u - n));
+}
+
+static void pac_emulate_sha3(u32 var, u32 rd, u32 rn, u32 rm, u32 ra,
+    u32 imm, u64 *regs)
+{
+	u64 nlo, nhi, mlo, mhi, alo = 0, ahi = 0, dlo, dhi;
+	u32 sh = imm & 63u;
+
+	pac_q_read(regs, rn, &nlo, &nhi);
+	pac_q_read(regs, rm, &mlo, &mhi);
+	if (var < 2u)
+		pac_q_read(regs, ra, &alo, &ahi);
+
+	switch (var) {
+	case 0:				/* EOR3 */
+		dlo = nlo ^ mlo ^ alo;
+		dhi = nhi ^ mhi ^ ahi;
+		break;
+	case 1:				/* BCAX */
+		dlo = (mlo & ~alo) ^ nlo;
+		dhi = (mhi & ~ahi) ^ nhi;
+		break;
+	case 2:				/* RAX1 */
+		dlo = pac_rol64(mlo, 1) ^ nlo;
+		dhi = pac_rol64(mhi, 1) ^ nhi;
+		break;
+	default:			/* XAR */
+		dlo = sh ? pac_ror64(nlo ^ mlo, sh) : (nlo ^ mlo);
+		dhi = sh ? pac_ror64(nhi ^ mhi, sh) : (nhi ^ mhi);
+		break;
+	}
+	pac_q_write(regs, rd, dlo, dhi);
 }
 
 /*
@@ -481,6 +597,27 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 			continue;
 		}
 
+		if (!pac_has_sha3()) {
+			u32 sv, srd, srn, srm, sra, simm;
+
+			if (pac_sha3_decode(insn, &sv, &srd, &srn, &srm, &sra,
+			    &simm)) {
+				if (!is_user && g_pac_emu_n < GH_PAC_HVC_MAX) {
+					u32 idx = g_pac_emu_n++;
+					u32 imm = GH_PAC_HVC_BASE | idx;
+
+					g_pac_emu[idx].pc = vpage + off;
+					g_pac_emu[idx].insn = insn;
+					pac_wr32(page + off, ARM64_HVC(imm));
+					g_sha3_rewritten++;
+					changed++;
+				} else {
+					g_pac_unsupported++;
+				}
+				continue;
+			}
+		}
+
 		r = pac_rewrite_enabled(is_user)
 		    ? trestle_pauth_rewrite(insn, &repl)
 		    : TRESTLE_PAUTH_REWRITE_NONE;
@@ -525,6 +662,8 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 		gh_uart_puthex(g_tlbi_rewritten);
 		gh_uart_puts(" compat=");
 		gh_uart_puthex(g_compat_rewritten);
+		gh_uart_puts(" sha3=");
+		gh_uart_puthex(g_sha3_rewritten);
 		gh_uart_putc('\n');
 	}
 	return changed;
@@ -552,10 +691,19 @@ int gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs)
 	}
 	if ((imm & GH_PAC_HVC_MASK) != GH_PAC_HVC_BASE)
 		return 0;
-	imm &= 0xffu;
+	imm &= 0x1ffu;
 	if (imm >= g_pac_emu_n)
 		return 0;
 	e = &g_pac_emu[imm];
+	{
+		u32 sv, srd, srn, srm, sra, simm;
+
+		if (pac_sha3_decode(e->insn, &sv, &srd, &srn, &srm, &sra,
+		    &simm)) {
+			pac_emulate_sha3(sv, srd, srn, srm, sra, simm, regs);
+			return 1;
+		}
+	}
 	if (pac_ldra_decode(e->insn, &rt, &rn, &off, &writeback) != 0) {
 		gh_uart_puts("pac: unsupported emulated instruction\n");
 		return 1;
