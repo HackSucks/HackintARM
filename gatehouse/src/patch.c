@@ -540,6 +540,25 @@ static u32 find_bl_callers(const u8 *img, u64 span, u64 delta, u64 func,
 	return n;
 }
 
+/* Resolve an exact symbol from the collection's LC_SYMTAB tables. */
+static u64 find_symbol_offset(const gh_macho *m, const char *name, u64 *va_out)
+{
+	u64 delta = kc_link_delta(m);
+	u64 va;
+
+	if (delta == (u64)-1) {
+		return (u64)-1;
+	}
+	if (gh_macho_lookup_symbol(m, name, &va) != 0 || va < delta ||
+	    va - delta >= m->filesize) {
+		return (u64)-1;
+	}
+	if (va_out) {
+		*va_out = va;
+	}
+	return va - delta;
+}
+
 /*
  * Replace a predicate's body with "return false", leaving its BTI landing pad
  * in place.  The stub re-signs the link register with the same B-key/SP pair
@@ -1183,93 +1202,96 @@ static int patch_probe(u8 *img, u64 span, const char *name,
 	return 1;
 }
 
-static int patch_swap_probes(u8 *img, u64 span)
+static int patch_probe_symbol(u8 *img, u64 span, const gh_macho *m,
+    const char *name, const char *symbol, u32 target, u32 mask,
+    u32 window, u32 imm)
 {
-	/* IOMobileFramebufferLegacy::swap_submit */
-	static const u32 swap_submit[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10303ffu, 0xa9066ffcu,
-	    0xa90767fau, 0xa9085ff8u, 0xa90957f6u, 0xa90a4ff4u,
-	    0xa90b7bfdu, 0x9102c3fdu, 0xaa0103f6u, 0xaa0003f5u,
-	};
-	/* IOMobileFramebufferLegacy::swap_queue */
-	static const u32 swap_queue[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10543ffu, 0xa90f6ffcu,
-	    0xa91067fau, 0xa9115ff8u, 0xa91257f6u, 0xa9134ff4u,
-	    0xa9147bfdu, 0x910503fdu, 0xaa0103f4u, 0xaa0003f3u,
-	    0xb0ff49c8u,
-	};
-	/* AppleParavirtDisplay::swap_begin_gated */
-	static const u32 swap_begin[] = {
-	    0xd503245fu, 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu,
-	    0x910043fdu, 0xaa0003f3u, 0xf9561400u, 0xf9400010u,
-	};
-	/* IOMobileFramebufferLegacy::swap_complete_gated */
-	static const u32 swap_complete[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10303ffu, 0xa9066ffcu,
-	    0xa90767fau, 0xa9085ff8u, 0xa90957f6u, 0xa90a4ff4u,
-	    0xa90b7bfdu, 0x9102c3fdu, 0xaa0103f6u, 0xaa0003f3u,
-	    0xb0ff49e8u,
-	};
-	/* IOMobileFramebufferUserClient::swap_start */
-	static const u32 uc_swap_start[] = {
-	    0xd503245fu, 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu,
-	    0x910043fdu, 0xaa0103f4u, 0xaa0003f3u, 0xb940f008u,
-	};
-	/* IOMobileFramebufferUserClient::swap_submit */
-	static const u32 uc_swap_submit[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10103ffu, 0xa90157f6u,
-	    0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu, 0xaa0103f3u,
-	    0xaa0003f4u, 0x711b805fu,
-	};
-	/* IOMobileFramebufferLegacy::note_vbl_ISR */
-	static const u32 note_vbl[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10103ffu, 0xa90157f6u,
-	    0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu, 0xaa0103f5u,
-	    0xaa0003f3u, 0xf9400010u, 0xaa0003f1u, 0xf2f9b431u,
-	};
-	/* IOMobileFramebufferLegacy::swapping_client_did_start */
-	static const u32 swapping_did_start[] = {
-	    0xd503245fu, 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu,
-	    0x910043fdu, 0xaa0003f3u, 0xf94ea000u, 0x94003b96u,
-	    0x52838708u, 0x8b080260u, 0x94003bcfu, 0x35000720u,
-	};
-	/* IOMobileFramebufferLegacy::swap_start */
-	static const u32 iomfb_swap_start[] = {
-	    0xd503245fu, 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu,
-	    0x910043fdu, 0xaa0103f3u, 0xaa0003f4u, 0xaa0203e0u,
-	    0x97ffd879u, 0xb40003a0u, 0xaa0003e3u, 0xf94da680u,
-	};
-	/* IOMobileFramebufferUserClient::externalMethod */
-	static const u32 uc_external_method[] = {
-	    0xd503245fu, 0xd503237fu, 0xa9bd57f6u, 0xa9014ff4u,
-	    0xa9027bfdu, 0x910083fdu, 0xaa0203f4u, 0xaa0103f5u,
-	    0xaa0003f3u, 0xf9406c00u, 0xf9400010u, 0xaa0003f1u,
-	    0xf2f9b431u, 0xdac11a30u, 0xd2812011u, 0x8b110210u,
-	};
-	/* AppleParavirtDisplay::start_hardware block_invoke (lambda 0) */
-	static const u32 pvg_start_hw_block[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10143ffu, 0xa9034ff4u,
-	    0xa9047bfdu, 0x910103fdu, 0xaa0003f4u, 0xf9401413u,
-	    0xaa1303e0u, 0x97ffec3cu, 0x34000120u, 0x52838188u,
-	};
-	/* AppleParavirtDisplay::program_hardware_swap_gated */
-	static const u32 program_hw_swap[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10243ffu, 0x6d0223e9u,
-	    0xa9036ffcu, 0xa90467fau, 0xa9055ff8u, 0xa90657f6u,
-	    0xa9074ff4u, 0xa9087bfdu, 0x910203fdu, 0xb4005581u,
-	    0xaa0103f4u, 0xaa0003f3u,
-	};
-	/* IOMobileFramebufferLegacy::create_default_fb_surface */
-	static const u32 create_default_fb[] = {
-	    0xd503245fu, 0xd503237fu, 0xd10183ffu, 0xa9025ff8u,
-	    0xa90357f6u, 0xa9044ff4u, 0xa9057bfdu, 0x910143fdu,
-	    0xaa0003f3u, 0xb95bf014u, 0xb95bf415u, 0x9104c000u,
-	    0x5280dc01u, 0x94002581u, 0x9109f268u, 0x92800009u,
-	    0xf9000109u, 0x91204260u, 0x9104c261u, 0x5280dc02u,
-	    0x9400259au, 0x52839808u, 0x8b080268u, 0x39400108u,
-	    0x360009a8u, 0x710002bfu, 0x7a401a84u, 0x54000940u,
-	    0x52800020u, 0x94002385u, 0xaa0003f7u, 0xf94da260u,
-	};
+	u64 fn = find_symbol_offset(m, symbol, 0);
+	u64 off, hit = (u64)-1;
+	u32 hits = 0;
+
+	if (fn == (u64)-1) {
+		gh_uart_puts("probe: ");
+		gh_uart_puts(name);
+		gh_uart_puts(" symbol not found\n");
+		return 0;
+	}
+	for (off = 0; off < window && fn + off + 4 <= span; off += 4) {
+		if ((rd32(img + fn + off) & mask) != (target & mask)) {
+			continue;
+		}
+		if (hits == 0) {
+			hit = fn + off;
+		}
+		hits++;
+	}
+	if (hits != 1) {
+		gh_uart_puts("probe: ");
+		gh_uart_puts(name);
+		gh_uart_puts(hits ? " target ambiguous\n" :
+		    " target not found\n");
+		return 0;
+	}
+	wr32(img + hit, ARM64_HVC(imm));
+	gh_uart_puts("probe: ");
+	gh_uart_puts(name);
+	gh_uart_puts(" armed\n");
+	return 1;
+}
+
+/*
+ * The default-fb helper stores width/height/flag back into the object at
+ * the gate, so those `this` offsets have to move with the structure.  Read
+ * them out of create_default_fb_surface() instead of assuming one build's
+ * layout: the prologue loads w20/w21 from two adjacent words, and the gate
+ * loads an 8-bit flag whose offset is materialised just before the load.
+ */
+static void discover_fb_offsets(const u8 *img, u64 span, const gh_macho *m)
+{
+	static const char symbol[] =
+	    "__ZN25IOMobileFramebufferLegacy25create_default_fb_surfaceEv";
+	u64 fn = find_symbol_offset(m, symbol, 0);
+	u64 i;
+
+	if (fn == (u64)-1) {
+		return;
+	}
+	for (i = 0; i + 8 <= 0x80 && fn + i + 8 <= span; i += 4) {
+		u32 a = rd32(img + fn + i);
+		u32 b = rd32(img + fn + i + 4);
+		u32 aw, bw;
+
+		if ((a & 0xffc003ffu) != 0xb9400014u ||
+		    (b & 0xffc003ffu) != 0xb9400015u) {
+			continue;
+		}
+		aw = ((a >> 10) & 0xfffu) * 4;
+		bw = ((b >> 10) & 0xfffu) * 4;
+		if (bw == aw + 4) {
+			gh_fb_off_w = aw;
+			gh_fb_off_h = bw;
+			break;
+		}
+	}
+	for (i = 8; i + 8 <= 0x100 && fn + i + 8 <= span; i += 4) {
+		u32 mz, imm16, shift;
+
+		if (rd32(img + fn + i) != 0x39400108u ||	/* ldrb w8,[x8] */
+		    (rd32(img + fn + i + 4) & 0xfff8001fu) != 0x36000008u) {
+			continue;
+		}
+		mz = rd32(img + fn + i - 8);
+		if ((mz & 0xff800000u) == 0x52800000u &&	/* movz w8 */
+		    (mz & 0x1fu) == 8 &&
+		    mov_imm(mz, &imm16, &shift) && shift == 0) {
+			gh_fb_off_flag = imm16;
+			break;
+		}
+	}
+}
+
+static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
+{
 	/* build_userspace_exit_reason */
 	static const u32 exit_reason[] = {
 	    0xd503237fu, 0xd101c3ffu, 0xa90267fau, 0xa9035ff8u,
@@ -1277,59 +1299,47 @@ static int patch_swap_probes(u8 *img, u64 span)
 	    0xaa0503f7u, 0xaa0403f8u, 0xaa0303f5u, 0xaa0203f4u,
 	    0xaa0003f6u,
 	};
-/* threadsignal - delivers signals to threads, calls build_signal_reason for fatal signals */
-static const u32 threadsignal[] = {
-    0xd503237fu, 0xa9bc5ff8u, 0xa90157f6u, 0xa9024ff4u,
-    0xa9037bfdu, 0x9100c3fdu, 0xd2800008u, 0xd538d093u,
-    0xb944ea69u, 0xb00037f5u, 0xb94fe2aau, 0x9101600bu,
-    0xc8e87d69u, 0xaa0a0109u, 0xb5000149u, 0xb1162028u,
-    0x540002a0u, 0xb940f509u, 0xb940fd08u, 0xb945ac0au,
-    0x2a080148u, 0x0a020129u, 0x0a280134u, 0x1400000fu,
-    0xaa0003f4u, 0x91014000u, 0xaa0103f6u, 0xaa1303e1u,
-    0xaa0203f7u, 0xaa0803e2u, 0x52800003u, 0x97e96bb9u,
-};
-int applied = 0;
+	int applied = 0;
 
-	applied += patch_probe(img, span, "swap_submit", swap_submit,
-			       (u32)(sizeof(swap_submit) / 4), 0x28,
-			       0xaa0103f6u, 0x4d01u);
-	applied += patch_probe(img, span, "swap_queue", swap_queue,
-			       (u32)(sizeof(swap_queue) / 4), 0x2c,
-			       0xaa0003f3u, 0x4d02u);
-	applied += patch_probe(img, span, "swap_begin_gated", swap_begin,
-			       (u32)(sizeof(swap_begin) / 4), 0x14,
-			       0xaa0003f3u, 0x4d03u);
-	applied += patch_probe(img, span, "swap_complete_gated", swap_complete,
-			       (u32)(sizeof(swap_complete) / 4), 0x2c,
-			       0xaa0003f3u, 0x4d04u);
-	applied += patch_probe(img, span, "program_hardware_swap_gated",
-			       program_hw_swap,
-			       (u32)(sizeof(program_hw_swap) / 4), 0x34,
-			       0xaa0003f3u, 0x4d05u);
-	applied += patch_probe(img, span, "uc_swap_start", uc_swap_start,
-			       (u32)(sizeof(uc_swap_start) / 4), 0x18,
-			       0xaa0003f3u, 0x4d06u);
-	applied += patch_probe(img, span, "uc_swap_submit", uc_swap_submit,
-			       (u32)(sizeof(uc_swap_submit) / 4), 0x20,
-			       0xaa0003f4u, 0x4d07u);
-	applied += patch_probe(img, span, "note_vbl_ISR", note_vbl,
-			       (u32)(sizeof(note_vbl) / 4), 0x1c,
-			       0xaa0103f5u, 0x4d08u);
-	applied += patch_probe(img, span, "swapping_client_did_start",
-			       swapping_did_start,
-			       (u32)(sizeof(swapping_did_start) / 4), 0x14,
-			       0xaa0003f3u, 0x4d09u);
-	applied += patch_probe(img, span, "iomfb_swap_start", iomfb_swap_start,
-			       (u32)(sizeof(iomfb_swap_start) / 4), 0x14,
-			       0xaa0103f3u, 0x4d0au);
-	applied += patch_probe(img, span, "uc_externalMethod",
-			       uc_external_method,
-			       (u32)(sizeof(uc_external_method) / 4), 0x18,
-			       0xaa0203f4u, 0x4d0bu);
-	applied += patch_probe(img, span, "pvg_start_hw_block",
-			       pvg_start_hw_block,
-			       (u32)(sizeof(pvg_start_hw_block) / 4), 0x18,
-			       0xaa0003f4u, 0x4d0cu);
+	discover_fb_offsets(img, span, m);
+	applied += patch_probe_symbol(img, span, m, "swap_submit",
+	    "__ZN25IOMobileFramebufferLegacy11swap_submitEP12IOMFBSwapRecP12IOUserClientPj",
+	    0xaa0103f6u, 0xffffffffu, 0x40, 0x4d01u);
+	applied += patch_probe_symbol(img, span, m, "swap_queue",
+	    "__ZN25IOMobileFramebufferLegacy10swap_queueEP18IOMFBSwapIORequest",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d02u);
+	applied += patch_probe_symbol(img, span, m, "swap_begin_gated",
+	    "__ZN20AppleParavirtDisplay16swap_begin_gatedEv",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d03u);
+	applied += patch_probe_symbol(img, span, m, "swap_complete_gated",
+	    "__ZN25IOMobileFramebufferLegacy19swap_complete_gatedEb",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d04u);
+	applied += patch_probe_symbol(img, span, m,
+	    "program_hardware_swap_gated",
+	    "__ZN20AppleParavirtDisplay27program_hardware_swap_gatedEP9IOSurface",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d05u);
+	applied += patch_probe_symbol(img, span, m, "uc_swap_start",
+	    "__ZN29IOMobileFramebufferUserClient10swap_startEPj",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d06u);
+	applied += patch_probe_symbol(img, span, m, "uc_swap_submit",
+	    "__ZN29IOMobileFramebufferUserClient11swap_submitEP12IOMFBSwapRecj",
+	    0xaa0003f4u, 0xffffffffu, 0x40, 0x4d07u);
+	applied += patch_probe_symbol(img, span, m, "note_vbl_ISR",
+	    "__ZN25IOMobileFramebufferLegacy12note_vbl_ISREj",
+	    0xaa0103f5u, 0xffffffffu, 0x40, 0x4d08u);
+	applied += patch_probe_symbol(img, span, m,
+	    "swapping_client_did_start",
+	    "__ZN25IOMobileFramebufferLegacy25swapping_client_did_startEP29IOMobileFramebufferUserClient",
+	    0xaa0003f3u, 0xffffffffu, 0x40, 0x4d09u);
+	applied += patch_probe_symbol(img, span, m, "iomfb_swap_start",
+	    "__ZN25IOMobileFramebufferLegacy10swap_startEPjP12IOUserClient",
+	    0xaa0103f3u, 0xffffffffu, 0x40, 0x4d0au);
+	applied += patch_probe_symbol(img, span, m, "uc_externalMethod",
+	    "__ZN29IOMobileFramebufferUserClient14externalMethodEjP31IOExternalMethodArgumentsOpaque",
+	    0xaa0203f4u, 0xffffffffu, 0x40, 0x4d0bu);
+	applied += patch_probe_symbol(img, span, m, "pvg_start_hw_block",
+	    "____ZN20AppleParavirtDisplay14start_hardwareEv_block_invoke",
+	    0xaa0003f4u, 0xffffffffu, 0x40, 0x4d0cu);
 	/*
 	 * Why does a process abort?  build_userspace_exit_reason() receives
 	 * the reason string of every abort_with_payload(); probe 27 prints it.
@@ -1338,43 +1348,37 @@ int applied = 0;
 			       exit_reason,
 			       (u32)(sizeof(exit_reason) / 4), 0x30,
 			       0xaa0003f6u, 0x4d1bu);
-/*
- * threadsignal: delivers signals to threads. Probe 28 logs SIGABRT deliveries.
- */
-applied += patch_probe(img, span, "threadsignal",
-			       threadsignal,
-			       (u32)(sizeof(threadsignal) / 4), 0x00,
-			       0xd503237fu, 0x4d1cu);
 	/*
-	 * The three create_default_fb_surface sites all anchor on the same
-	 * 32-instruction pattern, and the gate below rewrites a word *inside
-	 * it (+0x60).  Arm the two sites that live past the pattern first,
-	 * so it cannot make the anchor unfindable.
-	 *
-	 * After the gate: did the surface object and its memory region exist?
+	 * Signal delivery probe on _thread_issignal (the original pattern
+	 * anchor; probe 28 logs SIGABRT deliveries).
 	 */
-	applied += patch_probe(img, span, "create_default_fb_surface_obj",
-			       create_default_fb,
-			       (u32)(sizeof(create_default_fb) / 4), 0xbc,
-			       0xb40006d6u, 0x4d19u);
-	applied += patch_probe(img, span, "create_default_fb_region",
-			       create_default_fb,
-			       (u32)(sizeof(create_default_fb) / 4), 0x120,
-			       0xb4000280u, 0x4d1au);
+	applied += patch_probe_symbol(img, span, m, "threadsignal",
+	    "_thread_issignal", 0xd503237fu, 0xffffffffu, 0x10, 0x4d1cu);
 	/*
-	 * The gate itself: `tbz w8, #0` on this[0x1cc0] (function + 0x60).
-	 * The handler (lib.c, probe 24) logs the real gate inputs and, where
-	 * they are zero, supplies them; the cmp/ccmp/b.eq that follows then
-	 * sees non-zero width/height and the default framebuffer is built.
+	 * The three create_default_fb_surface probes are located through the
+	 * function symbol, then matched to their instruction shape inside the
+	 * body so prologue growth and changed branch distances do not matter.
+	 * Arm the two later sites before rewriting the gate.
 	 */
-	applied += patch_probe(img, span, "create_default_fb_force",
-			       create_default_fb,
-			       (u32)(sizeof(create_default_fb) / 4), 0x60,
-			       0x360009a8u, 0x4d18u);
+	applied += patch_probe_symbol(img, span, m,
+	    "create_default_fb_surface_obj",
+	    "__ZN25IOMobileFramebufferLegacy25create_default_fb_surfaceEv",
+	    0xb40006d6u, 0xffffffffu, 0x180, 0x4d19u);
+	applied += patch_probe_symbol(img, span, m, "create_default_fb_region",
+	    "__ZN25IOMobileFramebufferLegacy25create_default_fb_surfaceEv",
+	    0xb4000280u, 0xffffffffu, 0x180, 0x4d1au);
+	/*
+	 * The gate itself: `tbz w8, #0` on this[0x1cc0].  The handler (lib.c,
+	 * probe 24) logs the real gate inputs and, where they are zero,
+	 * supplies them; the cmp/ccmp/b.eq that follows then sees non-zero
+	 * width/height and the default framebuffer is built.
+	 */
+	applied += patch_probe_symbol(img, span, m, "create_default_fb_force",
+	    "__ZN25IOMobileFramebufferLegacy25create_default_fb_surfaceEv",
+	    0x36000008u, 0xfff8001fu, 0x80, 0x4d18u);
 
 	return applied;
 }
-
 /*
  * XART host state (see gh.h).  The SEP/EAN is absent, so
  * AppleVirtualPlatformXART::load()/save() cannot reach the native EAN.
@@ -1388,24 +1392,31 @@ applied += patch_probe(img, span, "threadsignal",
 static int patch_xart_host(u8 *img, u64 span, const gh_macho *m)
 {
 	static const struct {
-		u64 va;
+		const char *symbol;
 		u32 imm;
 	} sites[] = {
-		{ GH_EAN_VA,        GH_XART_HVC | 0u },	/* ean()        */
-		{ GH_EANGETSIZE_VA, GH_XART_HVC | 1u },	/* eanGetSize() */
-		{ GH_EANREAD_VA,    GH_XART_HVC | 2u },	/* eanRead()    */
-		{ GH_EANWRITE_VA,   GH_XART_HVC | 3u },	/* eanWrite()   */
-		{ GH_EANSWAP_VA,    GH_XART_HVC | 4u },	/* eanSwap()    */
+		{ "__ZN24AppleVirtualPlatformXART3eanEv",
+		  GH_XART_HVC | 0u },	/* ean()        */
+		{ "__ZN12AppleNVMeEAN10eanGetSizeEj",
+		  GH_XART_HVC | 1u },	/* eanGetSize() */
+		{ "__ZN12AppleNVMeEAN7eanReadEjPvj",
+		  GH_XART_HVC | 2u },	/* eanRead()    */
+		{ "__ZN12AppleNVMeEAN8eanWriteEjPvj",
+		  GH_XART_HVC | 3u },	/* eanWrite()   */
+		{ "__ZN12AppleNVMeEAN7eanSwapEjj",
+		  GH_XART_HVC | 4u },	/* eanSwap()    */
 	};
-	u64 delta = kc_link_delta(m);
 	int i, n = 0;
 
-	if (delta == (u64)-1) {
-		return 0;
-	}
 	for (i = 0; i < (int)(sizeof(sites) / sizeof(sites[0])); i++) {
-		u64 fo = sites[i].va - delta;
+		u64 fo = find_symbol_offset(m, sites[i].symbol, 0);
 
+		if (fo == (u64)-1) {
+			gh_uart_puts("xart: symbol missing, left alone: ");
+			gh_uart_puts(sites[i].symbol);
+			gh_uart_puts("\n");
+			continue;
+		}
 		if (fo + 8 > span ||
 		    rd32(img + fo) != ARM64_BTI_C ||
 		    rd32(img + fo + 4) != ARM64_PACIBSP) {
@@ -1443,25 +1454,47 @@ static int patch_xart_host(u8 *img, u64 span, const gh_macho *m)
  */
 static int patch_stash_destroy_guard(u8 *img, u64 span, const gh_macho *m)
 {
-	/* 0x...614 bl _stash_is_subject_to_xart; 0x...618 tbz w0,#0,<panic> */
-	static const u64 va = 0xfffffe000898e618ull;
+	static const char symbol[] = "_stash_is_subject_to_xart";
 	u64 delta = kc_link_delta(m);
-	u64 fo;
+	u64 fn, calls[4], fo, cleanup, rel;
+	u32 n, i;
 
 	if (delta == (u64)-1) {
 		return 0;
 	}
-	fo = va - delta;
-	if (fo < 4 || fo + 0x40 > span ||
-	    rd32(img + fo - 4) != 0x97ffff86u ||	/* bl */
-	    rd32(img + fo) != 0x36000460u ||		/* tbz w0,#0,#0x8c */
-	    rd32(img + fo + 0x3c) != 0x92800008u) {	/* mov x8, #-1 (cleanup) */
-		gh_uart_puts("stash destroy: shape unexpected, left alone\n");
+	fn = find_symbol_offset(m, symbol, 0);
+	if (fn == (u64)-1) {
+		gh_uart_puts("stash destroy: symbol not found, left alone\n");
 		return 0;
 	}
-	wr32(img + fo, 0x340001e0u);	/* cbz w0, <cleanup> (+0x3c) */
-	gh_loghex("stash destroy: no-xart delete is a no-op: ", 1);
-	return 1;
+	n = find_bl_callers(img, span, delta, delta + fn, calls, 4);
+	for (i = 0; i < n; i++) {
+		fo = calls[i] + 4;	/* instruction after the call */
+		if (fo + 4 > span ||
+		    (rd32(img + fo) & 0xfff8001fu) != 0x36000000u) {
+			continue;	/* not "tbz w0, #0, <panic>" */
+		}
+		cleanup = (u64)-1;
+		for (rel = 0; rel < 0x80 && fo + rel + 4 <= span; rel += 4) {
+			if (rd32(img + fo + rel) == 0x92800008u) {
+				cleanup = fo + rel;	/* mov x8, #-1 */
+				break;
+			}
+		}
+		if (cleanup == (u64)-1) {
+			continue;
+		}
+		rel = cleanup - fo;
+		if (rel == 0 || (rel & 3) || rel >= (1u << 20)) {
+			continue;
+		}
+		wr32(img + fo, 0x34000000u |
+		    (((u32)(rel >> 2) & 0x7ffffu) << 5));	/* cbz w0 */
+		gh_loghex("stash destroy: no-xart delete is a no-op: ", 1);
+		return 1;
+	}
+	gh_uart_puts("stash destroy: shape unexpected, left alone\n");
+	return 0;
 }
 
 /*
@@ -1524,26 +1557,25 @@ static int patch_apple_s8000aes_mapper(u8 *img, u64 span, const gh_macho *m)
  */
 static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
 {
-	static const u64 sites[] = {
-		0xfffffe0009305494ull,	/* src getPhysicalAddress return */
-		0xfffffe00093054acull,	/* dst getPhysicalAddress return */
-	};
-	u64 delta = kc_link_delta(m);
+	static const char symbol[] =
+	    "__ZN16IOAESAccelerator10performAESEP18IOMemoryDescriptorS1_yP7IOAESIV14IOAESOperationP12IOAESKeyDatayyPFvPviES7_";
+	u64 fn = find_symbol_offset(m, symbol, 0);
+	u64 i;
 	int n = 0;
 
-	if (delta == (u64)-1) {
+	if (fn == (u64)-1) {
+		gh_uart_puts("aes: performAES symbol not found\n");
 		return 0;
 	}
-	for (u64 i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
-		u64 fo = sites[i] - delta;
-
-		if (fo + 4 > span) {
+	/* Each getPhysicalAddress return is followed by ldr w8,[x19,#176];
+	 * sub w8,w8,#1; tst x0,x8.  Probe the sub in both instances. */
+	for (i = 0; i + 12 <= 0x800 && fn + i + 12 <= span; i += 4) {
+		if (rd32(img + fn + i) != 0xb940b268u ||
+		    rd32(img + fn + i + 4) != 0x51000508u ||
+		    rd32(img + fn + i + 8) != 0xea08001fu) {
 			continue;
 		}
-		if (rd32(img + fo) != 0x51000508u) {	/* sub w8,w8,#1 */
-			continue;
-		}
-		wr32(img + fo, 0xd4000002u | (0x4d1eu << 5));
+		wr32(img + fn + i + 4, 0xd4000002u | (0x4d1eu << 5));
 		n++;
 	}
 	if (n) {
@@ -2245,7 +2277,7 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 	applied += patch_apple_root_auth(img, span, m);
 
 	/* Display swap-path probes (diagnostic, see above). */
-	applied += patch_swap_probes(img, span);
+	applied += patch_swap_probes(img, span, m);
 
 	/*
 	 * If this boot rewrites PAC instructions, code signing must accept the

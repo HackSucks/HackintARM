@@ -4,9 +4,9 @@ This is the current state of the boot, the evidence behind it, and the walls
 ahead. The top-level [`README.md`](../README.md) is the summary; this file is
 the working record.
 
-Target: the retail macOS 27.x VMApple kernel collection (27.0 known-good; 27.3
-bring-up in progress), booted by Gatehouse on QEMU `virt` on an x86-64 Linux host under
-TCG, with Lantern (reims-vgpu) as the paravirtual GPU. Ultimate target:
+Target: the retail macOS 27.x VMApple kernel collection (27.0 and 27.3 tested;
+27.3 is the newest), booted by Gatehouse on QEMU `virt` on an x86-64 Linux host
+under TCG, with Lantern (reims-vgpu) as the paravirtual GPU. Ultimate target:
 bare-metal AArch64.
 
 ---

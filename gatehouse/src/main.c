@@ -2053,10 +2053,15 @@ static int load_and_jump(void)
 		gh_loghex("kernel window VA: ", win_virt);
 		gh_loghex("device tree VA  : ", dt_va);
 
-		sz = gh_bootargs_build((void *)ba_phys, win_virt, win_base,
-		    (gh_svc_ram_top ? gh_svc_ram_top :
-		     gh_memory_top() - GH_VRAM_SIZE) - win_base, top_of_boot,
-		    dt_va, (u32)dtsize, cmdline, &video);
+		{
+			u64 dram_top = gh_svc_ram_top ? gh_svc_ram_top :
+			    gh_memory_top() - GH_VRAM_SIZE;
+
+			sz = gh_bootargs_build((void *)ba_phys, win_virt,
+			    win_base, dram_top - win_base,
+			    dram_top - gh_memory_base(), top_of_boot, dt_va,
+			    (u32)dtsize, cmdline, &video);
+		}
 		gh_uart_puts("boot_args size  : ");
 		gh_uart_putdec((u64)sz);
 		nl();

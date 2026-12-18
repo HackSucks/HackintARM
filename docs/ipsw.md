@@ -6,23 +6,23 @@ not have to be re-derived.
 
 ## Identity
 
-The known-good boot release is **macOS 27.0**, build **26A428** (Darwin 27.0.0,
-`xnu-13432.1.9~1`). The newest VMApple release seen is **macOS 27.3**, build
-**26C62**:
+The known-good boot releases are **macOS 27.0**, build **26A428** (Darwin
+27.0.0, `xnu-13432.1.9~1`), and **macOS 27.3**, build **26C62** (Darwin 27.3.0,
+`xnu-13432.61.2~6`):
 
 | | |
 |---|---|
-| release | macOS 27.3 |
+| release | macOS 27.3 (current newest tested) |
 | build | 26C62 (Darwin 27.3.0, `xnu-13432.61.2~6/RELEASE_ARM64_VMAPPLE`) |
 | device class | `vma2macosap` (`VirtualMac2,1`, "Apple Virtual Machine 1") |
 | URL | `https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw` |
 | size | 25,967,679,363 bytes, 1801 members |
 
 The 27.3 IPSW has been extracted and assembled with the version-independent
-path below, but its kernel currently stops early on QEMU before the Darwin
-banner, so 27.0 remains the known-good boot target until that bring-up is
-finished. The loader locates its in-memory fixups by pattern and the QEMU
-kernel patch by instruction encoding, so neither release needs hardcoded
+path below and boots on QEMU through `launchd` and early multi-user boot. The
+loader resolves kernel fixups from the collection's per-slice `LC_SYMTAB`
+tables (with instruction-shape and pattern validation) and the QEMU kernel
+patch is located by instruction encoding, so neither release needs hardcoded
 kernel offsets.
 
 `BuildManifest.plist` (extracted with `tools/ipsw_extract.py`) carries the
@@ -39,9 +39,10 @@ without editing kernel-specific addresses:
   leave the build field empty, or pass `-s prepare.build=<buildid>` to pin one.
 - **Member names** come from that release's `BuildManifest.plist` through
   `tools/bnr/members.py`; `043-...` and `141-...` names are not hardcoded.
-- **Gatehouse patches** in `gatehouse/src/patch.c` find their targets by
-  instruction pattern, string and validating shape. The boot log prints a
-  count for each fixup; a zero count on a new release means that pattern needs
+- **Gatehouse patches** in `gatehouse/src/patch.c` resolve their targets from
+  the collection's `LC_SYMTAB` symbols, then validate the instruction shape
+  (with code/string patterns where no symbol exists). The boot log prints a
+  count for each fixup; a zero count on a new release means a locator needs
   updating, not that a hardcoded address needs bumping.
 - **The QEMU AMX/impl-state `mrs` patch** in `tools/patch_kernel.py` finds the
   six-instruction system-register sequence by encoding, not by virtual address.

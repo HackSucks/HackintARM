@@ -313,9 +313,10 @@ static int gh_guest_wr8(u64 va, u8 v)
  */
 #define GH_FB_DEFAULT_W 1920u
 #define GH_FB_DEFAULT_H 1080u
-#define GH_FB_OFF_W     0x1bf0u
-#define GH_FB_OFF_H     0x1bf4u
-#define GH_FB_OFF_FLAG  0x1cc0u
+/* Filled from create_default_fb_surface()'s instructions by patch.c. */
+u64 gh_fb_off_w;
+u64 gh_fb_off_h;
+u64 gh_fb_off_flag;
 
 static void gh_force_default_fb(u64 *regs)
 {
@@ -328,9 +329,10 @@ static void gh_force_default_fb(u64 *regs)
 	u8 flag = (u8)(regs[8] & 0xffu);
 	int forced = 0;
 
-	have_mem = !gh_guest_rd32(self + GH_FB_OFF_W, &mem_w) &&
-		   !gh_guest_rd32(self + GH_FB_OFF_H, &mem_h) &&
-		   !gh_guest_rd8(self + GH_FB_OFF_FLAG, &mem_flag);
+	have_mem = gh_fb_off_flag && gh_fb_off_w && gh_fb_off_h &&
+		   !gh_guest_rd32(self + gh_fb_off_w, &mem_w) &&
+		   !gh_guest_rd32(self + gh_fb_off_h, &mem_h) &&
+		   !gh_guest_rd8(self + gh_fb_off_flag, &mem_flag);
 
 	gh_uart_puts("fbgate: this=");
 	gh_uart_puthex(self);
@@ -355,7 +357,7 @@ static void gh_force_default_fb(u64 *regs)
 	if (!(flag & 1u)) {
 		regs[8] = (u64)(flag | 1u);	/* tbz w8, #0 now falls through */
 		if (have_mem) {
-			(void)gh_guest_wr8(self + GH_FB_OFF_FLAG,
+			(void)gh_guest_wr8(self + gh_fb_off_flag,
 					   (u8)(mem_flag | 1u));
 		}
 		forced = 1;
@@ -363,7 +365,7 @@ static void gh_force_default_fb(u64 *regs)
 	if (w == 0) {
 		regs[20] = GH_FB_DEFAULT_W;
 		if (have_mem && mem_w == 0) {
-			(void)gh_guest_wr32(self + GH_FB_OFF_W,
+			(void)gh_guest_wr32(self + gh_fb_off_w,
 					    GH_FB_DEFAULT_W);
 		}
 		forced = 1;
@@ -371,7 +373,7 @@ static void gh_force_default_fb(u64 *regs)
 	if (h == 0) {
 		regs[21] = GH_FB_DEFAULT_H;
 		if (have_mem && mem_h == 0) {
-			(void)gh_guest_wr32(self + GH_FB_OFF_H,
+			(void)gh_guest_wr32(self + gh_fb_off_h,
 					    GH_FB_DEFAULT_H);
 		}
 		forced = 1;
@@ -513,7 +515,7 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 		gh_uart_puthex(regs[22]);
 		gh_uart_puts(regs[22] ? " (created)\n" : " (NULL, bailing)\n");
 		if (regs[22] == 0) {
-			return 0xfffffe00094c2facu;	/* function epilogue */
+			return pc + 0xd8u;	/* function epilogue */
 		}
 		break;
 	case 26:
@@ -527,7 +529,7 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 		gh_uart_puts(regs[0] ? " (ok, default fb will be stored)\n"
 				     : " (NULL, getMemoryRegion failed)\n");
 		if (regs[0] == 0) {
-			return 0xfffffe00094c2f88u;	/* guest's own log path */
+			return pc + 0x50u;	/* guest's own log path */
 		}
 		break;
 	case 30:			/* AES: sub w8,w8,#1 after getPhysicalAddress */
@@ -1285,9 +1287,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			return elr;
 		}
 		if ((imm & 0xff00u) == GH_PROBE_MAGIC) {
-			gh_probe_hit(imm & 0xffu, elr - 4, regs);
-			/* HVC's preferred return address is the next insn. */
-			return elr;
+			/* Emulates the displaced instruction; normally elr. */
+			return gh_probe_hit(imm & 0xffu, elr - 4, regs);
 		}
 		if ((imm & 0xff00u) == GH_SVC_HVC)
 			return gh_svc_hvc(imm, elr, regs);

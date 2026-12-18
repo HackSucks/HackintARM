@@ -103,6 +103,10 @@ int  gh_guest_pa_el0(u64 va, u64 *pa);
 #define GH_UNDEF_HVC        0x6a00u
 extern u64 gh_undef_handler_va;
 extern u64 gh_sign_thread_state_va;
+/* IOMobileFramebufferLegacy default-fb field offsets, found per kernel. */
+extern u64 gh_fb_off_w;
+extern u64 gh_fb_off_h;
+extern u64 gh_fb_off_flag;
 
 /* Lantern's device windows.  Stage 2 leaves
  * [GFX_BASE, IOSFC_BASE + WINDOW_SIZE) unmapped, so every access to either
@@ -503,12 +507,6 @@ void gh_lantern_deliver_irqs(void);
  * ran, 1 ran (work may remain), bit 1 also set when the service parked.
  */
 #define GH_SVC_HVC          0x5e00u
-/* EAN entry points in the kernel collection (KC 12377.121.6). */
-#define GH_EAN_VA           0xfffffe0008aa0478ull  /* AppleVirtualPlatformXART::ean */
-#define GH_EANGETSIZE_VA    0xfffffe0008a7b33cull  /* AppleNVMeEAN::eanGetSize */
-#define GH_EANREAD_VA       0xfffffe0008a7b758ull  /* AppleNVMeEAN::eanRead */
-#define GH_EANWRITE_VA      0xfffffe0008a7b234ull  /* AppleNVMeEAN::eanWrite */
-#define GH_EANSWAP_VA       0xfffffe0008a7bd2cull  /* AppleNVMeEAN::eanSwap */
 void gh_xart_state_init(u64 pa);
 
 /* macho.c */
@@ -550,6 +548,9 @@ typedef struct {
 } gh_macho;
 
 int gh_macho_parse(gh_macho *m, const u8 *base, u64 size);
+/* Exact symbol lookup in the collection's per-slice LC_SYMTAB tables.
+ * Returns 0 when found, -1 when absent, -2 when the name is ambiguous. */
+int gh_macho_lookup_symbol(const gh_macho *m, const char *name, u64 *out);
 /* Copy a parsed Mach-O into memory at `phys_dest` (identity/V=P image). */
 int gh_macho_load_flat(const gh_macho *m, u64 phys_dest, u64 *out_top);
 
@@ -640,8 +641,8 @@ struct gh_video {
 void gh_logo_draw(const struct gh_video *v);
 
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
-    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline,
-    const struct gh_video *video);
+    u64 mem_size_actual, u64 top_of_kernel_data, u64 dt_phys, u32 dt_len,
+    const char *cmdline, const struct gh_video *video);
 
 /*
  * adt.c - edit the device tree in memory.  iBoot fills /chosen/memory-map in

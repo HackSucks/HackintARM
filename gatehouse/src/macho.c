@@ -14,9 +14,14 @@
 #define CPU_SUBTYPE_ARM64E 2
 
 #define LC_SEGMENT_64    0x19
+#define LC_SYMTAB        0x02
 #define LC_UNIXTHREAD    0x05
 #define LC_MAIN          0x80000028
 #define LC_FILESET_ENTRY 0x80000035
+
+#define N_STAB 0xe0
+#define N_TYPE 0x0e
+#define N_UNDF 0x00
 
 #define MH_EXECUTE     0x2
 #define MH_FILESET     12   /* kernel collection: a set of Mach-O slices */
@@ -54,6 +59,23 @@ typedef struct {
 	u64 entryoff;
 	u64 stacksize;
 } entry_point_command;
+
+typedef struct {
+	u32 cmd;
+	u32 cmdsize;
+	u32 symoff;
+	u32 nsyms;
+	u32 stroff;
+	u32 strsize;
+} symtab_command;
+
+typedef struct {
+	u32 n_strx;
+	u8  n_type;
+	u8  n_sect;
+	u16 n_desc;
+	u64 n_value;
+} nlist_64;
 
 /*
  * LC_FILESET_ENTRY: one slice of an MH_FILESET kernel collection.  entry_id
@@ -303,6 +325,150 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 		}
 	}
 	return 0;
+}
+
+/*
+ * Look up one exact symbol in a slice's LC_SYMTAB.  The collection linker
+ * writes symoff/stroff as offsets into the whole collection, but accept a
+ * slice-relative table too so an ordinary (non-fileset) Mach-O works.
+ * Returns 0 when found, -1 when absent and -2 when the name is ambiguous.
+ */
+static int macho_slice_symbol(const gh_macho *m, u64 slice_off,
+    const char *name, u64 *out)
+{
+	const mach_header_64 *mh;
+	const u8 *p, *end;
+	u32 i, want = (u32)gh_strlen(name);
+	int found = 0;
+	u64 value = 0;
+
+	if (slice_off > m->filesize ||
+	    m->filesize - slice_off < sizeof(*mh)) {
+		return -1;
+	}
+	mh = (const mach_header_64 *)(m->file + slice_off);
+	if (mh->magic != MH_MAGIC_64 || mh->sizeofcmds > m->filesize - slice_off) {
+		return -1;
+	}
+	p = m->file + slice_off + sizeof(*mh);
+	end = p + mh->sizeofcmds;
+	if (end > m->file + m->filesize) {
+		return -1;
+	}
+
+	for (i = 0; i < mh->ncmds; i++) {
+		const symtab_command *st;
+		u32 cmdsize;
+		u64 sym_base = 0, str_base = 0, nsyms, j;
+		const u8 *syms, *strs;
+
+		if (end - p < 8) {
+			return -1;
+		}
+		cmdsize = *(const u32 *)(p + 4);
+		if (cmdsize < 8 || p + cmdsize > end) {
+			return -1;
+		}
+		if (*(const u32 *)p == LC_SYMTAB &&
+		    cmdsize >= sizeof(*st)) {
+			st = (const symtab_command *)p;
+			nsyms = st->nsyms;
+
+			/* Prefer collection-relative, then slice-relative. */
+			if ((u64)st->symoff + nsyms * 16 > m->filesize ||
+			    (u64)st->stroff + st->strsize > m->filesize) {
+				sym_base = slice_off;
+				str_base = slice_off;
+			}
+			if (sym_base + (u64)st->symoff + nsyms * 16 >
+			    m->filesize ||
+			    str_base + (u64)st->stroff + st->strsize >
+			    m->filesize) {
+				return -1;
+			}
+			syms = m->file + sym_base + st->symoff;
+			strs = m->file + str_base + st->stroff;
+
+			for (j = 0; j < nsyms; j++) {
+				const nlist_64 *nl =
+				    (const nlist_64 *)(syms + j * 16);
+				const char *s;
+				u64 k, max;
+
+				if ((nl->n_type & N_STAB) ||
+				    (nl->n_type & N_TYPE) == N_UNDF ||
+				    nl->n_strx >= st->strsize ||
+				    nl->n_value == 0) {
+					continue;
+				}
+				s = (const char *)strs + nl->n_strx;
+				max = st->strsize - nl->n_strx;
+				for (k = 0; k < max && s[k]; k++) {
+				}
+				if (k != want || gh_memcmp(s, name, want) != 0) {
+					continue;
+				}
+				if (found && value != nl->n_value) {
+					return -2;
+				}
+				value = nl->n_value;
+				found = 1;
+			}
+			if (found) {
+				*out = value;
+				return 0;
+			}
+		}
+		p += cmdsize;
+	}
+	return -1;
+}
+
+int gh_macho_lookup_symbol(const gh_macho *m, const char *name, u64 *out)
+{
+	const u8 *p, *end;
+	u32 i;
+
+	if (m == 0 || m->file == 0 || name == 0 || out == 0) {
+		return -1;
+	}
+	if (m->filetype != MH_FILESET) {
+		return macho_slice_symbol(m, 0, name, out);
+	}
+	if (m->filesize < sizeof(mach_header_64)) {
+		return -1;
+	}
+	p = m->file + sizeof(mach_header_64);
+	end = p + ((const mach_header_64 *)m->file)->sizeofcmds;
+	if (end > m->file + m->filesize) {
+		return -1;
+	}
+	for (i = 0; i < ((const mach_header_64 *)m->file)->ncmds; i++) {
+		const fileset_entry_command *fe;
+		u32 cmdsize;
+		int rc;
+
+		if (end - p < 8) {
+			return -1;
+		}
+		cmdsize = *(const u32 *)(p + 4);
+		if (cmdsize < 8 || p + cmdsize > end) {
+			return -1;
+		}
+		if (*(const u32 *)p == LC_FILESET_ENTRY &&
+		    cmdsize >= sizeof(*fe)) {
+			fe = (const fileset_entry_command *)p;
+			rc = macho_slice_symbol(m, fe->fileoff, name, out);
+			if (rc == 0) {
+				return 0;
+			}
+			if (rc == -2) {
+				return -2;
+			}
+		}
+		p += cmdsize;
+	}
+	return -1;
 }
 
 int gh_macho_load_flat(const gh_macho *m, u64 phys_dest, u64 *out_top)

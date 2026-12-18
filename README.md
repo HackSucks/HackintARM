@@ -43,7 +43,7 @@ boot on a physical board.
 | Lantern graphics and one-display boot | ✅ on QEMU |
 | USB keyboard, mouse and tablet input | ✅ |
 | Virtual PCIe root complex and virtio storage | ✅ |
-| Version-portable restore-image and kernel path | 🟡 newest VMApple profile under test |
+| Version-portable restore-image and kernel path | ✅ 27.0 and 27.3 boot |
 | Physical-board boot | 🟡 first bring-up target |
 | Laptop PS/2 and I2C trackpad | 🟡 driver port |
 | Audio, WiFi and Ethernet | 🟡 optional, not boot-critical |
@@ -60,8 +60,9 @@ device drivers, not another hypervisor layer. See
 - **A virtual root complex.** macOS sees a GPEX-shaped PCIe bridge and Trestle
   virtio devices, not the board's physical PCIe topology.
 - **Version-portable.** Restore-image members come from the release manifest,
-  kernel fixups are located by pattern and the boot layout adapts to the image
-  size, so a new VMApple release does not need a new set of hardcoded offsets.
+  kernel fixups resolve symbols and instruction shapes, and the boot layout
+  adapts to the image size, so a new VMApple release does not need a new set of
+  hardcoded offsets.
 - **A small device boundary.** New storage or network hardware is a backend;
   new virtio classes reuse the existing transport.
 - **A real GPU.** Lantern speaks Apple's paravirtual graphics protocol and

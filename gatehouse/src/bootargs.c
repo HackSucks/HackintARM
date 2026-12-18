@@ -61,8 +61,8 @@ typedef char gh_assert_size[
 	(sizeof(gh_boot_args) == 0x480) ? 1 : -1];
 
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
-    u64 top_of_kernel_data, u64 dt_phys, u32 dt_len, const char *cmdline,
-    const struct gh_video *video)
+    u64 mem_size_actual, u64 top_of_kernel_data, u64 dt_phys, u32 dt_len,
+    const char *cmdline, const struct gh_video *video)
 {
 	gh_boot_args *b = (gh_boot_args *)dst;
 	u64 i, n;
@@ -78,7 +78,13 @@ int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
 	b->deviceTreeP = (void *)dt_phys;
 	b->deviceTreeLength = dt_len;
 	b->bootFlags = 0;
-	b->memSizeActual = mem_size;
+	/*
+	 * memSize is the kernel's usable range from physBase; memSizeActual is
+	 * the machine's full DRAM window.  arm_init() compares the latter with
+	 * /chosen/dram-size (macOS 27.3 added this check), so they must be the
+	 * same value even when the kernel window starts partway into DRAM.
+	 */
+	b->memSizeActual = mem_size_actual;
 
 	/*
 	 * boot_args.Video is how XNU's early boot graphics (pexpert) find the
