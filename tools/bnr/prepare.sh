@@ -13,6 +13,7 @@
 set -euo pipefail
 
 WORK=${1:?usage: prepare.sh WORK}
+PYTHON="${PYTHON:-python3}"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 mkdir -p "$WORK/tools"
@@ -27,6 +28,7 @@ if [ ! -f "$WORK/members.env" ]; then
 fi
 # shellcheck disable=SC1090
 . "$WORK/members.env"
+echo "== build ${BUILD:-?} ${VERSION:-?} =="
 
 IPSW_URL=${IPSW_URL:-}
 IPSW_FILE=${IPSW_FILE:-}
@@ -50,7 +52,7 @@ fetch() { # fetch MEMBER OUT
 	if [ -n "$IPSW_FILE" ]; then
 		unzip -p "$IPSW_FILE" "$name" >"$out.part"
 	else
-		python3 tools/ipsw_extract.py --url "$IPSW_URL" --extract "$name" --out "$out.part"
+		"$PYTHON" tools/ipsw_extract.py --url "$IPSW_URL" --extract "$name" --out "$out.part"
 	fi
 	mv "$out.part" "$out"
 }
@@ -66,9 +68,9 @@ decrypt() { # decrypt MEMBER OUT
 	local aea="$WORK/$(basename "$name").aea"
 	if [ -n "$IPSW_FILE" ]; then
 		unzip -p "$IPSW_FILE" "$name" >"$aea"
-		python3 tools/aea_decrypt.py --in "$aea" --fcs --out "$out.part"
+		"$PYTHON" tools/aea_decrypt.py --in "$aea" --fcs --out "$out.part"
 	else
-		python3 tools/aea_decrypt.py --url "$IPSW_URL" --member "$name" --fcs --out "$out.part"
+		"$PYTHON" tools/aea_decrypt.py --url "$IPSW_URL" --member "$name" --fcs --out "$out.part"
 	fi
 	rm -f "$aea"
 	mv "$out.part" "$out"
@@ -80,23 +82,32 @@ echo "== build helpers =="
 (cd tools/mkisc && go build -o "$WORK/tools/mkisc" .)
 
 echo "== kernel and trust cache =="
-fetch "${KERNELCACHE:-kernelcache.release.vma2}" "$WORK/kernelcache.release.vma2"
-fetch "${STATIC_TRUSTCACHE:-Firmware/043-70867-635.dmg.aea.trustcache}" "$WORK/trustcache.release.vma2"
+[ -n "${KERNELCACHE:-}" ] || { echo "prepare: members.env has no KERNELCACHE" >&2; exit 1; }
+[ -n "${STATIC_TRUSTCACHE:-}" ] || { echo "prepare: members.env has no STATIC_TRUSTCACHE" >&2; exit 1; }
+[ -n "${OS:-}" ] || { echo "prepare: members.env has no OS root image" >&2; exit 1; }
+[ -n "${SYSTEMOS:-}" ] || { echo "prepare: members.env has no Cryptex1,SystemOS" >&2; exit 1; }
+fetch "$KERNELCACHE" "$WORK/kernelcache.release.vma2"
+fetch "$STATIC_TRUSTCACHE" "$WORK/trustcache.release.vma2"
 if [ ! -s "$WORK/kernel.kc" ] && [ -s "$WORK/kernelcache.release.vma2" ]; then
-	python3 tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
+	"$PYTHON" tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
 		--decompress "$WORK/kernel.kc" 2>/dev/null ||
-		echo "prepare: kernel decompression skipped (lzfse missing); assemble.sh uses kernel/"
+		echo "prepare: kernel decompression skipped (install the lzfse module or tool); assemble.sh can use kernel/"
 fi
 
 echo "== root volume (AEA) =="
-decrypt "${OS:-043-70867-635.dmg.aea}" "$WORK/root.dmg"
+decrypt "$OS" "$WORK/root.dmg"
 
 echo "== SystemOS cryptex (AEA) =="
-decrypt "${SYSTEMOS:-043-70701-646.dmg.aea}" "$WORK/systemos.dmg"
+decrypt "$SYSTEMOS" "$WORK/systemos.dmg"
 
 echo "== plain cryptexes and preboot metadata =="
-fetch "${APPOS:-043-70637-685.dmg}" "$WORK/appos.dmg"
-fetch "${ROSETTAOS:-094-86031-269.dmg}" "$WORK/rosettaos.dmg"
+[ -n "${APPOS:-}" ] && fetch "$APPOS" "$WORK/appos.dmg"
+# BaseSystem and Rosetta are not needed for the XNU/GPU bring-up image.  They
+# are large (several GiB), so only fetch them when explicitly requested.
+if [ "${FETCH_OPTIONAL:-0}" = 1 ]; then
+	[ -n "${ROSETTAOS:-}" ] && fetch "$ROSETTAOS" "$WORK/rosettaos.dmg"
+	[ -n "${BASESYSTEM:-}" ] && fetch "$BASESYSTEM" "$WORK/basesystem.dmg"
+fi
 [ -n "${SYSTEMOS_VOLUME:-}" ] && fetch "$SYSTEMOS_VOLUME" "$WORK/systemos.root_hash"
 [ -n "${SYSTEMOS_TRUSTCACHE:-}" ] && fetch "$SYSTEMOS_TRUSTCACHE" "$WORK/systemos.trustcache"
 [ -n "${APP_VOLUME:-}" ] && fetch "$APP_VOLUME" "$WORK/appos.root_hash"
@@ -130,7 +141,7 @@ if [ -s "$WORK/trustcache.release.vma2" ]; then
 	lss_args=()
 	[ -s "$WORK/lss.dylib" ] && lss_args+=("$WORK/lss.dylib")
 	if [ "${#merge_args[@]}" -gt 0 ] || [ "${#lss_args[@]}" -gt 0 ]; then
-		python3 tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
+		"$PYTHON" tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
 			--out "$WORK/trustcache.done" \
 			"${merge_args[@]}" "${lss_args[@]}"
 	else

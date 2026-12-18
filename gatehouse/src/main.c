@@ -41,12 +41,12 @@ static EFI_BOOT_SERVICES *BS;
  *
  * We place it above the image and boot data, inside the boot-data window that
  * main() reserves between the image and topOfKernelData: XNU never hands that
- * window to the VM allocator, so the log survives.  The offset must clear the
- * largest image we ever load -- a macOS 27 VMApple kernel collection is 81.4
- * MiB -- plus the device tree and boot_args, hence 88 MiB here.
- * build_adt.py emits the same offset as a placeholder; Gatehouse overwrites
- * /pram with the address the image actually landed at. */
-#define GH_PANIC_OFF        0x05800000ULL  /* from the image base (88 MiB) */
+ * window to the VM allocator, so the log survives.  The offset is derived from
+ * the loaded image and boot-data layout rather than a fixed kernel-collection
+ * size, so a newer macOS VMApple kernel cannot collide with it.  build_adt.py
+ * emits a placeholder; Gatehouse overwrites /pram with the actual address. */
+#define GH_PANIC_OFF        0x05800000ULL  /* minimum, from the image base (88 MiB) */
+#define GH_PANIC_ALIGN      0x00200000ULL  /* 2 MiB alignment */
 #define GH_PANIC_SIZE       0x00080000ULL  /* 512 KiB, as iBoot uses */
 
 /*
@@ -211,7 +211,7 @@ static void banner(void)
 	gh_uart_putdec(gh_current_el());
 	nl();
 	puts_("================================================================\n");
-	puts_("Boots the macOS 27 VMApple kernel collection: Trestle owns EL2,\n");
+	puts_("Boots a macOS VMApple kernel collection: Trestle owns EL2,\n");
 	puts_("XNU runs at EL1, and Lantern answers the paravirtual GPU traps.\n\n");
 	gh_loghex("system table    : ", (u64)ST);
 	gh_loghex("boot services   : ", (u64)BS);
@@ -1235,7 +1235,9 @@ static int load_and_jump(void)
 	dt_off = span;
 	ba_off = (dt_off + GH_DT_MAX + GH_PAGE - 1) & ~(GH_PAGE - 1);
 	boot_off = ba_off + GH_PAGE * 4;
-	panic_off = GH_PANIC_OFF;
+	panic_off = (boot_off + GH_PANIC_ALIGN - 1) & ~(GH_PANIC_ALIGN - 1);
+	if (panic_off < GH_PANIC_OFF)
+		panic_off = GH_PANIC_OFF;
 	if (panic_off < boot_off) {
 		gh_log("panic region collides with boot data\n");
 		return -1;
@@ -1860,8 +1862,7 @@ static int load_and_jump(void)
 		 * D is topOfKernelData - physBase, L0 is the boot data below
 		 * the kernel (segLOWEST - virtBase) and adj0 is the
 		 * block-alignment shift of the window (0..TWIG-1).  Since
-		 * D - L0 is topOfKernelData - img, i.e. the 88 MiB from
-		 * GH_PANIC_OFF, the inequality holds whatever the window base
+		 * D - L0 is topOfKernelData - img, i.e. the whole boot-data span, the inequality holds whatever the window base
 		 * is; with no trust cache it degenerates to D >= TWIG.
 		 */
 		u64 top_of_boot = img + top_off;

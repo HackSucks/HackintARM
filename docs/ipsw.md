@@ -1,28 +1,61 @@
-# The macOS 27 restore image
+# The macOS VMApple restore image
 
 Everything Gatehouse loads comes out of Apple's restore image (IPSW). This file
-records which one we use, why, and what is inside it, so the mapping does not
-have to be re-derived.
+records which releases we use, why, and what is inside them, so the mapping does
+not have to be re-derived.
 
 ## Identity
 
-The kernel collection in `kernel/` is Darwin 27.0.0
-(`root:xnu-13432.1.9~1/RELEASE_ARM64_VMAPPLE`), build **26A428**. The matching
-restore image is:
+The known-good boot release is **macOS 27.0**, build **26A428** (Darwin 27.0.0,
+`xnu-13432.1.9~1`). The newest VMApple release seen is **macOS 27.3**, build
+**26C62**:
 
 | | |
 |---|---|
-| release | macOS 27.0 "Golden Gate" |
-| build | 26A428 (kernel `xnu-13432.1.9`) |
+| release | macOS 27.3 |
+| build | 26C62 (Darwin 27.3.0, `xnu-13432.61.2~6/RELEASE_ARM64_VMAPPLE`) |
 | device class | `vma2macosap` (`VirtualMac2,1`, "Apple Virtual Machine 1") |
-| URL | `https://updates.cdn-apple.com/2026FallFCS/afcfc88e-bbe6-44bf-a5da-07c56eebc06c/UniversalMac_27.0_26A428_Restore.ipsw` |
-| size | 26,626,436,228 bytes, 1630 members |
+| URL | `https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw` |
+| size | 25,967,679,363 bytes, 1801 members |
 
-macOS 27.0.1 (build 26A434) is a *different* IPSW; it does not match this kernel
-collection.
+The 27.3 IPSW has been extracted and assembled with the version-independent
+path below, but its kernel currently stops early on QEMU before the Darwin
+banner, so 27.0 remains the known-good boot target until that bring-up is
+finished. The loader locates its in-memory fixups by pattern and the QEMU
+kernel patch by instruction encoding, so neither release needs hardcoded
+kernel offsets.
 
-`BuildManifest.plist` (extracted with `tools/ipsw_extract.py`) carries three
-`vma2macosap` identities, all build 26A428.
+`BuildManifest.plist` (extracted with `tools/ipsw_extract.py`) carries the
+`vma2macosap` identity for the release. `tools/bnr/members.py` turns it into the
+member list the BNR prepare step uses; `tools/bnr/ipsw_resolve.py` can list
+firmware and pick the newest by default.
+
+## New macOS releases
+
+Gatehouse and the build tools are meant to move to a new VMApple release
+without editing kernel-specific addresses:
+
+- **BNR** resolves the newest `VirtualMac2,1` firmware on ipsw.me by default;
+  leave the build field empty, or pass `-s prepare.build=<buildid>` to pin one.
+- **Member names** come from that release's `BuildManifest.plist` through
+  `tools/bnr/members.py`; `043-...` and `141-...` names are not hardcoded.
+- **Gatehouse patches** in `gatehouse/src/patch.c` find their targets by
+  instruction pattern, string and validating shape. The boot log prints a
+  count for each fixup; a zero count on a new release means that pattern needs
+  updating, not that a hardcoded address needs bumping.
+- **The QEMU AMX/impl-state `mrs` patch** in `tools/patch_kernel.py` finds the
+  six-instruction system-register sequence by encoding, not by virtual address.
+- **The panic region** is placed from the loaded kernel/boot-data layout (with
+  the old 88 MiB offset as a floor), so a larger kernel collection does not
+  collide with it.
+- **Kexts** are linked against sampled symbols from the kernel collection you
+  are booting; rebuild them (`KC=/path/to/kernel.kc`) when testing a new build.
+
+When a new release fails to boot, start with the Gatehouse patch counts and the
+serial log. If a fixup reports zero, compare the relevant function in the new
+kernel collection and adjust its locator in `patch.c`. Keep the pattern checks:
+a locator that does not match must leave the kernel alone rather than patch the
+wrong instruction.
 
 ## Members we use
 
@@ -150,7 +183,8 @@ XNU finds it through the device tree, exactly where iBoot puts it:
 ## Extracting
 
 ```sh
-URL=https://updates.cdn-apple.com/2026FallFCS/afcfc88e-bbe6-44bf-a5da-07c56eebc06c/UniversalMac_27.0_26A428_Restore.ipsw
+# pick the newest VirtualMac2,1 firmware (or pass --build 26C62)
+URL=$(python3 tools/bnr/ipsw_resolve.py --device VirtualMac2,1)
 
 # list members (optionally filtered)
 python3 tools/ipsw_extract.py --url "$URL" --list --match .dmg
@@ -166,8 +200,16 @@ python3 tools/ipsw_extract.py --url "$URL" \
 PYTHON=.venv/bin/python tools/grab_vmapple_rootfs.sh /mnt/windows2/vmapple-rootfs
 
 # just look at the root volume's header, without downloading the whole thing
-.venv/bin/python tools/aea_decrypt.py --url "$URL" \
-    --member 043-70867-635.dmg.aea --fcs --info
+.venv/bin/python tools/aea_decrypt.py --url "$URL" --info
+```
+
+The BNR prepare step reads the member names from the release's
+`BuildManifest.plist` instead of hardcoding `043-...`/`141-...` filenames:
+
+```sh
+./buildnrun
+# or, for a specific build:
+./buildnrun -s prepare.build=26C62
 ```
 
 

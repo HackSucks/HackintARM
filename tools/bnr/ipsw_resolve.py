@@ -26,7 +26,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="VirtualMac2,1")
     ap.add_argument("--build", default=None,
-                    help="build id to select (e.g. 26A428); default newest")
+                    help="build id to select (e.g. 26C62); default newest")
     ap.add_argument("--list", action="store_true",
                     help="print every firmware, newest first")
     ap.add_argument("--out", default=None,

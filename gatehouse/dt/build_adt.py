@@ -173,7 +173,7 @@ PHANDLE_OSENVIRONMENTS = 0x4C
 # print the panic text.  Gatehouse reserves these bytes inside the boot-data
 # window below topOfKernelData (main.c checks the same constants).
 KERN_IMG_PHYS = 0x81004000         # template value; Gatehouse patches /pram
-PANIC_PHYS = KERN_IMG_PHYS + 0x05800000   # GH_PANIC_OFF (88 MiB: clear of an 81 MiB kernel collection)
+PANIC_PHYS = KERN_IMG_PHYS + 0x05800000   # placeholder; Gatehouse overwrites /pram from the actual layout
 PANIC_SIZE = 0x00080000            # 512 KiB
 
 # /chosen dram-base/dram-size.  XNU's arm_init() reads both (mandatory: it

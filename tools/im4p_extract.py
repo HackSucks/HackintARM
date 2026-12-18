@@ -91,8 +91,16 @@ def main():
             with open(payload_path, "wb") as f:
                 f.write(payload)
         if lzfse:
-            subprocess.run(["lzfse", "-decode", "-i", payload_path,
-                            "-o", args.decompress], check=True)
+            # Prefer the Python module (no external binary), then the
+            # command-line lzfse tool.  The BNR prepare step runs in whatever
+            # Python environment the user has; this keeps it version-agnostic.
+            try:
+                import lzfse as _lzfse
+                with open(args.decompress, "wb") as f:
+                    f.write(_lzfse.decompress(payload))
+            except ImportError:
+                subprocess.run(["lzfse", "-decode", "-i", payload_path,
+                                "-o", args.decompress], check=True)
         else:
             os.replace(payload_path, args.decompress)
         print("wrote       : %s (%d bytes)" % (args.decompress, os.path.getsize(args.decompress)))

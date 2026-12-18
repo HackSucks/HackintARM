@@ -15,8 +15,10 @@ generated with mkisc.
 Everything lands in $BNR_IPSW (build/bnr/ipsw by default), and every step is
 idempotent, so a dropped 25 GiB download resumes by re-running.
 
-26A428 (macOS 27.0) is the known-good build: the in-memory Gatehouse patches
-are matched to that kernel collection. Other builds need a matching patch set.
+By default this picks the newest VirtualMac2,1 firmware on ipsw.me.  The old
+26A428 (macOS 27.0) build is still known-good, but the loader locates its
+in-memory fixups by pattern and the kernel patch is located by encoding, so a
+new VMApple release can be tested without editing addresses.
 
 [option source]
 type = choice
@@ -27,8 +29,8 @@ default = auto
 [option build]
 type = text
 label = Build to target
-default = 26A428
-help = The 26A428 (macOS 27.0) VMApple build is the known-good one; 27.0.1 is a different kernel collection.
+default =
+help = Optional exact build id (for example 26C62). Leave empty for the newest VirtualMac2,1 release on ipsw.me.
 when = source == auto
 
 [option url]

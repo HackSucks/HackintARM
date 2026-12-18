@@ -60,9 +60,11 @@ if [ "$BUILD_ESP" != 1 ]; then
 	exit 0
 fi
 
-if [ ! -s kernel/kernelcache.release.vma2.kc ]; then
-	echo "assemble: kernel/kernelcache.release.vma2.kc missing; cannot build the ESP" >&2
-	echo "assemble: the image itself is complete; install kernel/ and re-run, or use an existing build/esp.img" >&2
+KERNEL_KC=${KERNEL_KC:-$WORK/kernel.kc}
+[ -s "$KERNEL_KC" ] || KERNEL_KC=kernel/kernelcache.release.vma2.kc
+if [ ! -s "$KERNEL_KC" ]; then
+	echo "assemble: no kernel collection found (checked $WORK/kernel.kc and kernel/)" >&2
+	echo "assemble: the image itself is complete; provide the kernel and re-run" >&2
 	exit 0
 fi
 
@@ -70,17 +72,17 @@ echo "== build Gatehouse and the ESP for $MACHINE =="
 make -C gatehouse MACHINE="$MACHINE"
 mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
 python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
-	--machine "$MACHINE" --cpus "$CPUS" --gsrp syscfg
+	--machine "$MACHINE" --cpus "$CPUS" --gsrp syscfg --root "$OUT"
 cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
 cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
 cp gatehouse/config.txt build/esp/gatehouse/config.txt
-cp kernel/kernelcache.release.vma2.kc build/esp/gatehouse/kernel
-python3 tools/patch_kernel.py mrs
-# Gatehouse appends the single kext in \gatehouse to the kernel collection.
-# The collection's Mach-O header has room for exactly one LC_FILESET_ENTRY
-# (Gatehouse src/kext.c: ~136 bytes of load-command slack), so there is one
-# injected kext: HackintARMFixup, which carries the SEP/XART software-seed
-# fixup (formerly the standalone TrestleSEP probe) plus the general fixups.
+cp "$KERNEL_KC" build/esp/gatehouse/kernel
+PRISTINE="$KERNEL_KC" STAGED=build/esp/gatehouse/kernel \
+	python3 tools/patch_kernel.py mrs
+# Gatehouse injects kexts from \gatehouse into an in-memory auxiliary kernel
+# collection.  Build the general fixup kext for this kernel collection and
+# stage it; it samples its kernel symbols from $KC, so it is not tied to an
+# old macOS build.
 kex=kexts/HackintARMFixup.kext
 if [ ! -s "$kex" ]; then
 	other=$(ls kexts/*.kext 2>/dev/null | head -1)
@@ -89,6 +91,8 @@ fi
 [ -s "$kex" ] && cp "$kex" build/esp/gatehouse/
 if [ -s "$WORK/trustcache.done" ]; then
 	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
+elif [ -s "$WORK/trustcache.release.vma2" ]; then
+	cp "$WORK/trustcache.release.vma2" build/esp/gatehouse/trustcache
 elif [ -s build/trustcache.release.vma2 ]; then
 	echo "assemble: $WORK/trustcache.done missing; using build/trustcache.release.vma2" >&2
 	cp build/trustcache.release.vma2 build/esp/gatehouse/trustcache

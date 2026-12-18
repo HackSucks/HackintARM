@@ -5,8 +5,9 @@ onto real AArch64 hardware. It records the decisions we settled on, the
 hardware floor they imply, what a board has to supply, and the one deliberately
 deferred technique.
 
-Target: stock macOS 27 "Golden Gate" VMApple XNU, booted at EL1 by
-Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual GPU.
+Target: stock macOS 27.x VMApple XNU (27.0 known-good; 27.3 bring-up in progress), booted at
+EL1 by Gatehouse/Trestle at EL2, with Lantern (reims-vgpu) as the paravirtual
+GPU.
 
 The core architecture is complete and QEMU-validated: PAC/code-signing,
 GICv2/v3, stage 2, the virtual PCIe root complex and virtio-blk. What remains

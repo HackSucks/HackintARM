@@ -17,8 +17,8 @@ Preboot volume, and folds the iSC container into the GPT.
 The selected machine builds Gatehouse, its generated front-end constants and the
 ESP for that one board (`MACHINE=<id>`, machines/<id>/machine.toml): no binary
 carries every machine. The QEMU machine is the bootable target today; pi5 and
-rk3588 have machine descriptions and service configs, and their boot path
-(Gatehouse's GICv2 vGIC, a board front-end) is still ahead.
+rk3588 have machine descriptions and service configs, and their board boot
+front-end and physical storage backends are still ahead.
 
 [option machine]
 type = choice
