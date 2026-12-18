@@ -5,14 +5,14 @@ different point, so a promotion is always a fast-forward and `main` is always
 an ancestor of `testing`, which is always an ancestor of `experimental`.
 
 ```
-feature branch ──PR──▶ experimental ──compile──▶ testing ──works──▶ main
+feature branch ──PR──▶ experimental ──compile──▶ testing ──works──▶ main ──CI──▶ pre-release
 ```
 
 | Branch | What lands there | Gate |
 |---|---|---|
 | `experimental` | pull requests, merged during a merge window | `ci/build.sh` |
 | `testing` | promotions from `experimental` | `ci/build.sh` + `ci/test.sh` |
-| `main` | promotions from `testing` | the same, plus the optional boot gate |
+| `main` | promotions from `testing` | the same, plus the optional boot gate; publishes a pre-release |
 
 You never push to `testing` or `main` by hand: CI fast-forwards them.
 
@@ -78,6 +78,22 @@ ci/promote.sh testing main
 a commit the source does not, the promotion fails loudly.  Rebase or merge the
 target back into the source and push that first; never force-push the ladder.
 
+## Pre-releases
+
+Every successful CI run that reaches `main` publishes a GitHub **pre-release**
+for that commit.  This happens after the `testing` → `main` promotion, and also
+on a direct `main` push.  The `Publish pre-release` job:
+
+1. downloads the `gatehouse-trestle-reims` and `hackintarm-service` artifacts
+   uploaded by the `Compile` and `Test` jobs;
+2. writes `SHA256SUMS`;
+3. calls `ci/release.sh`, which tags the commit `pre-<first-12-sha>` and runs
+   `gh release create --prerelease --generate-notes`.
+
+The release notes are GitHub's generated changelog for the commits since the
+previous release.  The release is idempotent: re-running the same commit keeps
+the existing pre-release rather than publishing a duplicate.
+
 ## Repository settings
 
 The workflows assume these settings (a maintainer sets them once, in
@@ -87,6 +103,9 @@ The workflows assume these settings (a maintainer sets them once, in
 - Branch protection on `testing` and `main` allows the Actions token to push
   (or lists the promotion bot as a bypass actor) and requires the `Compile`
   and `Test` checks.
+- Actions may create releases: the `Publish pre-release` job requests
+  `contents: write`; use `PROMOTE_TOKEN` if the repository's token policy
+  restricts the default `GITHUB_TOKEN`.
 - For the boot gate: a self-hosted runner labelled `lantern` with a prepared
   `build/esp.img`, QEMU, EDK2 and the guest root image; repository variables
   `LANTERN_BOOT=true`, `LANTERN_ROOTIMG=<image>`, and optionally

@@ -11,6 +11,7 @@ the same way locally and in GitHub Actions; the workflows in
 | `test.sh` | works: service kernel + initramfs build and on-disk size gates | before `main` |
 | `boot-check.sh` | boots a headless QEMU and checks the display path | optional self-hosted job |
 | `promote.sh` | fast-forwards one branch to another | the promotion jobs |
+| `release.sh` | publishes CI artifacts as a GitHub pre-release with generated notes | `Publish pre-release` job |
 | `merge-window.sh` | marks a merge window open or closed | `.github/workflows/merge-window.yml` |
 | `check-sizes.py` | the on-disk budgets in `machines/<target>/budget.json` | `make -C service check-sizes` |
 
@@ -31,3 +32,22 @@ image.  On a machine that has one and a prepared `build/esp.img`:
 ```sh
 ROOTIMG=/path/to/root.qcow2 ROOTFMT=qcow2 ci/boot-check.sh
 ```
+
+## Release artifacts
+
+The `Compile` and `Test` jobs upload everything the build produces as
+workflow artifacts:
+
+- Gatehouse: `BOOTAA64.EFI`
+- Trestle: `libtrestle.a`, `libtrestle-coff.a`, `trestle.adt`,
+  `gh-template.adt`
+- Lantern service build: `libreims_vgpu_c.a`, `reims_vgpu.h`
+- Service: bootable `qemu-virt` kernel, initramfs and `service.img`, plus the
+  size-gated shipping initramfs and `service.img`
+
+When a successful CI run reaches `main` (including the automatic
+`testing` → `main` promotion), the `Publish pre-release` job downloads those
+artifacts, writes `SHA256SUMS`, and calls `ci/release.sh`.  That creates a
+GitHub pre-release tagged `pre-<first-12-chars-of-sha>` with GitHub-generated
+notes from the commits since the previous release.  Re-running the same commit
+keeps the existing release instead of creating a duplicate.

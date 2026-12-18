@@ -265,10 +265,10 @@ path and needs no new kext beyond the normal xHCI/HID stack.
 ### SEP / keystore
 
 `TrestleSEP` forces AppleKeyStore's software-seed path by seeding two cached
-bytes in the target collection. The current state and the remaining user-keybag
-work are in [`kexts/README.md`](../kexts/README.md). The kext cannot invent a
-user passcode; the keybag has to be created and persisted through the software
-path.
+bytes in the target collection. The implementation notes and user-keybag
+limitations are in [`kexts/README.md`](../kexts/README.md). The kext cannot
+invent a user passcode; the keybag has to be created and persisted through the
+software path.
 
 ### Fixups
 

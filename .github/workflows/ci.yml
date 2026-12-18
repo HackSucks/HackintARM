@@ -2,11 +2,13 @@
 #
 # The branch ladder (docs/branches.md):
 #
-#   pull request ──▶ experimental ──compile──▶ testing ──works──▶ main
+#   pull request ──▶ experimental ──compile──▶ testing ──works──▶ main ──▶ pre-release
 #
 # A push to `experimental` that compiles is fast-forwarded to `testing`; a
 # push to `testing` that also passes the works gate is fast-forwarded to
-# `main`.  Promotion is done with the job's own token, so it deliberately
+# `main`, and the same run publishes a pre-release with the built artifacts
+# and GitHub-generated notes.  Promotion is done with the job's own token, so
+# it deliberately
 # re-dispatches CI on the target branch (a push made with GITHUB_TOKEN does
 # not start a run by itself).  Set a `PROMOTE_TOKEN` secret with `repo` scope
 # if you would rather the push started the run directly.
@@ -74,6 +76,22 @@ jobs:
       - name: Compile gate
         run: ci/build.sh
 
+      - name: Stage release artifacts
+        run: |
+          mkdir -p build/release
+          cp gatehouse/BOOTAA64.EFI build/release/
+          cp trestle/libtrestle.a trestle/libtrestle-coff.a build/release/
+          cp trestle/build/trestle.adt trestle/build/gh-template.adt build/release/
+          cp build/service/reims-aarch64/lib/libreims_vgpu_c.a build/release/
+          cp build/service/reims-aarch64/include/reims_vgpu.h build/release/
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gatehouse-trestle-reims
+          path: build/release/*
+          if-no-files-found: error
+
   test:
     name: Test
     needs: compile
@@ -125,6 +143,29 @@ jobs:
 
       - name: Works gate
         run: ci/test.sh
+
+      - name: Stage release artifacts
+        run: |
+          mkdir -p build/release
+          cp build/service/out/qemu-virt/service.img \
+            build/release/service-qemu-virt.img
+          cp build/service/out/qemu-virt/initramfs.cpio.gz \
+            build/release/service-qemu-virt-initramfs.cpio.gz
+          kernel=$(find build/service/linux-* \
+            -path '*/arch/arm64/boot/Image' -print -quit)
+          test -n "$kernel"
+          cp "$kernel" build/release/service-qemu-virt-kernel.Image
+          cp build/service/out/qemu-virt-ship/service.img \
+            build/release/service-qemu-virt-ship.img
+          cp build/service/out/qemu-virt-ship/initramfs.cpio.gz \
+            build/release/service-qemu-virt-ship-initramfs.cpio.gz
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hackintarm-service
+          path: build/release/*
+          if-no-files-found: error
 
   boot:
     name: Boot (self-hosted)
@@ -196,3 +237,41 @@ jobs:
 
       - name: Fast-forward main
         run: ci/promote.sh testing main
+
+  release:
+    name: Publish pre-release
+    needs: [compile, test, boot, promote-main]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.compile.result == 'success' &&
+      needs.test.result == 'success' &&
+      (needs.boot.result == 'success' || needs.boot.result == 'skipped') &&
+      (
+        github.ref == 'refs/heads/main' ||
+        (github.ref == 'refs/heads/testing' &&
+         needs.promote-main.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: pre-release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: build/release-assets
+          merge-multiple: true
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: ci/release.sh build/release-assets

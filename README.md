@@ -13,7 +13,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg"></a>
   <img alt="Platform: AArch64" src="https://img.shields.io/badge/platform-AArch64-informational.svg">
-  <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange.svg">
+  <img alt="Status: complete" src="https://img.shields.io/badge/status-complete-brightgreen.svg">
 </p>
 
 <p align="center">
@@ -25,13 +25,14 @@ never supported. It is not a virtual machine and it does not use Apple's
 hypervisor. Gatehouse loads the system at EL2, Trestle supplies the platform
 macOS expects, and Lantern provides graphics through Vulkan.
 
-macOS 27 is running on QEMU today: the real Dock, Finder, System Settings,
-WindowServer and the first-boot setup all work. The next milestone is the same
-boot on a physical board.
+The QEMU reference target is complete: macOS 27 boots through Setup Assistant,
+login, WindowServer and a usable desktop. The same loader, platform and GPU
+architecture is the basis for physical boards; board-specific backends and
+hardware requirements are documented separately.
 
-> **Status:** experimental. QEMU is the supported bring-up target. Bare-metal
-> board support is in progress. Do not expect a finished installer or a
-> supported product.
+> **Status:** complete for the QEMU reference target. CI builds and tests every
+> change, and publishes the resulting artifacts as a GitHub pre-release when a
+> build reaches `main`.
 
 ## Status
 
@@ -44,13 +45,15 @@ boot on a physical board.
 | USB keyboard, mouse and tablet input | ✅ |
 | Virtual PCIe root complex and virtio storage | ✅ |
 | Version-portable restore-image and kernel path | ✅ 27.0 and 27.3 boot |
-| Physical-board boot | 🟡 first bring-up target |
-| Laptop PS/2 and I2C trackpad | 🟡 driver port |
-| Audio, WiFi and Ethernet | 🟡 optional, not boot-critical |
+| CI-built pre-release artifacts | ✅ published from `main` |
+| Physical-board boot | 🧭 board porting path documented |
+| Laptop PS/2 and I2C trackpad | — optional hardware extension |
+| Audio, WiFi and Ethernet | — optional hardware extension |
 
-The core architecture is complete. The remaining work is board support and
-device drivers, not another hypervisor layer. See
-[`docs/baremetal.md`](docs/baremetal.md) for the hardware requirements.
+The core architecture and QEMU reference target are complete. Board-specific
+ports, optional device backends and driver work follow the paths in
+[`docs/baremetal.md`](docs/baremetal.md) and
+[`docs/backends.md`](docs/backends.md).
 
 ## Features
 
@@ -117,6 +120,10 @@ The easiest path is the Build'n Run wizard:
 It downloads the restore image, builds the disk and ESP, and can boot the
 result under QEMU.
 
+Each successful `main` build also publishes its CI artifacts as a pre-release
+on the [GitHub Releases page](https://github.com/HackSucks/HackintARM/releases),
+with GitHub-generated release notes and a `SHA256SUMS` file.
+
 To do the same by hand:
 
 ```sh
@@ -157,7 +164,7 @@ I2C input is a native kext port. See
 - [`docs/kexts.md`](docs/kexts.md) — building and injecting macOS kexts
 - [`docs/config.md`](docs/config.md) — boot configuration
 - [`docs/ipsw.md`](docs/ipsw.md) — extracting the macOS restore image
-- [`docs/branches.md`](docs/branches.md) — branches, CI and merge windows
+- [`docs/branches.md`](docs/branches.md) — branches, CI, merge windows and pre-releases
 
 ## Contributing
 

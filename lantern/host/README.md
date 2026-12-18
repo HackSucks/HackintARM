@@ -1,36 +1,40 @@
-# Lantern host probe
+# Lantern host transport
 
-`lantern-probe` checks that the pinned reims-vgpu C API can create both the
-GPU and IOSurface devices over a file-backed RAM range. It prints their initial
-register values and releases them cleanly. It does **not** connect to QEMU or
-implement the EL2 transport; that remains the next integration step.
+`lantern/host/consumer.c` is the optional host-process transport (`HOST=1` in
+`boot_lantern.sh`). It maps the guest's file-backed RAM, forwards the two
+Lantern MMIO windows into reims-vgpu, and presents the resulting display. The
+default boot path is the co-located Linux service (`HOST=0`); both transports
+share the same guest contract and reims-vgpu core.
 
-The prototype in `/tmp/opencode` includes the exact pinned reims-vgpu source
-tree at `1fe0acb68b287db36f1e6c7b9f45383940b8a76f` and a successful Cargo build
-log. Build the distributable C library from that checkout:
+`lantern-probe` is a smaller smoke test for the pinned reims-vgpu C API. It
+creates the GPU and IOSurface devices over a file-backed RAM range, prints their
+initial register values, and releases them cleanly. It does not connect to
+QEMU.
 
-```sh
-cd /tmp/opencode/reims-vgpu
-cargo xtask dist --platform vulkan --out /tmp/opencode/reims-dist
-```
-
-Then build and run this probe:
+Build the host reims-vgpu library from the vendored fork:
 
 ```sh
-cd /mnt/newvol/hackintarm/lantern/host
-PKG_CONFIG_PATH=/tmp/opencode/reims-dist/lib/pkgconfig make
-LD_LIBRARY_PATH=/tmp/opencode/reims-dist/lib ./lantern-probe
+cd third_party/reims-vgpu
+cargo xtask dist --platform vulkan --out ../../build/reims-dist-2
 ```
 
-By default it creates and removes a 64 MiB temporary RAM file. To use an
+Then build the host transport and probe:
+
+```sh
+make -C lantern/host \
+  PKG_CONFIG_PATH="$PWD/build/reims-dist-2/lib/pkgconfig"
+LD_LIBRARY_PATH="$PWD/build/reims-dist-2/lib" \
+  ./lantern/host/lantern-probe
+```
+
+By default the probe creates and removes a 64 MiB temporary RAM file. To use an
 existing file-backed guest RAM image, pass its path and mapped size:
 
 ```sh
-LD_LIBRARY_PATH=/tmp/opencode/reims-dist/lib \
-  ./lantern-probe --ram-file /path/to/guest-ram --ram-size 8589934592
+LD_LIBRARY_PATH="$PWD/build/reims-dist-2/lib" \
+  ./lantern/host/lantern-probe \
+  --ram-file /path/to/guest-ram --ram-size 8589934592
 ```
 
-The probe maps the file `MAP_SHARED` and passes both the host mapping and file
-descriptor to reims-vgpu. The caller must ensure the file represents the same
-physical range and offset as the guest's RAM. It does not initialize or clear
-an existing file.
+The caller must ensure the file represents the same physical range and offset as
+the guest's RAM. The probe does not initialize or clear an existing file.

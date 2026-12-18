@@ -13,9 +13,10 @@ it is known, how Lantern fits QEMU `virt` and Trestle, and the bring-up phases.
 
 ---
 
-## Status (2026-11)
+## Status
 
-The path below is implemented and exercised on QEMU `virt`:
+The QEMU reference target is complete. The path below is implemented and
+exercised on QEMU `virt`:
 
 - Gatehouse runs Trestle at EL2 and leaves stage-2 holes at the two windows
   (`0x0b000000`, `0x0b010000`); every guest access traps.
@@ -30,8 +31,8 @@ The path below is implemented and exercised on QEMU `virt`:
   display links, and the guest presents frames. With `-smp 2` both CPUs run
   XNU; Gatehouse owns PSCI CPU bring-up because the platform's conduit is SMC
   and SMC at EL2 is UNDEFINED (see [`bringup.md`](bringup.md)).
-- The OOBE's "hello" screen draws; the frontier is now the key store (AKS).
-  See [`bringup.md`](bringup.md).
+- Setup Assistant, login and the desktop render; the key-store and SEP details
+  are in [`bringup.md`](bringup.md).
 
 The phase text in section 8 is the original plan and is kept for the record;
 where it says the FIFO has no consumer, that is no longer true.
@@ -142,14 +143,14 @@ what keeps the bare-metal port bounded.
 
 ### Where the code lives
 
-| Piece | Path (planned) | Notes |
+| Piece | Path | Notes |
 |---|---|---|
 | Vendored reims-vgpu | `third_party/reims-vgpu/` | git submodule, pinned |
-| Front-end core | `lantern/src/` | machine-independent device logic, C/Rust |
-| QEMU device | `lantern/qemu/` | based on reims-vgpu's `apple-gfx-mmio` |
-| Trestle device model | `trestle/src/lantern.c` | implements `trestle_device` |
+| Host transport / probe | `lantern/host/consumer.c`, `lantern/host/probe.c` | QEMU host path (`HOST=1`) and API smoke test |
+| Guest-facing EL2 side | `gatehouse/src/lantern.c`, `gatehouse/src/stage2.c` | windows, traps, IRQ injection |
+| Service-side transport | `service/init.c`, `lantern/build-reims-aarch64.sh` | co-located Linux service (`HOST=0`) |
 | Machine descriptions | `gatehouse/dt/build_adt.py`, `trestle/src/machines.c` | addresses and IRQs |
-| Build glue | `lantern/Makefile`, top-level docs | static library + pkg-config |
+| Build glue | `lantern/build-reims-aarch64.sh`, `lantern/host/Makefile` | service and host libraries |
 
 The PVG consumer is independent of its transport. `lantern_host_consume()` takes
 a guest-memory map and a mailbox supplied by a platform adapter. The QEMU bring-up
@@ -566,9 +567,9 @@ The design keeps this contained:
   the same object model the Metal/Vulkan backends do (devices, queues, buffers,
   textures, pipelines, encoders), but over the target GPU's command stream.
 
-This is a real project, not a configuration switch. It is deliberately deferred
-until the protocol works on QEMU: by then the front-end and ADT contract are
-fixed, and the remaining work is the runtime shim and the GPU backend.
+This is a real project, not a configuration switch. It sits below the completed
+QEMU target: the front-end and ADT contract are fixed, and a freestanding port
+needs the runtime shim and the GPU backend.
 
 If a `no_std` build proves impractical, the fallback is a small privileged
 service (a second domain or a host partition) that owns the GPU and exposes the
@@ -604,17 +605,11 @@ the device trace. No fault, no panic. The trace line format is
 **Done when:** the guest's interrupt handler reads `0x1018`, `0x1014` and
 `0x102c`, and the host sees FIFO doorbells.
 
-**Status (boot 4 and attached-disk boot, 2026-11-04).** The trap path, the
-register file and interrupt delivery are proven. With the assembled
-`combined2.qcow2` root disk attached, XNU reaches `Early boot complete` without
-a kernel panic; the paravirtual GPU and IOSurface drivers start. Pending SPI
-`0x31` on `FIFO_ENABLE` makes the guest run `setupInterruptsEarly`'s block and
-read `0x1018`, `0x1014` and `0x102c`. `writeFifo` then writes FIFO_WRITTEN and
-polls FIFO_READ, which stays at zero while the stub has no consumer. The
-remaining Phase 1 work is making the interrupt source real (host flag in
-shared RAM, not a one-shot probe) and servicing the root FIFO so FIFO_READ
-moves. The guest proceeds into launchd, but `loginwindow` still crash-loops
-until command processing and display support work.
+**Status: complete.** The trap path, register file, interrupt delivery and
+root-FIFO consumer are proven. XNU reaches `Early boot complete` without a
+kernel panic; the paravirtual GPU and IOSurface drivers start, the display
+links, WindowServer presents frames, and the guest reaches the desktop. The
+phase descriptions below are the original plan, retained for the record.
 
 ### Phase 2 — FIFOs and memory
 

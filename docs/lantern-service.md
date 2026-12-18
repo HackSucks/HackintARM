@@ -127,10 +127,10 @@ path.
 `ci/check-sizes.py` enforces the on-disk gates today; the runtime gates are
 checked by the boot harness using the service's counter page.
 
-## Deferred
+## Board-specific extensions
 
 - **big.LITTLE (2×6 or 2×4):** the doorbell model already lets Trestle place
   the vCPU on a big core; measure p99 under migration before adding a
   capacity-aware policy.
-- **PAuth:** exercised later, after the service is stable; it does not change
-  the service's shape.
+- **PAuth:** exercised on targets that use native pointer authentication; it
+  does not change the service's shape.

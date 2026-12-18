@@ -54,7 +54,8 @@ with `machines/$TARGET/kernel.fragment`.
       guest's GPU device up and presents to its KMS scanout while XNU keeps
       every core (lent at a doorbell, an idle WFI or the `Stevedore` kext's
       `GH_SVC_HVC`).
-- [ ] the per-target Vulkan ICD (pi5 V3DV, rk3588 PanVK)
+- The per-target Vulkan ICD (Pi 5 V3DV, RK3588 PanVK) is board-specific and
+  outside the QEMU reference target.
 - [x] the service counter page: `struct service_counters` (service/counters.h),
       updated once per interval and printed as a `service-counters {...}` line
       when booted with `service_counters=1`, so the runtime gates can be read

@@ -2,17 +2,17 @@
 
 This is the design and porting guide for taking HackintARM off QEMU `virt` and
 onto real AArch64 hardware. It records the decisions we settled on, the
-hardware floor they imply, what a board has to supply, and the one deliberately
-deferred technique.
+hardware floor they imply, what a board has to supply, and the one intentionally
+excluded technique.
 
 Target: stock macOS 27.x VMApple XNU (27.0 and 27.3 tested; 27.3 is the
 newest), booted at EL1 by Gatehouse/Trestle at EL2, with Lantern (reims-vgpu)
 as the paravirtual GPU.
 
-The core architecture is complete and QEMU-validated: PAC/code-signing,
-GICv2/v3, stage 2, the virtual PCIe root complex and virtio-blk. What remains
-for bare metal is board bring-up, physical device backends and macOS-side
-kexts — not another hypervisor layer.
+The core architecture and QEMU reference target are complete and
+QEMU-validated: PAC/code-signing, GICv2/v3, stage 2, the virtual PCIe root
+complex and virtio-blk. A board port adds board bring-up, physical device
+backends and macOS-side kexts — not another hypervisor layer.
 
 ---
 
@@ -216,7 +216,7 @@ no-ops, so `pac_compat_rewrite()` turns them into NOPs when
 `ID_AA64ISAR1.SB[39:36]` is zero.  This was the other instruction that killed
 userland on a Cortex-A76-class model, alongside SHA3.
 
-### Not yet handled
+### Compatibility scope
 
 - **SM3/SM4** are absent from Cortex-A76-class cores too, but macOS does not
   use them in practice; no emulation is planned.  An `LDRA` form that reaches
@@ -244,9 +244,10 @@ style), which is feasible but a large hypervisor feature:
 Cost is per page-table update and per TLB op, not per memory access. It only
 buys 4K-only cores (A73/A53 class).
 
-**Verdict: deferred to the very end of the project.** Prerequisite: working on
-QEMU *and* at least two pieces of real hardware. Until then, require 16K
-hardware and treat the tablet as out of scope for XNU.
+**Verdict: outside the supported hardware floor.** Shadow page tables are a
+large standalone feature, not part of the completed QEMU reference target or
+the standard board port. Require 16K hardware for XNU and treat 4K-only tablets
+such as the Kirin 710A as service-only devices.
 
 ## Decision 3 — GPU: a tiny Linux service, not LDCL
 
@@ -334,11 +335,14 @@ CI builds the fragment, checks the size budgets, boots the result, and runs the
 idle and 60 fps measurements. Any hard-gate miss fails the target, even if the
 image boots.
 
-big.LITTLE (2×6 or 2×4) and PAuth are deliberately later: the doorbell model
-already lets Trestle place the service vCPU on a big core, and we will measure
-p99 under migration before adding any capacity-aware policy.
+big.LITTLE (2×6 or 2×4) and PAuth are board-specific extensions: the doorbell
+model already lets Trestle place the service vCPU on a big core, and p99 should
+be measured under migration before adding any capacity-aware policy.
 
-## Milestones
+## Board porting sequence
+
+The QEMU reference target is complete. A physical-board port follows this
+sequence:
 
 1. ~~Finish QEMU bring-up: GICv2/v3, PAC, EL0 handling, input and the display
    path.~~ Done.
@@ -352,7 +356,7 @@ p99 under migration before adding any capacity-aware policy.
 5. GPU: tiny Linux guest + doorbell scheduling + KMS presentation on the
    board's panel; land the per-target size and runtime budget gates.
 6. Audio, WiFi and Ethernet as native kexts or service-backed devices.
-7. (Last) Shadow page tables for 4K-only cores.
+7. Optional: shadow page tables for 4K-only cores.
 
 ## References
 

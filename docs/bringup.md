@@ -1,8 +1,8 @@
-# Bring-up status
+# Boot and bring-up record
 
-This is the current state of the boot, the evidence behind it, and the walls
-ahead. The top-level [`README.md`](../README.md) is the summary; this file is
-the working record.
+This is the reference boot record for the QEMU target: what is proven, what
+changed, and the diagnostics behind it. The top-level [`README.md`](../README.md)
+is the summary; this file is the working record.
 
 Target: the retail macOS 27.x VMApple kernel collection (27.0 and 27.3 tested;
 27.3 is the newest), booted by Gatehouse on QEMU `virt` on an x86-64 Linux host
@@ -76,12 +76,12 @@ SMC at EL2 is UNDEFINED; see "SMP" below.
 **Userspace boots.** `launchd` reaches "Early boot complete. Continuing system
 boot", exits bootstrap mode, and spawns the full daemon set.
 
-**The kernel collection needs only one small patch.** Six reads of Apple
+**The staged kernel needs one binary patch.** Six reads of Apple
 implementation-defined system registers (`mrs …, s3_6_c15_c0_0` and friends,
 in the AMX/impl-state save path the GPU driver reaches) trap under QEMU's
 `-cpu max` and panic. The staged copy replaces those six reads with `mov xN,
-xzr`. Nothing else in the kernel is patched for the cryptex-less image. The
-patch is applied by `tools/patch_kernel.py` to
+xzr`. Gatehouse then applies its version-independent in-memory fixups; the
+binary patch is applied by `tools/patch_kernel.py` to
 `build/esp/gatehouse/kernel`; `kernel/` stays pristine.
 
 ---
@@ -170,12 +170,12 @@ exception at EL2.
 
 ---
 
-## The remaining wall: SEP activation, not login
+## SEP activation and the desktop
 
-The black-frame stage below is history: with the AES/XART accelerator emulated
-in Trestle and the host display attached, the guest presents frames, the host
-window encodes them 1:1, Setup Assistant completes all the way through account
-creation, and **the `nvme` login now reaches a usable desktop**.
+With the AES/XART accelerator emulated in Trestle and the host display
+attached, the guest presents frames, the host window encodes them 1:1, Setup
+Assistant completes all the way through account creation, and **the `nvme`
+login reaches a usable desktop**.
 
 ### Desktop reached (2026-12-04)
 
@@ -200,7 +200,9 @@ as `/mnt/windows2/combined_oobe_done.img`.
 
 `AppleKeyStore` (`AppleVPKeyStore`) initializes — `safe xART is supported`,
 `oik initialized` — once Trestle answers `SecureRoot`/DPA and completes the AES
-command FIFO. The remaining failures are per-client:
+command FIFO. The per-client `kIOReturnNotFound`/`NotPermitted` results below
+are useful when diagnosing SEP-gated services; they do not block login or the
+desktop:
 
 ### The Finder home-folder alert: one missing firmlink target
 
@@ -372,9 +374,13 @@ a fabricated identity (genuine Apple-silicon VMs also cannot use iCloud/iMessage
   `build/run/serial-relogin2.log` has a single benign dyld shared-region unnest
   line and zero `pkd` crashes.
 
-The black-frame diagnosis that follows is kept for the record.
+The black-frame investigation below is retained as historical diagnostics;
+the display, OOBE and login issues it describes are resolved by the fixes
+above.
 
-### What has been tried
+### Historical investigation: black-frame diagnosis
+
+#### What has been tried
 
 - **Safe mode (`-x`).** `WindowServer[158]` and `loginwindow[147]` start, but
   the presents are again three and black (`guest=3`). The paravirtual GPU still
@@ -393,7 +399,7 @@ misrouted *GPUs* (NVIDIA RTX with no Metal driver, Intel UHD sending video to a
 dead port). Ours is not that: the paravirtual display links, sets 1920x1080 and
 completes three presents, so the cause is different.
 
-### First boot and the console session
+#### First boot and the console session
 
 The guest's own unified log (read host-side from the Data volume's
 `Persist/*.tracev3` + `uuidtext`) shows the system in a first-boot
@@ -417,7 +423,7 @@ intermittently hang (`spindump` reaches "processing symbols..." and stalls),
 and while a raw kcdata stackshot `.buf` is written, there is no in-tree
 host-side parser for it.
 
-### What `loginwindow` is actually waiting on (stackshot)
+#### What `loginwindow` was waiting on (stackshot)
 
 A kcdata stackshot (`spindump -noTarget -noIPC`, parsed host-side by
 `tools/parse_stackshot.py`) shows `loginwindow` is **not idle**. Its main
@@ -440,7 +446,7 @@ BTM on demand (57 s after the capture in that boot), and BTM then logs
 So `loginwindow` blocks in LaunchServices/BTM before it creates any window;
 that is why no setup/login UI ever appears.
 
-### The deadlock that stops the UI
+#### The deadlock that stopped the UI
 
 A later stackshot (captured after BTM was up, with the full symbolized
 `spindump`) shows the real chain — every thread blocked for 400+ seconds:
@@ -466,7 +472,7 @@ key store, so it never services `com.apple.PowerManagement.control`;
 never returns and no session/UI is created.  (The earlier BTM wait was a
 separate, transient query.)
 
-### The next diagnosis
+#### Historical next steps (resolved)
 
 1. Rebuild with `mkcombined -data-inject` to install `/var/db/.AppleSetupDone`
    (and a small startup script), then see whether a login window renders. If it
@@ -478,7 +484,7 @@ separate, transient query.)
 3. Click into the window (it captures pointer/key input) and see whether a click
    causes another present.
 
-### How to see inside the guest
+#### How to see inside the guest
 
 Gatehouse patches AMFI's core-dump policy to allow dumps, but launchd sets
 `RLIMIT_CORE=0`, so no core is written; editing `com.apple.WindowServer.plist`
@@ -499,9 +505,10 @@ The kernel stackshot above was taken that way (`spindump -noTarget -noIPC`).
 QEMU/TCG on Linux with the same reims-vgpu core, but through the **real Apple
 firmware chain** (`AVPBooter → iBoot → XNU`, QEMU's `apple-vm` machine) and on
 **macOS 13 Ventura**. reims-vgpu itself has been exercised under TCG with
-macOS 14/15/26. macOS 27 under TCG on x86-64 is new ground; the pipeline below
-the WindowServer is proven, so the remaining work is a macOS-27 userspace
-question, not a device-model one.
+macOS 14/15/26. macOS 27 under TCG on x86-64 was new ground; the pipeline below
+the WindowServer is proven and the QEMU reference target now reaches the
+desktop. Board-specific porting is covered in
+[`baremetal.md`](baremetal.md).
 
 ---
 
