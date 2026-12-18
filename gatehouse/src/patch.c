@@ -23,6 +23,7 @@
 #define ARM64_PACIBSP	0xd503237fu	/* sign LR with the B key and SP */
 #define ARM64_RETAB	0xd65f0fffu	/* authenticate LR (B key, SP) and return */
 #define ARM64_MOV_W0_0	0x52800000u	/* "mov w0, #0" */
+#define ARM64_MOV_W15_0	0x2a1f03efu	/* "mov w15, wzr" */
 #define PAGE_MASK	(~(u64)0xfff)	/* 4 KiB page base (~int would truncate) */
 
 static u32 rd32(const u8 *p)
@@ -1942,6 +1943,126 @@ static int patch_armgicv2(u8 *img, u64 span)
 }
 #endif /* GH_GIC_VERSION == 2 */
 
+/*
+ * Do not let code-signing page validation reject text that this boot
+ * rewrites.
+ *
+ * Rewriting is done in memory, on the resident page, because that is the only
+ * place the instructions exist when they are first executed.  XNU, however,
+ * hashes the resident page: `load_machfile` validates the initial pages of
+ * every exec through `cs_validate_range`, and a page that comes back in later
+ * goes through `cs_validate_page`.  A page whose PAC instructions we replaced
+ * no longer matches its CodeDirectory, so:
+ *
+ *   CODE SIGNING: cs_validate_page: mobj 0 off 0x120000: actual [..] != [..]
+ *   CODE SIGNING: dyld[2]: invalid initial page ... tainted:1
+ *   posix_spawn(): 85: Bad executable (or shared library)
+ *
+ * The development-kernel exemptions for exactly this (`cs_integrity_skip`,
+ * `amfi_get_out_of_my_way`, ...) are compiled out of a release kernel, so the
+ * two decisions have to be answered here:
+ *
+ *  - the exec-time "invalid initial page" branch, whose failure path is
+ *
+ *	cs_process_global_enforcement() || (csflags & (CS_HARD|CS_KILL|...))
+ *	mov	w8, #4			; LOAD_FAILURE
+ *	csel	w15, wzr, w8, eq	; ret = failure ? 4 : 0
+ *	and	w8, w9, #0xfffffffe	; result->csflags &= ~CS_VALID
+ *	str	w8, [x11, #72]
+ *
+ *    rewritten to keep `ret = 0` and CS_VALID set;
+ *
+ *  - `cs_invalid_page()`, which a tainted page reaches on every fault, made
+ *    to answer "not invalid" so the page is mapped and the process is not
+ *    killed (or de-validated).
+ *
+ * This is the documented trust model for patched text: the in-memory copy is
+ * trusted because we are the ones who changed it.  It is applied only when
+ * this boot rewrites guest text -- on hardware that can execute the PAC
+ * instructions natively nothing is patched and code signing stays enforced.
+ */
+static int patch_cs_accept_patched_text(u8 *img, u64 span, const gh_macho *m)
+{
+	static const char invalid[] =
+	    "CODE SIGNING: cs_invalid_page(0x%llx): p=%d[%s]\n";
+	static const char initial[] =
+	    "CODE SIGNING: %s[%d]: invalid initial page at offset %lld "
+	    "validated:%d tainted:%d csflags:0x%x\n";
+	/*
+	 *	cs_process_global_enforcement() || (csflags & 0x1300)
+	 *	mov	w10, #0x1300		; CS_HARD|CS_KILL|CS_ENFORCEMENT
+	 *	and	w10, w9, w10
+	 *	orr	w8, w8, w10
+	 *	cmp	w8, #0
+	 *	mov	w8, #4			; LOAD_FAILURE
+	 *	csel	w15, wzr, w8, eq
+	 *	and	w8, w9, #0xfffffffe	; &= ~CS_VALID
+	 *	str	w8, [x11, #72]
+	 */
+	static const u32 refuse[] = {
+		0x5282600au,	/* mov	w10, #0x1300 */
+		0x0a0a012au,	/* and	w10, w9, w10 */
+		0x2a0a0108u,	/* orr	w8, w8, w10 */
+		0x7100011fu,	/* cmp	w8, #0 */
+		0x52800088u,	/* mov	w8, #4 */
+		0x1a8803efu,	/* csel	w15, wzr, w8, eq */
+	};
+	u64 delta = kc_link_delta(m);
+	u64 str, ref, fn, at, p;
+	int applied = 0;
+
+	if (delta == (u64)-1) {
+		return 0;
+	}
+
+	/* Fault-time: a tainted page must be mapped, not rejected. */
+	str = find_cstring(img, span, invalid);
+	if (str == (u64)-1) {
+		gh_uart_puts("cs pages: cs_invalid_page message not found\n");
+	} else {
+		ref = find_adrp_add(img, span, delta, delta + str);
+		fn = (ref == (u64)-1) ? (u64)-1
+				      : find_function_entry(img, ref);
+		if (fn == (u64)-1) {
+			gh_uart_puts("cs pages: cs_invalid_page not located\n");
+		} else {
+			write_pretend_false(img, fn);
+			gh_loghex("cs pages: cs_invalid_page allows patched text: ",
+			    1);
+			applied++;
+		}
+	}
+
+	/* Exec-time: the initial-page check must not fail the load. */
+	str = find_cstring(img, span, initial);
+	if (str == (u64)-1) {
+		gh_uart_puts("cs pages: initial-page message not found\n");
+		return applied;
+	}
+	ref = find_adrp_add(img, span, delta, delta + str);
+	if (ref == (u64)-1) {
+		gh_uart_puts("cs pages: initial-page reference not found\n");
+		return applied;
+	}
+	if (ref + 16 > span ||
+	    (rd32(img + ref + 8) & 0xfc000000u) != 0x94000000u) {	/* bl */
+		gh_uart_puts("cs pages: initial-page shape unexpected\n");
+		return applied;
+	}
+	at = find_pattern(img + ref + 12, 0x40, refuse, 6);
+	if (at == (u64)-1) {
+		gh_uart_puts("cs pages: initial-page decision not found\n");
+		return applied;
+	}
+	p = ref + 12 + at;
+	wr32(img + p + 20, ARM64_MOV_W15_0);	/* ret = LOAD_SUCCESS */
+	if (rd32(img + p + 24) == 0x121f7928u) {	/* and w8, w9, #~1 */
+		wr32(img + p + 24, 0x2a0903e8u);	/* mov w8, w9 */
+	}
+	gh_loghex("cs pages: initial-page check accepts patched text: ", 1);
+	return applied + 1;
+}
+
 int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 {
 	int applied = 0;
@@ -2000,6 +2121,14 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* Display swap-path probes (diagnostic, see above). */
 	applied += patch_swap_probes(img, span);
+
+	/*
+	 * If this boot rewrites PAC instructions, code signing must accept the
+	 * pages it changes (see patch_cs_accept_patched_text).
+	 */
+	if (gh_pac_rewriting()) {
+		applied += patch_cs_accept_patched_text(img, span, m);
+	}
 
 	return applied;
 }

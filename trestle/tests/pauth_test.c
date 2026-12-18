@@ -318,6 +318,11 @@ static void test_decode(void)
         { XPACI_X20, TRESTLE_PAUTH_OP_XPACI },
         { XPACD_X21, TRESTLE_PAUTH_OP_XPACD },
         { 0xdac1005fu, TRESTLE_PAUTH_OP_PACIA }, // PACIA xzr, x2
+        { 0xdac123f0u, TRESTLE_PAUTH_OP_PACIA }, // paciza x16
+        { 0xdac127f0u, TRESTLE_PAUTH_OP_PACIB }, // pacizb x16
+        { 0xdac13bf0u, TRESTLE_PAUTH_OP_AUTDA }, // autdza x16
+        { 0xdac103f0u, TRESTLE_PAUTH_OP_PACIA }, // pacia x16, sp
+        { 0xdac12010u, TRESTLE_PAUTH_OP_NONE },  // Z bit with Rn != 31
         { PACIASP, TRESTLE_PAUTH_OP_PACIASP },
         { AUTIASP, TRESTLE_PAUTH_OP_AUTIASP },
         { XPACLRI, TRESTLE_PAUTH_OP_XPACLRI },
@@ -332,7 +337,20 @@ static void test_decode(void)
         { 0xd50323dfu, TRESTLE_PAUTH_OP_AUTIBZ },
         { 0xd50323ffu, TRESTLE_PAUTH_OP_AUTIBSP },
         { 0xd503201fu, TRESTLE_PAUTH_OP_NONE }, // NOP
-        { 0xd65f0bffu, TRESTLE_PAUTH_OP_NONE }, // RETAA (out of scope)
+        { 0xd65f0bffu, TRESTLE_PAUTH_OP_RETAA },
+        { 0xd65f0fffu, TRESTLE_PAUTH_OP_RETAB },
+        { 0xd69f0bffu, TRESTLE_PAUTH_OP_ERETAA },
+        { 0xd69f0fffu, TRESTLE_PAUTH_OP_ERETAB },
+        { 0xd71f0822u, TRESTLE_PAUTH_OP_BRAA },  // braa x1, x2
+        { 0xd71f0c64u, TRESTLE_PAUTH_OP_BRAB },  // brab x3, x4
+        { 0xd73f08a6u, TRESTLE_PAUTH_OP_BLRAA }, // blraa x5, x6
+        { 0xd73f0ce8u, TRESTLE_PAUTH_OP_BLRAB }, // blrab x7, x8
+        { 0xd61f093fu, TRESTLE_PAUTH_OP_BRAAZ }, // braaz x9
+        { 0xd61f0d5fu, TRESTLE_PAUTH_OP_BRABZ }, // brabz x10
+        { 0xd63f097fu, TRESTLE_PAUTH_OP_BLRAAZ },// blraaz x11
+        { 0xd63f0d9fu, TRESTLE_PAUTH_OP_BLRABZ },// blrabz x12
+        { 0xf82025cdu, TRESTLE_PAUTH_OP_LDRAA }, // ldraa x13, [x14, #16]
+        { 0xf8ffc60fu, TRESTLE_PAUTH_OP_LDRAB }, // ldrab x15, [x16, #-32]
     };
     u32 i;
 
@@ -565,6 +583,70 @@ static void test_key_msr_decode(void)
     }
 }
 
+static void test_rewrite(void)
+{
+    u32 out;
+    trestle_pauth_rewrite_result r;
+
+    // Register and HINT signing/authentication become NOP.
+    r = trestle_pauth_rewrite(PACIA_X1_X2, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd503201fu);
+    r = trestle_pauth_rewrite(PACIASP, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd503201fu);
+    r = trestle_pauth_rewrite(XPACI_X20, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd503201fu);
+    // paciza x16 (the Z alias form emitted by XNU)
+    r = trestle_pauth_rewrite(0xdac123f0u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd503201fu);
+
+    // Returns keep their plain form.
+    r = trestle_pauth_rewrite(0xd65f0bffu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd65f03c0u);
+    r = trestle_pauth_rewrite(0xd65f0fffu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd65f03c0u);
+    r = trestle_pauth_rewrite(0xd69f0bffu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd69f03e0u);
+
+    // Authenticated branches lose the authentication operand, not the branch.
+    // braa x1, x2 -> br x1
+    r = trestle_pauth_rewrite(0xd71f0822u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd61f0020u);
+    // brab x3, x4 -> br x3
+    r = trestle_pauth_rewrite(0xd71f0c64u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd61f0060u);
+    // blraa x5, x6 -> blr x5
+    r = trestle_pauth_rewrite(0xd73f08a6u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd63f00a0u);
+    // braaz x9 -> br x9
+    r = trestle_pauth_rewrite(0xd61f093fu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xd61f0120u);
+
+    // PACGA becomes a deterministic EOR; both sides of a cookie computation
+    // are rewritten, so verification still matches.
+    r = trestle_pauth_rewrite(0x9ad33251u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN);
+    assert((out & 0xffe0fc00u) == 0xca000000u);
+
+    // LDRA addressing modes.
+    // ldraa x13, [x14, #16] -> ldr x13, [x14, #16]
+    r = trestle_pauth_rewrite(0xf82025cdu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xf94009cdu);
+    // ldraa x0, [x1, #-8] -> ldur x0, [x1, #-8]
+    r = trestle_pauth_rewrite(0xf87ff420u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xf85f8020u);
+    // ldraa x0, [x1, #-512] has no one-instruction plain form.
+    r = trestle_pauth_rewrite(0xf87c0420u, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_EMULATE);
+    // A pre-index LDRA that fits the 9-bit unscaled range.
+    // ldrab x15, [x16, #-32]! -> ldr x15, [x16, #-32]!
+    r = trestle_pauth_rewrite(0xf8ffce0fu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_REWRITTEN && out == 0xf85e0e0fu);
+
+    // Non-PAC words are not touched.
+    r = trestle_pauth_rewrite(0xd503201fu, &out);
+    assert(r == TRESTLE_PAUTH_REWRITE_NONE && out == 0xd503201fu);
+}
+
 int main(void)
 {
     test_computepac_vector();
@@ -577,7 +659,8 @@ int main(void)
     test_trap_generic();
     test_trap_hints_and_sp();
     test_key_msr_decode();
+    test_rewrite();
 
-    printf("pauth_test: OK (impdef, roundtrip, rejection, modes, traps)\n");
+    printf("pauth_test: OK (impdef, roundtrip, rejection, modes, traps, rewrite)\n");
     return 0;
 }

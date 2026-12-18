@@ -41,6 +41,8 @@
 #define S2_AF          (1ull << 10)
 #define S2_SH_INNER    (3ull << 8)
 #define S2_AP_RW       (3ull << 6)
+#define S2_AP_RO       (1ull << 6)
+#define S2_XN          (1ull << 54)
 /*
  * Stage 2 carries its memory attributes in the descriptor itself, in
  * MemAttr[3:0] (descriptor bits [5:2]).  MAIR_EL2 is not consulted for
@@ -61,8 +63,15 @@
  * need an L2 and two more L3 tables.  The pools are generous because a
  * missing table would silently drop memory; the builder logs if it runs out
  * instead of corrupting a neighbour. */
-#define S2_MAX_L2      16
-#define S2_MAX_L3      32
+#define S2_MAX_L2      64
+/*
+ * Code pages are split lazily as each one is first executed.  A 4 KiB L3
+ * table covers one 2 MiB chunk, so 4096 tables describe 8 GiB of executable
+ * image -- more than every text mapping a macOS boot creates, including the
+ * shared cache, application text and JIT code.  The pool lives in .bss and
+ * costs no image bytes.
+ */
+#define S2_MAX_L3      4096
 
 static u64 s2_l1[S2_ENTRIES] __attribute__((aligned(4096)));
 static u64 s2_l2_pool[S2_MAX_L2][S2_ENTRIES] __attribute__((aligned(4096)));
@@ -224,7 +233,7 @@ void gh_stage2_init(void)
 {
 	const u64 dev = S2_AF | S2_AP_RW | S2_MEMATTR(S2_MEMATTR_DEVICE);
 	const u64 ram = S2_AF | S2_AP_RW | S2_SH_INNER |
-			S2_MEMATTR(S2_MEMATTR_NORMAL);
+			S2_MEMATTR(S2_MEMATTR_NORMAL) | S2_XN;
 	u64 base = gh_memory_base();
 	u64 top = gh_memory_top();
 	u64 i;
@@ -386,4 +395,133 @@ void gh_stage2_init(void)
 	/* XNU reinitialises the PL011 immediately after the eret and would drop
 	 * whatever is still in our TX FIFO; drain it before handing over. */
 	gh_uart_init();
+}
+
+/*
+ * Lazy code-page control.
+ *
+ * XNU, the shared cache, applications and JIT all execute through stage 2.
+ * RAM starts execute-never, so the first fetch of each 4 KiB page traps to
+ * EL2: patch.c rewrites the page's PAC instructions, and only then is the
+ * page made executable.  There is no per-instruction cost afterwards.
+ *
+ * The same page is made read-only while executable.  A JIT that writes code
+ * therefore takes one stage-2 write fault per write episode; the handler
+ * makes the page writable and execute-never again, and the next fetch
+ * re-patches the new contents.  Normal read-only text never faults.
+ */
+#define S2_DESC_PA_MASK_2M  (~(S2_BLOCK_2M - 1))
+#define S2_DESC_PA_MASK_1G  (~(S2_BLOCK_1G - 1))
+#define S2_DESC_LOW_2M      (S2_BLOCK_2M - 1)
+#define S2_DESC_LOW_1G      (S2_BLOCK_1G - 1)
+
+static u64 *s2_root(void)
+{
+	return gh_sched_guest() == GH_VC_SVC ? s2_l1_svc : s2_l1;
+}
+
+static void s2_flush_all(void)
+{
+	__asm__ volatile("dsb ish\n"
+			 "tlbi vmalls12e1is\n"
+			 "dsb ish\n"
+			 "isb\n" ::: "memory");
+}
+
+static void s2_flush_ipa(u64 ipa)
+{
+	__asm__ volatile("dsb ish\n"
+			 "tlbi ipas2e1is, %0\n"
+			 "dsb ish\n"
+			 "isb\n" :: "r"(ipa >> 12) : "memory");
+}
+
+/* Split the 1 GiB and 2 MiB blocks covering `ipa` down to a 4 KiB page.
+ * Returns the L3 entry, or NULL when the tables are exhausted or the IPA is
+ * not mapped. */
+static u64 *s2_page_entry(u64 ipa)
+{
+	u64 *root = s2_root();
+	u64 *l2;
+	u64 *l3;
+	u64 e, base, attr;
+	u32 i1 = (u32)((ipa >> 30) & (S2_ENTRIES - 1));
+	u32 i2 = (u32)((ipa >> 21) & (S2_ENTRIES - 1));
+	u32 i3 = (u32)((ipa >> 12) & (S2_ENTRIES - 1));
+	u32 i;
+
+	e = root[i1];
+	if ((e & 3u) == S2_DESC_TABLE) {
+		l2 = (u64 *)(e & ~0xfffull);
+	} else if ((e & 3u) == S2_DESC_VALID) {
+		l2 = s2_alloc_l2();
+		if (!l2) {
+			gh_log("stage 2: out of L2 on code fault\n");
+			return 0;
+		}
+		base = e & S2_DESC_PA_MASK_1G;
+		attr = (e & S2_DESC_LOW_1G) & ~3ull;
+		for (i = 0; i < S2_ENTRIES; i++)
+			l2[i] = (base + (u64)i * S2_BLOCK_2M) |
+				attr | S2_DESC_VALID;
+		root[i1] = (u64)l2 | S2_DESC_TABLE;
+		s2_flush_all();
+	} else {
+		return 0;
+	}
+
+	e = l2[i2];
+	if ((e & 3u) == S2_DESC_TABLE) {
+		l3 = (u64 *)(e & ~0xfffull);
+	} else if ((e & 3u) == S2_DESC_VALID) {
+		l3 = s2_alloc_l3();
+		if (!l3) {
+			gh_log("stage 2: out of L3 on code fault\n");
+			return 0;
+		}
+		base = e & S2_DESC_PA_MASK_2M;
+		attr = (e & S2_DESC_LOW_2M) & ~3ull;
+		for (i = 0; i < S2_ENTRIES; i++)
+			l3[i] = (base + (u64)i * S2_PAGE_4K) |
+				attr | S2_DESC_PAGE;
+		l2[i2] = (u64)l3 | S2_DESC_TABLE;
+		s2_flush_all();
+	} else {
+		return 0;
+	}
+
+	return &l3[i3];
+}
+
+/* 0 on success, -1 if the IPA has no page descriptor. */
+int gh_stage2_page_state(u64 ipa, int *writable, int *executable)
+{
+	u64 *p = s2_page_entry(ipa & ~(S2_PAGE_4K - 1));
+
+	if (!p)
+		return -1;
+	if (writable)
+		*writable = (*p & S2_AP_RW) == S2_AP_RW;
+	if (executable)
+		*executable = (*p & S2_XN) == 0;
+	return 0;
+}
+
+int gh_stage2_page_set(u64 ipa, int writable, int executable)
+{
+	u64 *p = s2_page_entry(ipa & ~(S2_PAGE_4K - 1));
+	u64 e;
+
+	if (!p)
+		return -1;
+	e = *p;
+	e &= ~(S2_AP_RW | S2_XN);
+	e |= S2_AP_RO;
+	if (writable)
+		e |= S2_AP_RW;
+	if (!executable)
+		e |= S2_XN;
+	*p = e;
+	s2_flush_ipa(ipa);
+	return 0;
 }

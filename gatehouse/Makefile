@@ -43,14 +43,23 @@ ifdef STALL
 CFLAGS += -DGH_ATTACH_STALL_MS=$(STALL)
 endif
 
+# PAC_MODE selects which text gets PAC-rewritten (0 auto, 1 all, 2 user only,
+# 3 kernel only, 4 none).  Only the isolation experiments set it.
+ifdef PAC_MODE
+CFLAGS += -DGH_PAC_MODE=$(PAC_MODE)
+endif
+
 ifdef AES_TRACE
 CFLAGS += -DGH_AES_TRACE=1
 endif
 
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
-        src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c
-OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o
+        src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c
+# The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
+# target rather than linking the whole platform library.
+PAUTH_OBJ := build/pauth.o
+OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o $(PAUTH_OBJ)
 HDRS := $(wildcard include/*.h) $(wildcard src/*.h) $(TRESTLE_INCLUDES)
 
 # The machine the loader is built for.  Gatehouse is built for one machine at a
@@ -77,6 +86,11 @@ $(GH_MACHINE_H): build/gh_machine.stamp $(MACHINE_SRC)
 	python3 ../machines/gen_gh.py --machine $(MACHINE) -o $@
 
 $(OBJS): $(GH_MACHINE_H)
+
+$(PAUTH_OBJ): ../trestle/src/pauth.c ../trestle/include/pauth.h \
+              ../trestle/include/trestle.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
 
 LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \

@@ -335,6 +335,7 @@ int gh_apply_fixups(const gh_macho *m, u8 *img)
 		gh_loghex("sctlr_el1       : ", sctlr0);
 
 		pauth = gh_pauth_enable();
+		gh_has_pauth = pauth;
 		gh_loghex("pauth support   : ", (u64)(pauth ? 1 : 0));
 		if (pauth && gh_pac_works(link_base)) {
 			gh_log("pauth selftest  : sign/auth roundtrip ok\n");

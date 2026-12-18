@@ -470,7 +470,12 @@ gh_secondary_park:				/* x0 = CPU index */
 	cbz	x5, .Lpark_wait
 	dmb	ish
 
-	/* XNU has programmed its keys on the boot CPU now; adopt them. */
+	/* XNU has programmed its keys on the boot CPU now; adopt them.  A CPU
+	 * without FEAT_PAuth has no key registers, and writing them there is
+	 * UNDEFINED. */
+	adrp	x4, gh_has_pauth
+	ldr	w4, [x4, :lo12:gh_has_pauth]
+	cbz	w4, 8f
 	adrp	x4, gh_pac_keys
 	add	x4, x4, :lo12:gh_pac_keys
 	ldp	x5, x6, [x4, #0]
@@ -489,6 +494,7 @@ gh_secondary_park:				/* x0 = CPU index */
 	msr	s3_0_c2_c3_0, x5
 	msr	s3_0_c2_c3_1, x6
 	isb
+8:
 
 	/* XNU's EL1 entry (and the context it passed) for this CPU. */
 	adrp	x4, gh_secondary_args

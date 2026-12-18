@@ -62,6 +62,18 @@ u64 gh_memory_size(void);
 
 /* stage2.c: the identity map, with Lantern's windows left out. */
 void gh_stage2_init(void);
+/* Lazy executable-page control (stage2.c).  `ipa` is the guest physical
+ * address; gh_stage2_page_set() splits blocks down to 4 KiB as needed. */
+int  gh_stage2_page_state(u64 ipa, int *writable, int *executable);
+int  gh_stage2_page_set(u64 ipa, int writable, int executable);
+
+/* pac.c - first-fetch PAC patch-out and the rare HVC emulation path. */
+int  gh_pac_rewrite_page(u64 pa, u64 va, int is_user);
+int  gh_pac_rewriting(void);
+int  gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs);
+void gh_pac_begin_step(u64 pa, u64 va);
+void gh_pac_step_done(void);
+int  gh_guest_pa_el1(u64 va, u64 *pa);
 
 /* Lantern's device windows.  Stage 2 leaves
  * [GFX_BASE, IOSFC_BASE + WINDOW_SIZE) unmapped, so every access to either
@@ -199,6 +211,7 @@ struct gh_secondary_arg {
 extern struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
 extern u32 gh_secondary_count;		/* CPUs the machine description names */
 extern u64 gh_pac_keys[10];
+extern int gh_has_pauth;
 extern u64 gh_s2_vttbr;
 extern u64 gh_s2_vttbr_svc;
 extern u64 gh_s2_vtcr;

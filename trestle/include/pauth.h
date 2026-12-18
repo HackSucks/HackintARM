@@ -124,6 +124,25 @@ typedef enum {
     TRESTLE_PAUTH_OP_AUTIASP,
     TRESTLE_PAUTH_OP_AUTIBSP,
     TRESTLE_PAUTH_OP_XPACLRI,
+    // Authenticated control flow.  These are not HINT encodings: on a CPU
+    // without FEAT_PAuth they are UNDEFINED, so the rewriter must replace
+    // them rather than leaving them as NOPs.
+    TRESTLE_PAUTH_OP_RETAA,
+    TRESTLE_PAUTH_OP_RETAB,
+    TRESTLE_PAUTH_OP_ERETAA,
+    TRESTLE_PAUTH_OP_ERETAB,
+    TRESTLE_PAUTH_OP_BRAA,
+    TRESTLE_PAUTH_OP_BRAB,
+    TRESTLE_PAUTH_OP_BLRAA,
+    TRESTLE_PAUTH_OP_BLRAB,
+    TRESTLE_PAUTH_OP_BRAAZ,
+    TRESTLE_PAUTH_OP_BRABZ,
+    TRESTLE_PAUTH_OP_BLRAAZ,
+    TRESTLE_PAUTH_OP_BLRABZ,
+    // Authenticated loads: LDRA/ LDRA B.  The op does not retain the key or
+    // address form; trestle_pauth_rewrite() decodes those from the word.
+    TRESTLE_PAUTH_OP_LDRAA,
+    TRESTLE_PAUTH_OP_LDRAB,
 } trestle_pauth_op;
 
 typedef enum {
@@ -213,11 +232,33 @@ u64 trestle_pauth_auth(trestle_pauth_mode mode, const trestle_pac_key *key,
                        u64 ptr, u64 modifier, const trestle_pauth_va *va,
                        u32 key_number, int *ok);
 
-// Instruction decode.  Only the PAC/AUT/XPAC encodings above are decoded;
-// branch forms (BRAA, RETAA, ERETAA, ...) are deliberately absent and return
-// NONE.  The decode table is asserted against llvm-mc in tests/pauth_test.c.
+// Instruction decode.  All FEAT_PAuth encodings a compiler can emit are
+// decoded, including the branch/return/load forms.  The decode table is
+// asserted against llvm-mc in tests/pauth_test.c.
 trestle_pauth_op trestle_pauth_decode(u32 insn);
 const char      *trestle_pauth_op_name(trestle_pauth_op op);
+
+// Rewrite one instruction for a CPU without FEAT_PAuth ("patch to identity").
+//
+//   REWRITTEN  *out is a semantically equivalent instruction with signing
+//              removed: PAC/AUT/XPAC become NOP, RETAA/RETAB become RET,
+//              BRAA/BLRAA become BR/BLR, PACGA becomes EOR, and LDRA becomes
+//              an ordinary load when its addressing mode fits one instruction.
+//   EMULATE    the instruction has no single-instruction identity form (a
+//              large negative or writeback LDRA).  The caller must leave it
+//              in place and handle the resulting undefined-instruction trap.
+//   NONE       the word is not a PAC instruction; *out is unchanged.
+//
+// The rewrite deliberately does not inspect surrounding code.  A caller that
+// rewrites a whole page must therefore restrict itself to executable text
+// (data that happens to resemble a PAC opcode must be left alone).
+typedef enum {
+    TRESTLE_PAUTH_REWRITE_NONE = 0,
+    TRESTLE_PAUTH_REWRITE_REWRITTEN,
+    TRESTLE_PAUTH_REWRITE_EMULATE,
+} trestle_pauth_rewrite_result;
+
+trestle_pauth_rewrite_result trestle_pauth_rewrite(u32 insn, u32 *out);
 
 // Trap dispatch.  `esr` is ESR_EL2, `insn` the 32-bit instruction fetched
 // from the trapped PC, and `pc` the trapped PC (ELR_EL2).  On success the

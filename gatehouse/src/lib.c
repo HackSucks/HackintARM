@@ -13,6 +13,7 @@
 struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
 u32 gh_secondary_count = 1;
 u64 gh_pac_keys[10];
+int gh_has_pauth;
 u64 gh_smc_resume;		/* set by gh_el1_smc, read by gh_el2_sync */
 
 /*
@@ -171,7 +172,10 @@ void gh_el2_unexpected_c(u64 esr, u64 far, u64 elr, u64 spsr, u64 cel, u64 hcr)
 #define ESR_EC_HVC64	0x16u
 #define ESR_EC_SMC64	0x17u
 #define ESR_EC_SYSREG	0x18u	/* trapped MSR/MRS of a system register */
+#define ESR_EC_IABT_LOW	0x20u	/* instruction abort from lower EL */
 #define ESR_EC_DABT_LOW	0x24u
+#define ESR_EC_SW_STEP_LOW 0x32u /* software step from lower EL */
+#define ESR_EC_SW_STEP_SAME 0x33u
 
 /*
  * Boot probes.  patch.c replaces one register-copy instruction in a chosen
@@ -211,6 +215,13 @@ static int gh_guest_pa(u64 va, u64 *pa)
 	}
 	*pa = (par & 0x0000fffffffff000ull) | (va & 0xfffull);
 	return 0;
+}
+
+/* Public EL1 form for the PAC emulation path (pac.c).  The guest is a
+ * kernel EL1 context there, so the AT S1E1R walk is the right one. */
+int gh_guest_pa_el1(u64 va, u64 *pa)
+{
+	return gh_guest_pa(va, pa);
 }
 
 /* Same, but with EL0 permissions: reads the *current process's* user memory. */
@@ -630,7 +641,8 @@ static i64 gh_psci(u64 *regs)
 		if (__atomic_load_n(&gh_secondary_args[idx].go,
 		    __ATOMIC_ACQUIRE))
 			return -4;		/* already released */
-		gh_capture_pac_keys();
+		if (gh_has_pauth)
+			gh_capture_pac_keys();
 		gh_secondary_args[idx].entry = arg1;
 		gh_secondary_args[idx].context = arg2;
 		/* Store-release the latch: the parked CPU must see the entry,
@@ -1261,6 +1273,9 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 
+		/* A rare LDRA form that could not be rewritten in place. */
+		if (gh_pac_emulate_hvc(imm, elr, regs))
+			return elr;
 		if ((imm & 0xfff8u) == GH_XART_HVC) {
 			gh_xart_hvc(imm & 7u, regs);
 			/* HVC's preferred return address is the next insn. */
@@ -1273,6 +1288,46 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 		if ((imm & 0xff00u) == GH_SVC_HVC)
 			return gh_svc_hvc(imm, elr, regs);
+	}
+
+	/*
+	 * First fetch of a 4 KiB page.  RAM starts execute-never in stage 2;
+	 * this is where a page earns execute permission.  A page is rewritten
+	 * once, then runs native code -- there is no per-instruction trap.
+	 */
+	if (ec == ESR_EC_IABT_LOW) {
+		u64 ipa = ((hpfar & 0xfffffffff0ull) << 8) | (far & 0xfffull);
+		u64 pi = ipa & ~0xfffull;
+		u64 pv = far & ~0xfffull;
+		u64 spsr;
+		int user;
+		int w, x;
+
+		/*
+		 * Who may reach this page is decided by the exception level we
+		 * came from, not by the address: XNU executes its early text at
+		 * a low VA before it installs the high kernel mapping, so an
+		 * address range test would rewrite the kernel itself.
+		 */
+		__asm__ volatile("mrs %0, spsr_el2" : "=r"(spsr));
+		user = (spsr & 0xfu) == 0;	/* EL0t */
+
+		if (gh_stage2_page_state(pi, &w, &x) != 0) {
+			gh_uart_puts("\nEL2 instruction abort outside stage 2\n");
+			gh_loghex("far_el2         : ", far);
+			gh_loghex("hpfar_el2       : ", hpfar);
+			for (;;) {
+				__asm__ volatile("wfi");
+			}
+		}
+		if (gh_sched_guest() == GH_VC_SVC) {
+			/* Linux is not arm64e; only make its code executable. */
+			(void)gh_stage2_page_set(pi, 1, 1);
+		} else {
+			(void)gh_pac_rewrite_page(pi, pv, user);
+			(void)gh_stage2_page_set(pi, 0, 1);
+		}
+		return elr;
 	}
 
 	/*
@@ -1492,6 +1547,32 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		int is_write = (int)((iss >> 6) & 1u);
 
 		/*
+		 * A write to a page we made read-only while executable.  That is
+		 * how JIT code and any other self-modifying text announces that
+		 * its contents are about to change.  Make the page writable and
+		 * non-executable; the next fetch re-patches the new contents.
+		 *
+		 * If the writing instruction lives in the page it writes, the
+		 * page must stay executable for the store to run.  Use one
+		 * hardware step, then re-patch at the step trap.
+		 */
+		if (is_write && ipa >= gh_memory_base() && ipa < gh_memory_top()) {
+			u64 page = ipa & ~0xfffull;
+			int w, x;
+
+			if (gh_stage2_page_state(page, &w, &x) == 0 &&
+			    !w && x) {
+				if ((elr & ~0xfffull) == (far & ~0xfffull)) {
+					(void)gh_stage2_page_set(page, 1, 1);
+					gh_pac_begin_step(page, far & ~0xfffull);
+				} else {
+					(void)gh_stage2_page_set(page, 1, 0);
+				}
+				return elr;
+			}
+		}
+
+		/*
 		 * Only a stage-2 fault with a valid syndrome is emulated, and
 		 * only for Lantern's windows.  Anything else is a bug in the
 		 * map, not a device access: report it rather than returning
@@ -1627,6 +1708,11 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		return elr + 4;
 	}
 
+	if (ec == ESR_EC_SW_STEP_LOW || ec == ESR_EC_SW_STEP_SAME) {
+		gh_pac_step_done();
+		return elr;
+	}
+
 	gh_uart_puts("\nEL2 unhandled synchronous trap\n");
 	gh_loghex("esr_el2         : ", esr);
 	gh_loghex("elr_el2         : ", elr);
@@ -1634,6 +1720,18 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	for (;;) {
 		__asm__ volatile("wfi");
 	}
+}
+
+/* The freestanding compiler may emit these for struct copies in linked-in
+ * Trestle objects. */
+void *memcpy(void *d, const void *s, unsigned long n)
+{
+	return gh_memcpy(d, s, (u64)n);
+}
+
+void *memset(void *d, int c, unsigned long n)
+{
+	return gh_memset(d, c, (u64)n);
 }
 
 /* clang for the aarch64-windows target may emit this for big frames. */

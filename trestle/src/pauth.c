@@ -517,10 +517,22 @@ int trestle_pauth_keys_write_hw(const trestle_pauth_vcpu *v)
 // ---------------------------------------------------------------------------
 
 // Generic (register-form) PAC/AUT/XPAC are data-processing one-source
-// encodings with Rd[4:0], Rn[9:5].  PACGA additionally has Rm[20:16].
+// encodings with Rd[4:0], Rn[9:5].  Bit 13 selects the "Z" alias form
+// (PACIA Xd, XZR -> PACIZA), whose Rn field is fixed to 31.  With bit 13
+// clear, Rn=31 means SP rather than XZR.  PACGA additionally has Rm[20:16].
 #define PAUTH_MASK_RD_RN    0xfffffc00u
 #define PAUTH_MASK_RD_ONLY  0xffffffe0u
 #define PAUTH_MASK_RD_RN_RM 0xffe0fc00u
+#define PAUTH_BIT_Z         0x00002000u
+#define PAUTH_RN_MASK       0x000003e0u
+#define PAUTH_RN_SP         0x000003e0u
+
+// LDRA's immediate is a signed 10-bit value split around the fixed bit 21
+// (bit 22 is the sign, bits 20:12 are the magnitude); bit 11 is the writeback
+// flag.  The key is bit 23.
+#define PAUTH_MASK_LDRA     0xff200400u
+#define PAUTH_LDRA_A        0xf8200400u
+#define PAUTH_LDRA_B        0xf8a00400u
 
 trestle_pauth_op trestle_pauth_decode(u32 insn)
 {
@@ -543,17 +555,23 @@ trestle_pauth_op trestle_pauth_decode(u32 insn)
         break;
     }
 
-    switch (insn & PAUTH_MASK_RD_RN) {
-    case 0xdac10000u: return TRESTLE_PAUTH_OP_PACIA;
-    case 0xdac10400u: return TRESTLE_PAUTH_OP_PACIB;
-    case 0xdac10800u: return TRESTLE_PAUTH_OP_PACDA;
-    case 0xdac10c00u: return TRESTLE_PAUTH_OP_PACDB;
-    case 0xdac11000u: return TRESTLE_PAUTH_OP_AUTIA;
-    case 0xdac11400u: return TRESTLE_PAUTH_OP_AUTIB;
-    case 0xdac11800u: return TRESTLE_PAUTH_OP_AUTDA;
-    case 0xdac11c00u: return TRESTLE_PAUTH_OP_AUTDB;
-    default:
-        break;
+    {
+        u32 fam = insn & PAUTH_MASK_RD_RN;
+
+        if ((fam & PAUTH_BIT_Z) && (insn & PAUTH_RN_MASK) == PAUTH_RN_SP)
+            fam &= ~PAUTH_BIT_Z;   // the Z alias: PACIA Xd, XZR
+        switch (fam) {
+        case 0xdac10000u: return TRESTLE_PAUTH_OP_PACIA;
+        case 0xdac10400u: return TRESTLE_PAUTH_OP_PACIB;
+        case 0xdac10800u: return TRESTLE_PAUTH_OP_PACDA;
+        case 0xdac10c00u: return TRESTLE_PAUTH_OP_PACDB;
+        case 0xdac11000u: return TRESTLE_PAUTH_OP_AUTIA;
+        case 0xdac11400u: return TRESTLE_PAUTH_OP_AUTIB;
+        case 0xdac11800u: return TRESTLE_PAUTH_OP_AUTDA;
+        case 0xdac11c00u: return TRESTLE_PAUTH_OP_AUTDB;
+        default:
+            break;
+        }
     }
 
     switch (insn & PAUTH_MASK_RD_ONLY) {
@@ -565,6 +583,42 @@ trestle_pauth_op trestle_pauth_decode(u32 insn)
 
     if ((insn & PAUTH_MASK_RD_RN_RM) == 0x9ac03000u)
         return TRESTLE_PAUTH_OP_PACGA;
+
+    // Authenticated returns.  These are exact encodings because they have no
+    // register operands.
+    switch (insn) {
+    case 0xd65f0bffu: return TRESTLE_PAUTH_OP_RETAA;
+    case 0xd65f0fffu: return TRESTLE_PAUTH_OP_RETAB;
+    case 0xd69f0bffu: return TRESTLE_PAUTH_OP_ERETAA;
+    case 0xd69f0fffu: return TRESTLE_PAUTH_OP_ERETAB;
+    default: break;
+    }
+
+    // BRAA/BRAB/BLRAA/BLRAB Xn, Xm.  Bit 21 selects link, bit 10 selects the
+    // B key, bits 9:5 are Xn and bits 4:0 are Xm.
+    switch (insn & PAUTH_MASK_RD_RN) {
+    case 0xd71f0800u: return TRESTLE_PAUTH_OP_BRAA;
+    case 0xd71f0c00u: return TRESTLE_PAUTH_OP_BRAB;
+    case 0xd73f0800u: return TRESTLE_PAUTH_OP_BLRAA;
+    case 0xd73f0c00u: return TRESTLE_PAUTH_OP_BLRAB;
+    default: break;
+    }
+
+    // The Z forms have no Xm: bits 4:0 are fixed to 31.
+    switch (insn & 0xfffffc1fu) {
+    case 0xd61f081fu: return TRESTLE_PAUTH_OP_BRAAZ;
+    case 0xd61f0c1fu: return TRESTLE_PAUTH_OP_BRABZ;
+    case 0xd63f081fu: return TRESTLE_PAUTH_OP_BLRAAZ;
+    case 0xd63f0c1fu: return TRESTLE_PAUTH_OP_BLRABZ;
+    default: break;
+    }
+
+    // The A/B key is bit 23, which the mask deliberately ignores; identify the
+// family first, then read the key.
+    if ((insn & PAUTH_MASK_LDRA) == PAUTH_LDRA_A) {
+        return (insn & 0x00800000u) ? TRESTLE_PAUTH_OP_LDRAB
+                                    : TRESTLE_PAUTH_OP_LDRAA;
+    }
 
     return TRESTLE_PAUTH_OP_NONE;
 }
@@ -596,8 +650,167 @@ const char *trestle_pauth_op_name(trestle_pauth_op op)
     case TRESTLE_PAUTH_OP_AUTIASP:   return "AUTIASP";
     case TRESTLE_PAUTH_OP_AUTIBSP:   return "AUTIBSP";
     case TRESTLE_PAUTH_OP_XPACLRI:   return "XPACLRI";
+    case TRESTLE_PAUTH_OP_RETAA:     return "RETAA";
+    case TRESTLE_PAUTH_OP_RETAB:     return "RETAB";
+    case TRESTLE_PAUTH_OP_ERETAA:    return "ERETAA";
+    case TRESTLE_PAUTH_OP_ERETAB:    return "ERETAB";
+    case TRESTLE_PAUTH_OP_BRAA:      return "BRAA";
+    case TRESTLE_PAUTH_OP_BRAB:      return "BRAB";
+    case TRESTLE_PAUTH_OP_BLRAA:     return "BLRAA";
+    case TRESTLE_PAUTH_OP_BLRAB:     return "BLRAB";
+    case TRESTLE_PAUTH_OP_BRAAZ:     return "BRAAZ";
+    case TRESTLE_PAUTH_OP_BRABZ:     return "BRABZ";
+    case TRESTLE_PAUTH_OP_BLRAAZ:    return "BLRAAZ";
+    case TRESTLE_PAUTH_OP_BLRABZ:    return "BLRABZ";
+    case TRESTLE_PAUTH_OP_LDRAA:     return "LDRAA";
+    case TRESTLE_PAUTH_OP_LDRAB:     return "LDRAB";
     case TRESTLE_PAUTH_OP_NONE:
     default:                         return "NONE";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patch-to-identity rewriter.
+// ---------------------------------------------------------------------------
+
+#define PAUTH_ARM64_NOP     0xd503201fu
+#define PAUTH_ARM64_RET     0xd65f03c0u
+#define PAUTH_ARM64_ERET    0xd69f03e0u
+#define PAUTH_ARM64_BR      0xd61f0000u
+#define PAUTH_ARM64_BLR     0xd63f0000u
+
+// Plain 64-bit loads.
+#define PAUTH_ARM64_LDR_IMM 0xf9400000u
+#define PAUTH_ARM64_LDUR    0xf8400000u
+#define PAUTH_ARM64_LDR_PRE 0xf8400c00u
+#define PAUTH_ARM64_EOR     0xca000000u
+
+static u32 pauth_plain_ldr(u32 rt, u32 rn, s64 off)
+{
+    if (off >= 0 && off <= 32760 && (off & 7) == 0)
+        return PAUTH_ARM64_LDR_IMM | ((u32)(off >> 3) << 10) |
+               (rn << 5) | rt;
+    if (off >= -256 && off <= 255)
+        return PAUTH_ARM64_LDUR | (((u32)off & 0x1ffu) << 12) |
+               (rn << 5) | rt;
+    return 0;
+}
+
+static u32 pauth_plain_ldr_pre(u32 rt, u32 rn, s64 off)
+{
+    if (off >= -256 && off <= 255)
+        return PAUTH_ARM64_LDR_PRE | (((u32)off & 0x1ffu) << 12) |
+               (rn << 5) | rt;
+    return 0;
+}
+
+trestle_pauth_rewrite_result trestle_pauth_rewrite(u32 insn, u32 *out)
+{
+    trestle_pauth_op op;
+    u32 rd, rn, rm, key;
+    s64 off;
+    u32 repl;
+
+    if (out == NULL)
+        return TRESTLE_PAUTH_REWRITE_NONE;
+    *out = insn;
+
+    op = trestle_pauth_decode(insn);
+    if (op == TRESTLE_PAUTH_OP_NONE)
+        return TRESTLE_PAUTH_REWRITE_NONE;
+
+    switch (op) {
+    case TRESTLE_PAUTH_OP_PACIA:
+    case TRESTLE_PAUTH_OP_PACIB:
+    case TRESTLE_PAUTH_OP_PACDA:
+    case TRESTLE_PAUTH_OP_PACDB:
+    case TRESTLE_PAUTH_OP_AUTIA:
+    case TRESTLE_PAUTH_OP_AUTIB:
+    case TRESTLE_PAUTH_OP_AUTDA:
+    case TRESTLE_PAUTH_OP_AUTDB:
+    case TRESTLE_PAUTH_OP_XPACI:
+    case TRESTLE_PAUTH_OP_XPACD:
+    case TRESTLE_PAUTH_OP_PACIA1716:
+    case TRESTLE_PAUTH_OP_PACIB1716:
+    case TRESTLE_PAUTH_OP_AUTIA1716:
+    case TRESTLE_PAUTH_OP_AUTIB1716:
+    case TRESTLE_PAUTH_OP_PACIAZ:
+    case TRESTLE_PAUTH_OP_PACIBZ:
+    case TRESTLE_PAUTH_OP_PACIASP:
+    case TRESTLE_PAUTH_OP_PACIBSP:
+    case TRESTLE_PAUTH_OP_AUTIAZ:
+    case TRESTLE_PAUTH_OP_AUTIBZ:
+    case TRESTLE_PAUTH_OP_AUTIASP:
+    case TRESTLE_PAUTH_OP_AUTIBSP:
+    case TRESTLE_PAUTH_OP_XPACLRI:
+        // Signing and authentication become identity.  The Z/SP HINT forms
+        // are already NOPs on a no-PAuth CPU, but rewriting them keeps the
+        // in-memory text uniform and makes the result auditable.
+        *out = PAUTH_ARM64_NOP;
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_PACGA:
+        // PACGA has no authenticating counterpart; software uses its result
+        // as a 64-bit integrity tag (for example a stack cookie).  EOR is a
+        // deterministic replacement, and because both the producer and the
+        // verifier are rewritten the same way, round trips still match.
+        // Rm=31 is SP in PACGA but XZR in EOR, so that one encoding is left
+        // for trap emulation.
+        rm = (insn >> 16) & 0x1fu;
+        if (rm == 31u)
+            return TRESTLE_PAUTH_REWRITE_EMULATE;
+        *out = PAUTH_ARM64_EOR | (rm << 16) |
+               (((insn >> 5) & 0x1fu) << 5) | (insn & 0x1fu);
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_RETAA:
+    case TRESTLE_PAUTH_OP_RETAB:
+        *out = PAUTH_ARM64_RET;
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_ERETAA:
+    case TRESTLE_PAUTH_OP_ERETAB:
+        *out = PAUTH_ARM64_ERET;
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_BRAA:
+    case TRESTLE_PAUTH_OP_BRAB:
+    case TRESTLE_PAUTH_OP_BRAAZ:
+    case TRESTLE_PAUTH_OP_BRABZ:
+        rn = (insn >> 5) & 0x1fu;
+        *out = PAUTH_ARM64_BR | (rn << 5);
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_BLRAA:
+    case TRESTLE_PAUTH_OP_BLRAB:
+    case TRESTLE_PAUTH_OP_BLRAAZ:
+    case TRESTLE_PAUTH_OP_BLRABZ:
+        rn = (insn >> 5) & 0x1fu;
+        *out = PAUTH_ARM64_BLR | (rn << 5);
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    case TRESTLE_PAUTH_OP_LDRAA:
+    case TRESTLE_PAUTH_OP_LDRAB:
+        rd = insn & 0x1fu;
+        rn = (insn >> 5) & 0x1fu;
+        // Bit 22 is the sign of the 10-bit scaled immediate; bit 21 is
+        // fixed one and must not become part of the value.
+        off = (s64)(((insn >> 22) & 1u) << 9) |
+              (s64)((insn >> 12) & 0x1ffu);
+        if (off & 0x200)
+            off -= 0x400;
+        off *= 8;
+        key = (insn >> 23) & 1u; // A/B; both become a plain load
+        TRESTLE_UNUSED(key);
+        repl = ((insn >> 11) & 1u) ? pauth_plain_ldr_pre(rd, rn, off)
+                                   : pauth_plain_ldr(rd, rn, off);
+        if (repl == 0)
+            return TRESTLE_PAUTH_REWRITE_EMULATE;
+        *out = repl;
+        return TRESTLE_PAUTH_REWRITE_REWRITTEN;
+
+    default:
+        return TRESTLE_PAUTH_REWRITE_NONE;
     }
 }
 
@@ -632,9 +845,13 @@ static int pauth_describe(trestle_pauth_op op, u32 insn, pauth_desc *d)
     case TRESTLE_PAUTH_OP_AUTDA:
     case TRESTLE_PAUTH_OP_AUTDB:
         d->rd = (int)(insn & 0x1fu);
-        // Rn is SP-capable; Rn=31 means SP, not XZR.
-        d->rn = ((insn >> 5) & 0x1fu) == 0x1fu ? -1
-                                                : (int)((insn >> 5) & 0x1fu);
+        // The Z alias encodes XZR as Rn with bit 13 set; the ordinary form
+        // is SP-capable, so Rn=31 with bit 13 clear means SP.
+        if ((insn & PAUTH_BIT_Z) && ((insn >> 5) & 0x1fu) == 0x1fu)
+            d->rn = -2; // XZR
+        else
+            d->rn = ((insn >> 5) & 0x1fu) == 0x1fu ? -1
+                                                    : (int)((insn >> 5) & 0x1fu);
         break;
     case TRESTLE_PAUTH_OP_PACGA:
         d->rd = (int)(insn & 0x1fu);

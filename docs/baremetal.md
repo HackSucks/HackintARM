@@ -40,22 +40,89 @@ is cheap and available; the PAC patcher is what makes it viable.
 Trapping every `PAC*`/`AUT*` at EL2 is rejected: two traps per function call is
 the slowdown we do not want.
 
-Instead, rewrite PAC away, once, at load:
+Instead, rewrite PAC away, once per 4 KiB page, the first time the page is
+executed:
 
-- `PAC*` / `AUT*` → NOP.
+- `PAC*` / `AUT*` / `XPAC*` → NOP (including the Z-alias forms such as
+  `PACIZA`, where the discriminator register is `XZR`).
 - Authenticated branches and returns to their plain forms:
   `RETAA→RET`, `BRAA→BR`, `BLRAA→BLR`, `LDRA*`→plain loads, etc.
-  (NOP-ing these would be wrong.)
-- Mark patched pages as not code-signed (AMFI/CS enforcement off for system
-  text). This is the same in-memory trust model Gatehouse already uses for the
-  kernel.
-- Scope: kernel + dyld shared cache (+ any arm64e app we run). Plain arm64 apps
-  are untouched, and the arm64 slices are no longer an escape hatch: modern
-  iOS/macOS system binaries are arm64e-only.
+  (NOP-ing these would be wrong.  `LDRA` forms that cannot be re-expressed as
+  a single plain load fall back to an `hvc` side table at EL2 — kernel text
+  only, because `hvc` is UNDEFINED at EL0.)
+- `PACGA` → deterministic `EOR`.
+- Nothing at all on a CPU with native `FEAT_PAuth`: the instructions run, so
+  the page is not touched and code signing stays fully enforced.
+  `GH_PAC_MODE=0` (default) is this auto rule; 1 forces all text, 2 user only,
+  3 kernel only, 4 none.  The forced modes exist for isolation experiments —
+  patching the kernel while userland stays native (or the reverse) is
+  *incoherent*: signed pointers handed across the boundary no longer
+  authenticate, and the boot fails in dyld ("namespace 2") or in `fsck`.
+  Either everything in a boot is identity or nothing is.
+
+### How a page is patched (no per-instruction cost)
+
+RAM starts execute-never in stage 2 at 4 KiB granularity.  The first fetch of a
+page faults to EL2, which rewrites the page once, marks it read-only and
+executable, and returns to the faulting instruction.  From then on the page
+runs native code; there is no per-instruction trap and no dedicated core.
+
+Which privilege level may reach the page comes from `SPSR_EL2.M` (EL0t = user),
+*not* from the address: XNU executes its early text at a low VA before it
+installs the high kernel mapping, and an address-range test rewrites the kernel
+by mistake.
+
+Self-modifying text and JIT work the other way round: a store to an executable
+page faults, the page is made writable and execute-never (with one hardware
+step when the writer is in the page itself), and the next fetch re-patches the
+new contents.  So JIT output is patched exactly like static text, and a page
+that never executes is never scanned.
+
+### Code signing (the part that has to be handled explicitly)
+
+The patch is in memory, on the resident page, because that is where the
+instructions are when they first run.  XNU hashes resident pages on every exec
+(`load_machfile` → `cs_validate_range`) and on every page-in
+(`cs_validate_page`), so a rewritten page stops matching its CodeDirectory and
+the system refuses to start anything:
+
+```
+CODE SIGNING: cs_validate_page: mobj 0 off 0x120000: actual [..] != [..]
+CODE SIGNING: dyld[2]: invalid initial page ... tainted:1
+posix_spawn(): 85: Bad executable (or shared library)
+```
+
+The development-kernel exemptions for exactly this (`cs_integrity_skip`,
+`amfi_get_out_of_my_way`, `cs_enforcement_disable`, …) are compiled out of a
+release kernel, so Gatehouse answers the two decisions itself, only when it is
+rewriting text:
+
+- the exec-time "invalid initial page" branch, rewritten to keep
+  `ret = LOAD_SUCCESS` and `CS_VALID` set;
+- `cs_invalid_page()`, made to answer "not invalid", so a tainted page is
+  mapped and the process is neither killed nor de-validated.
+
+This is the intended trust model: the in-memory copy is trusted because we are
+the ones who changed it.  Trust-cache/cdhash checks are untouched — only page
+integrity is answered — so normal signed-app launch policy still applies.
 
 Known risk surface (bounded, audit if something misbehaves): code that relies on
 authentication *failure* for integrity, or `PACGA` used as a hash. WebKit/JSC
-pointer signing becoming identity is fine.
+pointer signing becoming identity is fine.  A page can also contain data that
+decodes as a PAC instruction (jump tables or constants sharing a text page);
+first-execution patching keeps that risk to pages that really execute, but a
+false positive inside an executed page is still possible.  `unsupported=` in
+the `pac:` log counts instructions that could not be rewritten (rare EL0
+`LDRA` forms); a nonzero count in executed code is a bug to chase.
+
+### Not yet handled
+
+- **SHA3/SM3/SM4** (`EOR3`, `BCAX`, `RAX1`, `XAR`; `ID_AA64ISAR0.SHA3`): a
+  Cortex-A76 has none, and arm64e userland (FairPlay, corecrypto) uses them.
+  They need `hvc` emulation with q0–q31 saved, like the TLBI forms.  Until
+  then such a board stops at the first `EOR3` after `FairPlayIOKit`.
+- **DIT/SSBS/TCO** and **range `TLBI`** are already rewritten to NOP /
+  mov-zero / `hvc` when the CPU lacks them, with runtime ID-register checks.
 
 Fallback (debugging only, not production): trap and return the pointer unchanged
 ("always authenticates").

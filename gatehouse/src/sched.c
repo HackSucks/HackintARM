@@ -338,16 +338,18 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 		c->tcr2_el1 = rd_tcr2_el1();
 		c->sctlr2_el1 = rd_sctlr2_el1();
 	}
-	__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(c->pac[0]));
-	__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(c->pac[1]));
-	__asm__ volatile("mrs %0, s3_0_c2_c1_2" : "=r"(c->pac[2]));
-	__asm__ volatile("mrs %0, s3_0_c2_c1_3" : "=r"(c->pac[3]));
-	__asm__ volatile("mrs %0, s3_0_c2_c2_0" : "=r"(c->pac[4]));
-	__asm__ volatile("mrs %0, s3_0_c2_c2_1" : "=r"(c->pac[5]));
-	__asm__ volatile("mrs %0, s3_0_c2_c2_2" : "=r"(c->pac[6]));
-	__asm__ volatile("mrs %0, s3_0_c2_c2_3" : "=r"(c->pac[7]));
-	__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(c->pac[8]));
-	__asm__ volatile("mrs %0, s3_0_c2_c3_1" : "=r"(c->pac[9]));
+	if (gh_has_pauth) {
+		__asm__ volatile("mrs %0, s3_0_c2_c1_0" : "=r"(c->pac[0]));
+		__asm__ volatile("mrs %0, s3_0_c2_c1_1" : "=r"(c->pac[1]));
+		__asm__ volatile("mrs %0, s3_0_c2_c1_2" : "=r"(c->pac[2]));
+		__asm__ volatile("mrs %0, s3_0_c2_c1_3" : "=r"(c->pac[3]));
+		__asm__ volatile("mrs %0, s3_0_c2_c2_0" : "=r"(c->pac[4]));
+		__asm__ volatile("mrs %0, s3_0_c2_c2_1" : "=r"(c->pac[5]));
+		__asm__ volatile("mrs %0, s3_0_c2_c2_2" : "=r"(c->pac[6]));
+		__asm__ volatile("mrs %0, s3_0_c2_c2_3" : "=r"(c->pac[7]));
+		__asm__ volatile("mrs %0, s3_0_c2_c3_0" : "=r"(c->pac[8]));
+		__asm__ volatile("mrs %0, s3_0_c2_c3_1" : "=r"(c->pac[9]));
+	}
 	gh_fp_frame_to_ctx(c->v, f);
 }
 
@@ -383,16 +385,18 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr spsr_el1, %0" :: "r"(c->spsr_el1));
 	__asm__ volatile("msr esr_el1, %0" :: "r"(c->esr_el1));
 	__asm__ volatile("msr far_el1, %0" :: "r"(c->far_el1));
-	__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
-	__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
-	__asm__ volatile("msr s3_0_c2_c1_2, %0" :: "r"(c->pac[2]));
-	__asm__ volatile("msr s3_0_c2_c1_3, %0" :: "r"(c->pac[3]));
-	__asm__ volatile("msr s3_0_c2_c2_0, %0" :: "r"(c->pac[4]));
-	__asm__ volatile("msr s3_0_c2_c2_1, %0" :: "r"(c->pac[5]));
-	__asm__ volatile("msr s3_0_c2_c2_2, %0" :: "r"(c->pac[6]));
-	__asm__ volatile("msr s3_0_c2_c2_3, %0" :: "r"(c->pac[7]));
-	__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
-	__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
+	if (gh_has_pauth) {
+		__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
+		__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
+		__asm__ volatile("msr s3_0_c2_c1_2, %0" :: "r"(c->pac[2]));
+		__asm__ volatile("msr s3_0_c2_c1_3, %0" :: "r"(c->pac[3]));
+		__asm__ volatile("msr s3_0_c2_c2_0, %0" :: "r"(c->pac[4]));
+		__asm__ volatile("msr s3_0_c2_c2_1, %0" :: "r"(c->pac[5]));
+		__asm__ volatile("msr s3_0_c2_c2_2, %0" :: "r"(c->pac[6]));
+		__asm__ volatile("msr s3_0_c2_c2_3, %0" :: "r"(c->pac[7]));
+		__asm__ volatile("msr s3_0_c2_c3_0, %0" :: "r"(c->pac[8]));
+		__asm__ volatile("msr s3_0_c2_c3_1, %0" :: "r"(c->pac[9]));
+	}
 	/*
 	 * Put the incoming guest's q0..q31 in the trap frame; the EL2
 	 * epilogue (or gh_sched_start) restores them immediately before eret.

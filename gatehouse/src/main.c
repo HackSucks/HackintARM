@@ -1101,6 +1101,24 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	return 0;
 }
 
+/* Does `hay` contain `needle`?  Boot args are a flat string here; a substring
+ * test is enough to notice that the user already chose a value. */
+static int cmd_has(const char *hay, const char *needle)
+{
+	u64 n = gh_strlen(needle);
+	u64 i;
+
+	if (!n) {
+		return 1;
+	}
+	for (i = 0; hay[i]; i++) {
+		if (gh_memcmp(hay + i, needle, n) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int load_and_jump(void)
 {
 	EFI_FILE_PROTOCOL *root;
@@ -1994,6 +2012,21 @@ static int load_and_jump(void)
 			suffix = " -s";
 		}
 		cmd_add(cmdline, sizeof(cmdline), &cn, suffix);
+
+		/*
+		 * corecrypto's FIPS power-on self-test hashes its own text.
+		 * PAC rewriting changes that text, so the POST would fail with
+		 * -2074 and the boot stops.  fips_mode=4 lets the POST pass
+		 * without the hashes -- the same in-memory trust model as the
+		 * code-signing page decision -- and only when we are actually
+		 * rewriting.  A fips_mode= in the boot config wins.
+		 */
+		if (gh_pac_rewriting() &&
+		    !cmd_has(cfg.bootargs, "fips_mode=") &&
+		    !cmd_has(extra, "fips_mode=")) {
+			cmd_add(cmdline, sizeof(cmdline), &cn, " fips_mode=4");
+		}
+
 		if (cfg.bootargs[0]) {
 			cmd_add(cmdline, sizeof(cmdline), &cn, " ");
 			cmd_add(cmdline, sizeof(cmdline), &cn, cfg.bootargs);
