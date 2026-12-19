@@ -52,6 +52,7 @@ static struct {
 	uint8_t *mem;
 	unsigned w, h, pitch;
 	struct drm_mode_fb_cmd fbc;
+	unsigned mm_w, mm_h;	/* the panel's physical size; 0 if unreported */
 	int valid;
 } g_kms;
 
@@ -174,6 +175,57 @@ paint(uint8_t *fb, unsigned w, unsigned h, unsigned pitch)
 	}
 }
 
+/* `lantern_mode=WxH` on the kernel command line: the mode the harness or a
+ * board asks for.  Returns 1 and fills w/h when present and well-formed. */
+static int
+cmdline_mode(unsigned *w, unsigned *h)
+{
+	char buf[512], *p;
+	int fd, n;
+	unsigned a, b;
+
+	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	p = strstr(buf, "lantern_mode=");
+	if (!p || sscanf(p + 13, "%ux%u", &a, &b) != 2 || !a || !b)
+		return 0;
+	*w = a;
+	*h = b;
+	return 1;
+}
+
+/*
+ * Choose the scanout mode from what the connector reports, with no resolution
+ * baked in: an explicit lantern_mode=WxH if the display has it, else the
+ * mode the display marks preferred (the panel's native mode on a board, the
+ * configured xres/yres on QEMU virtio-gpu), else the largest.  The guest is
+ * offered exactly this mode, so it paints at the display's own size.
+ */
+static unsigned
+pick_mode(const struct drm_mode_modeinfo *modes, unsigned n)
+{
+	unsigned j, best = 0, rw, rh;
+
+	if (cmdline_mode(&rw, &rh))
+		for (j = 0; j < n; j++)
+			if (modes[j].hdisplay == rw && modes[j].vdisplay == rh)
+				return j;
+	for (j = 0; j < n; j++)
+		if (modes[j].type & DRM_MODE_TYPE_PREFERRED)
+			return j;
+	for (j = 1; j < n; j++)
+		if ((unsigned long)modes[j].hdisplay * modes[j].vdisplay >
+		    (unsigned long)modes[best].hdisplay * modes[best].vdisplay)
+			best = j;
+	return best;
+}
+
 static int
 modeset_pattern(void)
 {
@@ -254,27 +306,18 @@ modeset_pattern(void)
 			perror("GETCONNECTOR(fill)");
 			continue;
 		}
-		for (j = 0; j < conn.count_modes && j < 128; j++) {
-			if (modes[j].hdisplay == 1280 &&
-			    modes[j].vdisplay == 720) {
-				pick = j;
-				break;
-			}
-			if (modes[j].hdisplay == 1920 &&
-			    modes[j].vdisplay == 1080)
-				pick = j;
-		}
+		pick = pick_mode(modes, conn.count_modes < 128 ?
+		    conn.count_modes : 128);
 		// The sink blits only when the guest's mode matches the KMS
-		// scanout, so the mode actually chosen matters: say what was
-		// offered and which entry was picked.
-		if (pick == 0) {
-			fprintf(stderr, "init: no 1280x720; %u modes:",
-			    conn.count_modes);
-			for (j = 0; j < conn.count_modes && j < 128; j++)
-				fprintf(stderr, " %ux%u",
-				    modes[j].hdisplay, modes[j].vdisplay);
-			fprintf(stderr, "\n");
-		}
+		// scanout, so say what the display offered and what was chosen.
+		fprintf(stderr, "init: %u modes:", conn.count_modes);
+		for (j = 0; j < conn.count_modes && j < 128; j++)
+			fprintf(stderr, " %ux%u%s", modes[j].hdisplay,
+			    modes[j].vdisplay, j == pick ? "*" : "");
+		fprintf(stderr, " (%umm x %umm)\n", conn.mm_width,
+		    conn.mm_height);
+		g_kms.mm_w = conn.mm_width;
+		g_kms.mm_h = conn.mm_height;
 
 		// The connector names no encoder until one is bound; if it
 		// has a list, take the first, else the sole encoder.
@@ -679,6 +722,24 @@ reims_log(void *ctx, RvgLogLevel level, const char *target, size_t tl,
 	    (int)(ml > 400 ? 400 : ml), msg);
 }
 
+/* The physical size reported to the guest.  macOS derives pixel density from
+ * it, so it must match the mode's aspect: use the panel's own size when the
+ * connector reports one, else assume square pixels at 96 dpi. */
+static void
+display_size_mm(double *w, double *h)
+{
+	unsigned pw = g_kms.valid ? g_kms.w : 1280;
+	unsigned ph = g_kms.valid ? g_kms.h : 720;
+
+	if (g_kms.mm_w && g_kms.mm_h) {
+		*w = g_kms.mm_w;
+		*h = g_kms.mm_h;
+	} else {
+		*w = pw * 25.4 / 96.0;
+		*h = ph * 25.4 / 96.0;
+	}
+}
+
 /* The reims frame sink: on each guest present, encode the display into a frame
  * target, read it back and blit it to the KMS scanout. */
 struct rvg_sink {
@@ -761,8 +822,8 @@ reims_probe(void)
 		dcfg.port = 0;
 		dcfg.name = "lantern-service";
 		dcfg.name_length = 15;
-		dcfg.width_millimeters = 400.0;
-		dcfg.height_millimeters = 300.0;
+		display_size_mm(&dcfg.width_millimeters,
+		    &dcfg.height_millimeters);
 		dcb.struct_size = sizeof(dcb);
 		dcb.ctx = &sink;
 		dcb.new_frame = sink_new_frame;
@@ -1274,8 +1335,8 @@ lantern_consumer_run(void)
 		dcfg.port = 0;
 		dcfg.name = "lantern-service";
 		dcfg.name_length = 15;
-		dcfg.width_millimeters = 400.0;
-		dcfg.height_millimeters = 300.0;
+		display_size_mm(&dcfg.width_millimeters,
+		    &dcfg.height_millimeters);
 		dcb.struct_size = sizeof(dcb);
 		dcb.ctx = &sink;
 		dcb.new_frame = sink_new_frame;

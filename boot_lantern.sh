@@ -14,6 +14,9 @@
 #   SVC       1 = boot the co-located service (default), 0 = XNU only
 #   OCC       1 = time-share the service under overcommit (default)
 #   HOST      1 = start lantern-host instead of the service consumer (default 0)
+#   MODE      WxH display mode (default 1280x720, cheap under TCG).  Sets the
+#             virtio-gpu's size and tells the service to use it; on a board the
+#             service follows the panel's preferred mode instead.
 #   INPUT     usb (default), tablet, mouse, keyboard, both or none
 #   CONFIG    optional config.txt to install on the ESP for this boot
 #   QEMU_EXTRA  extra QEMU arguments (the harness already adds the one display)
@@ -75,6 +78,14 @@ OCC=${OCC:-1}
 # service DTB is built because the service learns to consume from its kernel
 # command line.
 HOST=${HOST:-0}
+# Display mode.  The service picks its scanout from what the display offers
+# (lantern_mode=WxH wins if present), so the one place a resolution is chosen
+# on QEMU is the virtio-gpu below.
+MODE=${MODE:-1280x720}
+case "$MODE" in
+	[0-9]*x[0-9]*) XRES=${MODE%x*}; YRES=${MODE#*x} ;;
+	*) echo "MODE must be WxH, got '$MODE'" >&2; exit 1 ;;
+esac
 # Falling back to an XNU-only boot when the service has not been built keeps a
 # plain macOS boot working; the service is the honest default once it exists.
 if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
@@ -166,6 +177,7 @@ if [ "${SVC}" = 1 ]; then
 	SVC_EXTRA=""
 	[ "$HOST" = 0 ] && SVC_EXTRA=" lantern_mailbox=1"
 	[ -n "${SVCBOOTARGS:-}" ] && SVC_EXTRA=" $SVCBOOTARGS"
+	SVC_EXTRA="$SVC_EXTRA lantern_mode=$MODE"
 	mcopy -o -i "$ROOT/build/esp.img" "$CFG_TMP" ::/gatehouse/config.txt \
 		>/dev/null 2>&1 || { echo "service: ESP too small for the config" >&2; exit 1; }
 	# QEMU's machine tree for this exact machine (-S: dump and stop).
@@ -345,11 +357,11 @@ esac
 # so force version 2.
 case "${GPU:-mmio}" in
 	mmio) GPU_ARGS=(-global virtio-mmio.force-legacy=false
-	                -device "virtio-gpu-device,xres=1280,yres=720") ;;
-	pci)  GPU_ARGS=(-device "virtio-gpu-pci,disable-legacy=on,xres=1280,yres=720,addr=0x5") ;;
+	                -device "virtio-gpu-device,xres=$XRES,yres=$YRES") ;;
+	pci)  GPU_ARGS=(-device "virtio-gpu-pci,disable-legacy=on,xres=$XRES,yres=$YRES,addr=0x5") ;;
 	none) GPU_ARGS=() ;;
 	*)    GPU_ARGS=(-global virtio-mmio.force-legacy=false
-	                -device "virtio-gpu-device,xres=1280,yres=720") ;;
+	                -device "virtio-gpu-device,xres=$XRES,yres=$YRES") ;;
 esac
 # The service guest still needs its virtio-mmio xART disk.  QEMU's
 # virtio-mmio defaults to the *legacy* (version 1) transport, which a kernel

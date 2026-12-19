@@ -7,8 +7,11 @@
  * Drawn on the firmware GOP framebuffer before ExitBootServices.  Entries are
  * discovered from every SimpleFileSystem volume UEFI exposes: a volume with a
  * \gatehouse\kernel is a macOS entry, and every *.efi under \EFI is offered as
- * a chainload target.  The UI is original; it follows the macOS/OpenCanopy
- * picker grammar (icon grid, dark translucent chrome, bottom credits).
+ * a chainload target.  The UI is original but modelled closely on
+ * OpenCanopy's dark theme: a black backdrop, one centred row of round entry
+ * buttons with the label underneath, a circular "selector" button under the
+ * chosen entry, scroll arrows when the row overflows, and round action
+ * buttons along the bottom.
  */
 #include "gh.h"
 #include "config.h"
@@ -20,6 +23,9 @@
 
 static int pk_strcaseeq_u16(const CHAR16 *a, const CHAR16 *b);
 static void pk_copy_u16(CHAR16 *dst, u64 cap, const CHAR16 *src);
+
+static int pk_imin(int a, int b) { return a < b ? a : b; }
+static int pk_imax(int a, int b) { return a > b ? a : b; }
 
 /* ------------------------------------------------------------------ */
 /* Small ASCII helpers                                                */
@@ -324,19 +330,21 @@ static void pk_make_efi_label(const char *name, const char *dir,
 
 struct pk_layout {
 	int margin;
-	int top;
 	int bottom_h;
 	int tiny_scale;
 	int label_scale;
-	int icon;
-	int gap;
-	int cell_w;
-	int cols;
+	int disc;	/* entry button diameter */
+	int cell_w;	/* horizontal pitch of one entry */
+	int cols;	/* == number of entries: the row never wraps */
 	int rows;
-	int card_h;
+	int first;	/* first visible entry (row scrolls horizontally) */
+	int vis;	/* number of entries that fit on screen */
+	int card_h;	/* disc + label + selector */
 	int grid_x;
 	int grid_y;
-	int btn_w;
+	int sel_r;	/* selector button radius */
+	int arrow_r;	/* scroll arrow button radius */
+	int btn_w;	/* round action buttons: btn_w == btn_h */
 	int btn_h;
 	int btn_gap;
 	int btn_x;
@@ -1044,6 +1052,97 @@ static void pk_fill_circle(struct pk_ctx *c, int cx, int cy, int r, u32 rgb)
 				pk_put_pixel(c, cx + xx, cy + yy, rgb);
 }
 
+/* Coverage (0..255) of a pixel at squared distance d2 from the centre of a
+ * circle of radius r.  Linear across a one-pixel band: cheap anti-aliasing
+ * without needing sqrt in a freestanding build. */
+static u32 pk_cov(int d2, int r)
+{
+	int in, out;
+
+	if (r < 1)
+		r = 1;
+	in = (r - 1) * (r - 1);
+	out = (r + 1) * (r + 1);
+	if (d2 <= in)
+		return 255;
+	if (d2 >= out)
+		return 0;
+	return (u32)((out - d2) * 255 / (4 * r));
+}
+
+static void pk_aa_disc(struct pk_ctx *c, int cx, int cy, int r, u32 rgb,
+    u32 a)
+{
+	int yy, xx;
+
+	for (yy = -r - 1; yy <= r + 1; yy++) {
+		for (xx = -r - 1; xx <= r + 1; xx++) {
+			u32 cov = pk_cov(xx * xx + yy * yy, r);
+
+			if (!cov)
+				continue;
+			cov = cov * a / 255;
+			if (cov >= 255)
+				pk_put_pixel(c, cx + xx, cy + yy, rgb);
+			else
+				pk_blend_pixel(c, cx + xx, cy + yy, rgb, cov);
+		}
+	}
+}
+
+/* Ring of thickness th.  When gw > 0, pixels on the (gx, gy) side (a
+ * direction scaled by 100) within gw of that axis are skipped, leaving a gap
+ * in the ring (used by the power and restart glyphs). */
+static void pk_aa_arc(struct pk_ctx *c, int cx, int cy, int r, int th,
+    u32 rgb, u32 a, int gx, int gy, int gw)
+{
+	int yy, xx;
+
+	for (yy = -r - 1; yy <= r + 1; yy++) {
+		for (xx = -r - 1; xx <= r + 1; xx++) {
+			int d2 = xx * xx + yy * yy;
+			u32 cov = pk_cov(d2, r);
+
+			if (!cov)
+				continue;
+			if (gw > 0 && xx * gx + yy * gy > 0) {
+				int cr = xx * gy - yy * gx;
+
+				if (cr < 0)
+					cr = -cr;
+				if (cr / 100 < gw)
+					continue;
+			}
+			cov = cov * (255 - pk_cov(d2, r - th)) / 255;
+			if (cov)
+				pk_blend_pixel(c, cx + xx, cy + yy, rgb,
+				    cov * a / 255);
+		}
+	}
+}
+
+static void pk_aa_ring(struct pk_ctx *c, int cx, int cy, int r, int th,
+    u32 rgb, u32 a)
+{
+	pk_aa_arc(c, cx, cy, r, th, rgb, a, 0, 0, 0);
+}
+
+static void pk_thick_line(struct pk_ctx *c, int x0, int y0, int x1, int y1,
+    int rad, u32 rgb)
+{
+	int dx = x1 - x0, dy = y1 - y0;
+	int steps = dx < 0 ? -dx : dx;
+	int s;
+
+	if ((dy < 0 ? -dy : dy) > steps)
+		steps = dy < 0 ? -dy : dy;
+	if (steps < 1)
+		steps = 1;
+	for (s = 0; s <= steps; s++)
+		pk_aa_disc(c, x0 + dx * s / steps, y0 + dy * s / steps, rad,
+		    rgb, 255);
+}
+
 static int pk_text_w(const char *s, int scale)
 {
 	return (int)gh_strlen(s) * GH_PICKER_FONT_W * scale;
@@ -1116,46 +1215,14 @@ static void pk_text_right(struct pk_ctx *c, int rx, int y, const char *s,
 static void pk_background(struct pk_ctx *c)
 {
 	int x, y;
-	u64 w = (u64)c->w, h = (u64)c->h;
 
+	/* OpenCanopy's dark variant: black, with a barely-there lift toward
+	 * the bottom so the buttons do not float on a dead-flat plane. */
 	for (y = 0; y < c->h; y++) {
-		for (x = 0; x < c->w; x++) {
-			u64 gx, gy;
-			int r, g, b;
-			u32 rgb;
+		u32 v = (u32)(2 + y * 9 / (c->h ? c->h : 1));
+		u32 rgb = (v << 16) | (v << 8) | v;
 
-			/* Vertical night gradient with two soft colour blooms. */
-			r = 7 + (int)(y * 9 / (h ? (int)h : 1));
-			g = 10 + (int)(y * 13 / (h ? (int)h : 1));
-			b = 20 + (int)(y * 24 / (h ? (int)h : 1));
-			gx = (u64)x * 1000 / w;
-			gy = (u64)y * 1000 / h;
-			{
-				u64 dx = (gx - 360) * (gx - 360);
-				u64 dy = (gy - 380) * (gy - 380);
-				u64 d = dx + dy;
-				if (d < 90000) {
-					int k = (int)((90000 - d) / 1400);
-					r += k / 5;
-					g += k / 3;
-					b += k / 2;
-				}
-			}
-			{
-				u64 dx = (gx - 760) * (gx - 760);
-				u64 dy = (gy - 760) * (gy - 760);
-				u64 d = dx + dy;
-				if (d < 70000) {
-					int k = (int)((70000 - d) / 1500);
-					r += k / 3;
-					g += k / 6;
-					b += k / 4;
-				}
-			}
-			if (r > 255) r = 255;
-			if (g > 255) g = 255;
-			if (b > 255) b = 255;
-			rgb = ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+		for (x = 0; x < c->w; x++) {
 			if (c->bg)
 				c->bg[(u64)y * c->w + x] = pk_pix(rgb, c->fmt);
 			else
@@ -1311,165 +1378,112 @@ static void pk_icon_macos(struct pk_ctx *c, int x, int y, int s,
 	    y + pad + size * 72 / 100, "macOS", ms, 0xffffff);
 }
 
-static void pk_icon_gear(struct pk_ctx *c, int cx, int cy, int r, u32 rgb)
+static void pk_icon_gear(struct pk_ctx *c, int cx, int cy, int r, u32 rgb,
+    u32 hole)
 {
-	int i;
+	static const int dir[8][2] = {
+		{ 100, 0 }, { 71, 71 }, { 0, 100 }, { -71, 71 },
+		{ -100, 0 }, { -71, -71 }, { 0, -100 }, { 71, -71 },
+	};
+	int i, t = pk_imax(1, r / 4);
 
-	for (i = 0; i < 8; i++) {
-		static const int dx[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
-		static const int dy[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
-
-		pk_fill_circle(c, cx + dx[i] * r * 4 / 5,
-		    cy + dy[i] * r * 4 / 5, r / 4, rgb);
-	}
-	pk_fill_circle(c, cx, cy, r * 4 / 5, rgb);
-	pk_fill_circle(c, cx, cy, r * 2 / 5, 0x151922);
+	for (i = 0; i < 8; i++)
+		pk_thick_line(c, cx + dir[i][0] * r * 70 / 10000,
+		    cy + dir[i][1] * r * 70 / 10000,
+		    cx + dir[i][0] * r * 100 / 10000,
+		    cy + dir[i][1] * r * 100 / 10000, t, rgb);
+	pk_aa_disc(c, cx, cy, r * 78 / 100, rgb, 255);
+	pk_aa_disc(c, cx, cy, pk_imax(1, r * 30 / 100), hole, 255);
 }
 
 static void pk_icon_restart(struct pk_ctx *c, int cx, int cy, int r, u32 rgb)
 {
-	int a;
+	int th = pk_imax(2, r / 5);
+	int tx = cx + r * 42 / 100, ty = cy - r * 91 / 100;	/* arrow tip */
+	int w = pk_imax(2, r * 50 / 100);
 
-	/* Draw a circular arrow with line segments. */
-	{
-		int prev_x = 0, prev_y = 0;
-		int first = 1;
-
-		for (a = -50; a <= 205; a += 8) {
-			/* 16-entry quarter-circle table is enough at icon size */
-			int deg = (a % 360 + 360) % 360;
-			int q = deg / 90;
-			int t = deg % 90;
-			int tx = (t * 100) / 90;
-			int px, py;
-			/* Approximate cos/sin with parabolic curves. */
-			int cxv = 100 - (tx * tx) / 100;
-			int sxv = (200 * tx - tx * tx) / 100;
-
-			if (q == 0) { px = cxv; py = -sxv; }
-			else if (q == 1) { px = -sxv; py = -cxv; }
-			else if (q == 2) { px = -cxv; py = sxv; }
-			else { px = sxv; py = cxv; }
-			px = cx + px * r / 100;
-			py = cy + py * r / 100;
-			if (!first) {
-				int dx = px - prev_x, dy = py - prev_y;
-				int steps = dx < 0 ? -dx : dx;
-
-				if ((dy < 0 ? -dy : dy) > steps)
-					steps = dy < 0 ? -dy : dy;
-				if (steps < 1)
-					steps = 1;
-				{
-					int s;
-					for (s = 0; s <= steps; s++)
-						pk_fill_circle(c,
-						    prev_x + dx * s / steps,
-						    prev_y + dy * s / steps,
-						    r / 8, rgb);
-				}
-			}
-			prev_x = px;
-			prev_y = py;
-			first = 0;
-		}
-	}
-	/* arrow head */
-	pk_fill_circle(c, cx + r * 2 / 3, cy - r * 2 / 3, r / 3, rgb);
-	pk_fill_circle(c, cx + r * 2 / 3 - r / 5, cy - r * 2 / 3 - r / 5,
-	    r / 3, rgb);
+	/* Open ring, gap on the upper right; arrow head at the gap's edge. */
+	pk_aa_arc(c, cx, cy, r, th, rgb, 255, 74, -67, r * 40 / 100);
+	pk_thick_line(c, tx + r * 14 / 100, ty + r * 6 / 100,
+	    tx - w * 91 / 100 - w * 42 / 100 / 2, ty - w * 42 / 100 + w * 91 / 100 / 2,
+	    pk_imax(1, th / 2), rgb);
+	pk_thick_line(c, tx + r * 14 / 100, ty + r * 6 / 100,
+	    tx - w * 91 / 100 * 3 / 10 + w * 42 / 100, ty + w * 91 / 100 * 7 / 10,
+	    pk_imax(1, th / 2), rgb);
 }
 
 static void pk_icon_power(struct pk_ctx *c, int cx, int cy, int r, u32 rgb)
 {
-	int a;
+	int th = pk_imax(2, r / 5);
 
-	for (a = -55; a <= 235; a += 10) {
-		int deg = (a % 360 + 360) % 360;
-		int q = deg / 90;
-		int t = deg % 90;
-		int tx = (t * 100) / 90;
-		int px, py;
-		int cxv = 100 - (tx * tx) / 100;
-		int sxv = (200 * tx - tx * tx) / 100;
-
-		if (q == 0) { px = cxv; py = -sxv; }
-		else if (q == 1) { px = -sxv; py = -cxv; }
-		else if (q == 2) { px = -cxv; py = sxv; }
-		else { px = sxv; py = cxv; }
-		pk_fill_circle(c, cx + px * r / 100, cy + py * r / 100, r / 7,
-		    rgb);
-	}
-	pk_fill_rect(c, cx - r / 9, cy - r - r / 6, r * 2 / 9, r * 4 / 5, rgb);
+	pk_aa_arc(c, cx, cy, r, th, rgb, 255, 0, -100, r * 40 / 100);
+	pk_thick_line(c, cx, cy - r * 115 / 100, cx, cy - r * 15 / 100,
+	    pk_imax(1, th / 2), rgb);
 }
 
 /* ------------------------------------------------------------------ */
 /* Layout and rendering                                               */
 
-static int pk_imin(int a, int b) { return a < b ? a : b; }
-static int pk_imax(int a, int b) { return a > b ? a : b; }
 
 static void pk_make_layout(struct pk_ctx *c)
 {
 	struct pk_layout *l = &c->lay;
 	int n = c->nentries;
-	int avail_w, avail_h, cols, rows;
+	int i, maxlw = 0, avail_w, bd, gap;
 
 	l->margin = pk_imax(12, c->w / 28);
 	l->bottom_h = pk_imax(34, c->h / 15);
-	l->tiny_scale = c->h >= 1000 ? 2 : 1;
-	l->label_scale = c->h >= 900 ? 2 : 1;
-	l->top = c->h / 12;
-	l->icon = c->h * 16 / 100;
-	l->gap = l->icon / 2 + 8;
-	cols = n > 0 ? ((c->w - 2 * l->margin + l->gap) / (l->icon + l->gap)) : 1;
-	cols = pk_imax(1, pk_imin(cols, 5));
-	if (n > 0 && cols > n)
-		cols = n;
-	rows = n > 0 ? (n + cols - 1) / cols : 0;
-	avail_w = c->w - 2 * l->margin;
-	avail_h = c->h - l->top - l->bottom_h - c->h / 10 - 24;
-	/* Shrink the icons until up to three rows plus labels fit. */
-	for (;;) {
-		int label_h = GH_PICKER_FONT_H * l->label_scale * 2 + 6;
-		int card_h;
+	/* Text scales with the screen (1x at 800p, 2x at 1080p, 4x at 4K). */
+	l->tiny_scale = pk_imax(1, (c->h + 80) / 540);
+	l->label_scale = pk_imax(1, (c->h + 100) / 500);
+	l->disc = pk_imax(40, c->h * 15 / 100);
+	l->sel_r = pk_imax(7, l->disc / 9);
+	l->arrow_r = pk_imax(10, l->disc / 6);
+	for (i = 0; i < n; i++)
+		maxlw = pk_imax(maxlw,
+		    pk_text_w(c->entries[i].label, l->label_scale));
+	gap = l->disc * 3 / 10;
+	l->cell_w = pk_imax(l->disc + gap, maxlw + 28);
 
-		l->gap = l->icon / 2 + 8;
-		l->cell_w = l->icon + l->gap;
-		cols = (avail_w + l->gap) / l->cell_w;
-		cols = pk_imax(1, pk_imin(cols, 5));
-		if (n > 0 && cols > n)
-			cols = n;
-		rows = n > 0 ? (n + cols - 1) / cols : 0;
-		card_h = l->icon + 10 + label_h;
-		l->cols = cols;
-		l->rows = rows;
-		l->card_h = card_h;
-		if (rows * card_h <= avail_h || l->icon <= 48)
-			break;
-		l->icon = l->icon * 9 / 10;
-	}
-	l->grid_x = (c->w - (l->cols * l->cell_w - l->gap)) / 2;
-	l->grid_y = l->top + pk_imax(0, (avail_h -
-	    (l->rows * l->card_h - (l->rows ? 12 : 0))) / 2);
-	l->btn_h = pk_imax(30, c->h / 16);
-	l->btn_w = pk_imax(c->w / 9, pk_text_w("Shut Down", l->tiny_scale) +
-	    l->btn_h + 30);
-	l->btn_gap = pk_imax(8, c->w / 60);
-	l->btn_x = (c->w - (3 * l->btn_w + 2 * l->btn_gap)) / 2;
-	l->btn_y = c->h - l->bottom_h - l->btn_h - c->h / 40;
+	/* One row that scrolls sideways; the arrows live in the margins. */
+	avail_w = c->w - 2 * (l->margin + 2 * l->arrow_r + 12);
+	l->vis = pk_imax(1, avail_w / l->cell_w);
+	if (n > 0 && l->vis > n)
+		l->vis = n;
+	if (c->selected < l->first)
+		l->first = c->selected;
+	if (c->selected >= l->first + l->vis)
+		l->first = c->selected - l->vis + 1;
+	if (l->first > n - l->vis)
+		l->first = n - l->vis;
+	if (l->first < 0)
+		l->first = 0;
+	l->cols = n > 0 ? n : 1;
+	l->rows = n > 0 ? 1 : 0;
+
+	l->card_h = l->disc + 16 + GH_PICKER_FONT_H * l->label_scale + 4 +
+	    GH_PICKER_FONT_H * l->tiny_scale + 16 + 2 * l->sel_r;
+	l->grid_x = (c->w - l->vis * l->cell_w) / 2;
+	l->grid_y = pk_imax(8, (c->h - l->card_h) / 2 - c->h / 24);
+
+	/* Round Settings / Restart / Shut Down buttons, centred at the foot. */
+	bd = pk_imax(28, c->h * 5 / 100);
+	l->btn_w = bd;
+	l->btn_h = bd;
+	l->btn_gap = bd * 6 / 10;
+	l->btn_x = (c->w - (3 * bd + 2 * l->btn_gap)) / 2;
+	l->btn_y = c->h - l->bottom_h - bd -
+	    (GH_PICKER_FONT_H * l->tiny_scale + 8) - c->h / 40;
 }
 
 static void pk_entry_rect(const struct pk_ctx *c, int idx, int *x, int *y,
     int *w, int *h)
 {
 	const struct pk_layout *l = &c->lay;
-	int col = idx % l->cols;
-	int row = idx / l->cols;
 
-	*x = l->grid_x + col * l->cell_w;
-	*y = l->grid_y + row * l->card_h;
-	*w = l->icon;
+	*x = l->grid_x + (idx - l->first) * l->cell_w;
+	*y = l->grid_y;
+	*w = l->cell_w;
 	*h = l->card_h;
 }
 
@@ -1487,6 +1501,18 @@ static void pk_btn_rect(const struct pk_ctx *c, int idx, int *x, int *y,
 static int pk_hit(int mx, int my, int x, int y, int w, int h)
 {
 	return mx >= x && my >= y && mx < x + w && my < y + h;
+}
+
+static void pk_arrow_rect(const struct pk_ctx *c, int right, int *x, int *y,
+    int *w, int *h)
+{
+	const struct pk_layout *l = &c->lay;
+	int d = 2 * l->arrow_r;
+
+	*w = d;
+	*h = d;
+	*x = right ? c->w - l->margin - d : l->margin;
+	*y = l->grid_y + l->disc / 2 - l->arrow_r;
 }
 
 static void pk_settings_panel(const struct pk_ctx *c, int *px, int *py,
@@ -1564,55 +1590,109 @@ static void pk_draw_main(struct pk_ctx *c)
 	struct pk_layout *l = &c->lay;
 	char ver[8], tver[8], lver[8];
 	char line[160];
-	int i;
+	int i, hint_y;
 
 	if (c->bg)
 		pk_blit_bg(c);
 	else
 		pk_background(c);
 	pk_make_layout(c);
-
-	/* Subtle title. */
-	pk_text_center(c, c->w / 2, c->h / 40, "HackintARM", 2,
-	    0xdbe6f5);
+	hint_y = l->btn_y - GH_PICKER_FONT_H * l->tiny_scale - 12;
 
 	if (!c->nentries) {
 		pk_text_center(c, c->w / 2, c->h / 2,
-		    "No bootable volumes found", 2, 0xf2f6ff);
+		    "No bootable volumes found", 2, 0xf2f2f7);
 	} else {
-		for (i = 0; i < c->nentries; i++) {
+		int last = pk_imin(c->nentries, l->first + l->vis);
+		int label_h = GH_PICKER_FONT_H * l->label_scale;
+		int lit = (c->focus == 0);
+
+		for (i = l->first; i < last; i++) {
 			struct gh_picker_entry *e = &c->entries[i];
 			int x, y, w, h;
 			int sel = (i == c->selected);
-			int label_y, icon_x, icon_y;
+			int r = l->disc / 2;
+			int cx, cy, isz, label_y;
 
 			pk_entry_rect(c, i, &x, &y, &w, &h);
+			cx = x + w / 2;
+			cy = y + r;
+
+			/* Entry button: dark disc, bright and haloed when chosen. */
 			if (sel) {
-				pk_blend_round_rect(c, x - l->gap / 4,
-				    y - 6, w + l->gap / 2, h + 12,
-				    pk_imax(12, w / 8), 0x8fb8ff,
-				    c->focus == 0 ? 70 : 35);
-				pk_blend_round_rect(c, x - l->gap / 4,
-				    y - 6, w + l->gap / 2,
-				    pk_imax(4, h / 34), 4,
-				    0xffffff, c->focus == 0 ? 190 : 80);
-			}
-			icon_x = x;
-			icon_y = y;
-			if (e->kind == GH_PICKER_MACOS &&
-			    c->cfg->picker_icon_version && e->has_version) {
-				pk_icon_macos(c, icon_x, icon_y, w, e->version);
-			} else if (e->kind == GH_PICKER_MACOS) {
-				pk_icon_drive(c, icon_x, icon_y, w, e->removable);
+				pk_aa_disc(c, cx, cy, r + 16, 0xffffff,
+				    lit ? 9 : 4);
+				pk_aa_disc(c, cx, cy, r + 10, 0xffffff,
+				    lit ? 14 : 6);
+				pk_aa_disc(c, cx, cy, r + 5, 0xffffff,
+				    lit ? 24 : 10);
+				pk_aa_disc(c, cx, cy, r + 2, 0xffffff,
+				    lit ? 44 : 18);
+				pk_aa_disc(c, cx, cy, r, lit ? 0xe4e4e9 :
+				    0x8a8a90, 255);
 			} else {
-				pk_icon_efi(c, icon_x, icon_y, w);
+				pk_aa_disc(c, cx, cy, r, 0x2e2e32, 255);
+				pk_aa_ring(c, cx, cy, r, 2, 0xffffff, 22);
 			}
-			label_y = icon_y + l->icon + 10;
-			pk_text(c, x + (w - pk_text_w(e->label, l->label_scale)) / 2,
-			    label_y, e->label, l->label_scale, 0xffffff);
-			pk_text(c, x + (w - pk_text_w(e->detail, l->label_scale)) / 2,
-			    label_y + GH_PICKER_FONT_H * l->label_scale + 2,
-			    e->detail, l->label_scale, 0xaab6c8);
+
+			isz = l->disc * 74 / 100;
+			if (e->kind == GH_PICKER_MACOS &&
+			    c->cfg->picker_icon_version && e->has_version)
+				pk_icon_macos(c, cx - isz / 2, cy - isz / 2,
+				    isz, e->version);
+			else if (e->kind == GH_PICKER_MACOS)
+				pk_icon_drive(c, cx - isz / 2, cy - isz / 2,
+				    isz, e->removable);
+			else
+				pk_icon_efi(c, cx - isz / 2, cy - isz / 2, isz);
+
+			label_y = y + l->disc + 16;
+			pk_text_center(c, cx, label_y, e->label, l->label_scale,
+			    sel ? 0xffffff : 0x98989f);
+			if (sel) {
+				int sy = y + h - l->sel_r;
+				int sr = l->sel_r;
+				int t = pk_imax(1, sr / 9);
+				u32 ink = 0x2c2c2e;
+
+				pk_text_center(c, cx, label_y + label_h + 4,
+				    e->detail, l->tiny_scale, 0x8e8e93);
+				/* Selector: round button with an up arrow. */
+				pk_aa_disc(c, cx, sy, sr + 2, 0xffffff,
+				    lit ? 30 : 12);
+				pk_aa_disc(c, cx, sy, sr, lit ? 0xe4e4e9 :
+				    0x6c6c72, 255);
+				pk_thick_line(c, cx, sy + sr * 4 / 10, cx,
+				    sy - sr * 4 / 10, t, ink);
+				pk_thick_line(c, cx, sy - sr * 4 / 10,
+				    cx - sr * 38 / 100,
+				    sy - sr * 4 / 10 + sr * 38 / 100, t, ink);
+				pk_thick_line(c, cx, sy - sr * 4 / 10,
+				    cx + sr * 38 / 100,
+				    sy - sr * 4 / 10 + sr * 38 / 100, t, ink);
+			}
+		}
+
+		/* Scroll arrows when the row overflows the screen. */
+		for (i = 0; i < 2; i++) {
+			int x, y, w, h, cx, cy, ar = l->arrow_r;
+			int hw = ar * 35 / 100, dp = ar * 18 / 100;
+			int tipx, backx, t = pk_imax(1, ar / 10);
+
+			if ((i == 0 && l->first <= 0) ||
+			    (i == 1 && last >= c->nentries))
+				continue;
+			pk_arrow_rect(c, i, &x, &y, &w, &h);
+			cx = x + ar;
+			cy = y + ar;
+			pk_aa_disc(c, cx, cy, ar, 0x2e2e32, 255);
+			pk_aa_ring(c, cx, cy, ar, 2, 0xffffff, 22);
+			tipx = cx + (i ? dp : -dp);
+			backx = cx + (i ? -dp : dp);
+			pk_thick_line(c, backx, cy - hw, tipx, cy, t,
+			    0xf2f2f7);
+			pk_thick_line(c, backx, cy + hw, tipx, cy, t,
+			    0xf2f2f7);
 		}
 	}
 
@@ -1641,53 +1721,63 @@ static void pk_draw_main(struct pk_ctx *c)
 			}
 		}
 		pk_append(msg, sizeof(msg), "s  (any key cancels)");
-		pk_text_center(c, c->w / 2, l->btn_y - 24, msg, 1, 0xcbd8ea);
+		pk_text_center(c, c->w / 2, hint_y, msg, l->tiny_scale,
+		    0xa1a1a8);
 	} else if (c->mode == MODE_MAIN) {
 		if (c->e_armed_until > c->tick && c->nentries > 0 &&
 		    c->entries[c->selected].kind == GH_PICKER_MACOS)
-			pk_text_center(c, c->w / 2, l->btn_y - 24,
+			pk_text_center(c, c->w / 2, hint_y,
 			    "E held: press Enter or click to edit boot arguments",
-			    1, 0x9fd0ff);
+			    l->tiny_scale, 0xd1d1d6);
 		else
-			pk_text_center(c, c->w / 2, l->btn_y - 24,
+			pk_text_center(c, c->w / 2, hint_y,
 			    "Arrows / mouse: select   Enter: boot   E + Enter: edit args   Tab: buttons",
-			    1, 0x9aa8bd);
+			    l->tiny_scale, 0x7c7c82);
 	}
 
-	/* Toolbar buttons. */
+	/* Round action buttons.  The label appears under the focused or
+	 * hovered one, as in OpenCanopy. */
 	{
 		static const char *names[3] = { "Settings", "Restart", "Shut Down" };
 		for (i = 0; i < 3; i++) {
-			int x, y, w, h, on = (c->focus == i + 1);
-			int ix, iy;
+			int x, y, w, h, cx, cy, r, ir;
+			int on = (c->focus == i + 1);
+			u32 face, ink;
 
 			pk_btn_rect(c, i, &x, &y, &w, &h);
-			pk_blend_round_rect(c, x, y, w, h, h / 2,
-			    on ? 0x4b83d1 : 0x303949, on ? 200 : 175);
+			if (c->ptr_has && c->mode == MODE_MAIN &&
+			    pk_hit(c->ptr_x, c->ptr_y, x, y, w, h))
+				on = 1;
+			r = w / 2;
+			cx = x + r;
+			cy = y + r;
+			ir = w * 33 / 100;
+			face = on ? 0xe4e4e9 : 0x2e2e32;
+			ink = on ? 0x1c1c1e : 0xf2f2f7;
 			if (on)
-				pk_blend_round_rect(c, x, y, w, 2, 1,
-				    0xffffff, 190);
-			ix = x + h / 3;
-			iy = y + h / 2;
+				pk_aa_disc(c, cx, cy, r + 4, 0xffffff, 28);
+			pk_aa_disc(c, cx, cy, r, face, 255);
+			if (!on)
+				pk_aa_ring(c, cx, cy, r, 2, 0xffffff, 22);
 			if (i == 0)
-				pk_icon_gear(c, ix, iy, h / 4, 0xf3f7ff);
+				pk_icon_gear(c, cx, cy, ir, ink, face);
 			else if (i == 1)
-				pk_icon_restart(c, ix, iy, h / 4, 0xf3f7ff);
+				pk_icon_restart(c, cx, cy, ir, ink);
 			else
-				pk_icon_power(c, ix, iy, h / 4, 0xf3f7ff);
-			pk_text(c, x + h / 2 + 12, y +
-			    (h - GH_PICKER_FONT_H * l->tiny_scale) / 2,
-			    names[i], l->tiny_scale, 0xf3f7ff);
+				pk_icon_power(c, cx, cy + ir / 8, ir, ink);
+			if (on)
+				pk_text_center(c, cx, y + h + 8, names[i],
+				    l->tiny_scale, 0xf2f2f7);
 		}
 	}
 
-	/* Bottom credits and versions. */
+	/* Bottom credits and versions: present, but out of the way. */
 	{
 		int by = c->h - l->bottom_h +
 		    (l->bottom_h - GH_PICKER_FONT_H * l->tiny_scale) / 2;
 
 		pk_text(c, l->margin, by, "<3 from the team", l->tiny_scale,
-		    0xa9b8cc);
+		    0x636366);
 		line[0] = 0;
 		pk_append(line, sizeof(line), "Gatehouse ");
 		pk_append(line, sizeof(line), gh_version_string(ver));
@@ -1696,7 +1786,7 @@ static void pk_draw_main(struct pk_ctx *c)
 		pk_append(line, sizeof(line), "  |  Lantern ");
 		pk_append(line, sizeof(line), lantern_version_string(lver));
 		pk_text_right(c, c->w - l->margin, by, line, l->tiny_scale,
-		    0xa9b8cc);
+		    0x636366);
 	}
 
 	/* Modal overlays. */
@@ -1705,10 +1795,10 @@ static void pk_draw_main(struct pk_ctx *c)
 
 		pk_blend_rect(c, 0, 0, c->w, c->h, 0x000000, 150);
 		pk_settings_panel(c, &px, &py, &pw, &ph);
-		pk_fill_round_rect(c, px, py, pw, ph, 18, 0x18202e);
-		pk_blend_round_rect(c, px, py, pw, 3, 1, 0x8fb8ff, 130);
+		pk_fill_round_rect(c, px, py, pw, ph, 18, 0x1c1c1e);
+		pk_blend_round_rect(c, px, py, pw, 3, 1, 0xffffff, 40);
 		pk_text(c, px + c->w / 32, py + c->h / 32, "Settings",
-		    2, 0xf3f7ff);
+		    2, 0xf2f2f7);
 		for (row = 0; row < 3; row++) {
 			int x, y, w, h;
 			int on = row == c->settings_sel;
@@ -1716,54 +1806,54 @@ static void pk_draw_main(struct pk_ctx *c)
 
 			pk_settings_row_rect(c, row, &x, &y, &w, &h);
 			pk_blend_round_rect(c, x, y, w, h, 10,
-			    on ? 0x3d6aa7 : 0x232d3e, on ? 220 : 180);
+			    on ? 0x48484d : 0x2c2c2e, on ? 220 : 180);
 			if (row == 0) {
 				pk_append(val, sizeof(val),
 				    "Use macOS version icon");
-				pk_text(c, x + 16, y + 8, val, 1, 0xf3f7ff);
+				pk_text(c, x + 16, y + 8, val, 1, 0xf2f2f7);
 				if (c->have_version) {
 					char sub[96] = "Detected: macOS ";
 					pk_append(sub, sizeof(sub), c->version);
 					pk_append(sub, sizeof(sub),
 					    " (auto-detected from kernel)");
 					pk_text(c, x + 16, y + h - 20, sub,
-					    1, 0xaab6c8);
+					    1, 0x8e8e93);
 				} else {
 					pk_text(c, x + 16, y + h - 20,
 					    "No macOS version detected",
-					    1, 0xaab6c8);
+					    1, 0x8e8e93);
 				}
 				pk_text_right(c, x + w - 16, y + h / 2 - 8,
 				    c->cfg->picker_icon_version ? "ON" : "OFF",
 				    1, c->cfg->picker_icon_version ?
-				    0x76e29b : 0xb7c2d3);
+				    0x30d158 : 0x98989f);
 			} else if (row == 1) {
 				pk_append(val, sizeof(val),
 				    "Play startup sound");
-				pk_text(c, x + 16, y + 8, val, 1, 0xf3f7ff);
+				pk_text(c, x + 16, y + 8, val, 1, 0xf2f2f7);
 				if (c->startup_name[0]) {
 					char sub[96] = "File: ";
 					pk_append(sub, sizeof(sub),
 					    c->startup_name);
 					pk_text(c, x + 16, y + h - 20, sub,
-					    1, 0xaab6c8);
+					    1, 0x8e8e93);
 				} else {
 					pk_text(c, x + 16, y + h - 20,
 					    "No startup.wav / startup.mp3 on ESP",
-					    1, 0xaab6c8);
+					    1, 0x8e8e93);
 				}
 				pk_text_right(c, x + w - 16, y + h / 2 - 8,
 				    c->cfg->boot_chime ? "ON" : "OFF", 1,
-				    c->cfg->boot_chime ? 0x76e29b : 0xb7c2d3);
+				    c->cfg->boot_chime ? 0x30d158 : 0x98989f);
 			} else {
 				pk_text(c, x + (w - pk_text_w("Close", 1)) / 2,
 				    y + (h - GH_PICKER_FONT_H) / 2,
-				    "Close", 1, 0xf3f7ff);
+				    "Close", 1, 0xf2f2f7);
 			}
 		}
 		pk_text_center(c, c->w / 2, py + ph - c->h / 28,
 		    "Up/Down: select   Enter/Space: toggle    Esc: back",
-		    1, 0x93a3ba);
+		    1, 0x8e8e93);
 	}
 
 	if (c->mode == MODE_EDITOR) {
@@ -1777,8 +1867,8 @@ static void pk_draw_main(struct pk_ctx *c)
 
 		pk_blend_rect(c, 0, 0, c->w, c->h, 0x000000, 155);
 		pk_editor_panel(c, &px, &py, &pw, &ph);
-		pk_fill_round_rect(c, px, py, pw, ph, 18, 0x18202e);
-		pk_blend_round_rect(c, px, py, pw, 3, 1, 0x8fb8ff, 130);
+		pk_fill_round_rect(c, px, py, pw, ph, 18, 0x1c1c1e);
+		pk_blend_round_rect(c, px, py, pw, 3, 1, 0xffffff, 40);
 		{
 			char title[96] = "Boot arguments";
 			if (c->have_version) {
@@ -1786,15 +1876,15 @@ static void pk_draw_main(struct pk_ctx *c)
 				pk_append(title, sizeof(title), c->version);
 			}
 			pk_text(c, px + c->w / 32, py + ty, title, 2,
-			    0xf3f7ff);
+			    0xf2f2f7);
 		}
 		tx = px + c->w / 32;
 		tw = pw - 2 * (c->w / 32);
 		ty = py + pk_imax(64, c->h / 10);
 		pk_fill_round_rect(c, tx, ty, tw, ph - (ty - py) - c->h / 6, 10,
-		    0x0d121b);
+		    0x0c0c0e);
 		pk_text(c, tx + 14, ty + 10, "User boot arguments:", 1,
-		    0x93a3ba);
+		    0x8e8e93);
 		/* Show the tail around the caret when the line is long. */
 		if (c->editor_pos > max_chars - 4)
 			shown_start = c->editor_pos - (max_chars - 4);
@@ -1805,33 +1895,33 @@ static void pk_draw_main(struct pk_ctx *c)
 			    n < (int)sizeof(vis) - 1; i++)
 				vis[n++] = c->editor[i];
 			vis[n] = 0;
-			pk_text(c, tx + 14, ty + 34, vis, scale, 0xf3f7ff);
+			pk_text(c, tx + 14, ty + 34, vis, scale, 0xf2f2f7);
 			if ((c->tick / 50) % 2 == 0) {
 				int caret = (c->editor_pos - shown_start) *
 				    GH_PICKER_FONT_W * scale;
 				pk_fill_rect(c, tx + 14 + caret, ty + 34,
 				    pk_imax(2, scale), GH_PICKER_FONT_H * scale,
-				    0x8fb8ff);
+				    0xffffff);
 			}
 			if (shown_start > 0)
 				pk_text(c, tx + 14, ty + 34 + GH_PICKER_FONT_H *
 				    scale + 6,
-				    "... (showing end of line)", 1, 0x93a3ba);
+				    "... (showing end of line)", 1, 0x8e8e93);
 		}
 		pk_text(c, tx + 14, ty + 34 + GH_PICKER_FONT_H * scale + 26,
 		    "Enter: boot with these args    Esc: cancel    Backspace: delete",
-		    1, 0x9aa8bd);
+		    1, 0x7c7c82);
 		pk_text(c, tx + 14, ty + 34 + GH_PICKER_FONT_H * scale + 48,
 		    "Edits apply to this boot only; config.txt is not modified.",
-		    1, 0x7f8ea5);
+		    1, 0x636366);
 		pk_editor_button_rect(c, 0, &bx, &by, &bw, &bh);
-		pk_blend_round_rect(c, bx, by, bw, bh, bh / 2, 0x3f7ad1, 235);
+		pk_blend_round_rect(c, bx, by, bw, bh, bh / 2, 0xe4e4e9, 245);
 		pk_text(c, bx + (bw - pk_text_w("Boot", 1)) / 2,
-		    by + (bh - GH_PICKER_FONT_H) / 2, "Boot", 1, 0xffffff);
+		    by + (bh - GH_PICKER_FONT_H) / 2, "Boot", 1, 0x1c1c1e);
 		pk_editor_button_rect(c, 1, &bx, &by, &bw, &bh);
-		pk_blend_round_rect(c, bx, by, bw, bh, bh / 2, 0x394355, 235);
+		pk_blend_round_rect(c, bx, by, bw, bh, bh / 2, 0x3a3a3c, 235);
 		pk_text(c, bx + (bw - pk_text_w("Cancel", 1)) / 2,
-		    by + (bh - GH_PICKER_FONT_H) / 2, "Cancel", 1, 0xdce5f2);
+		    by + (bh - GH_PICKER_FONT_H) / 2, "Cancel", 1, 0xf2f2f7);
 	}
 
 	pk_draw_cursor(c);
@@ -2130,12 +2220,29 @@ static void pk_handle_click(struct pk_ctx *c, int mx, int my)
 	if (c->mode == MODE_MAIN) {
 		struct pk_layout *l = &c->lay;
 
-		for (i = 0; i < c->nentries; i++) {
+		for (i = 0; i < 2; i++) {
+			int x, y, w, h;
+
+			pk_arrow_rect(c, i, &x, &y, &w, &h);
+			if (!pk_hit(mx, my, x, y, w, h))
+				continue;
+			if (i == 0 && l->first > 0) {
+				c->selected = l->first - 1;
+				c->dirty = 1;
+				return;
+			}
+			if (i == 1 && l->first + l->vis < c->nentries) {
+				c->selected = l->first + l->vis;
+				c->dirty = 1;
+				return;
+			}
+		}
+		for (i = l->first; i < c->nentries && i < l->first + l->vis;
+		    i++) {
 			int x, y, w, h;
 
 			pk_entry_rect(c, i, &x, &y, &w, &h);
-			if (pk_hit(mx, my, x - l->gap / 4, y - 6,
-			    w + l->gap / 2, h + 12)) {
+			if (pk_hit(mx, my, x, y, w, h)) {
 				int armed = c->e_armed_until > c->tick;
 
 				c->selected = i;
