@@ -1,5 +1,12 @@
 # HackintARM
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/svg/lockup-horizontal-white.svg">
+    <img alt="HackintARM" src="docs/branding/svg/lockup-horizontal-black.svg" width="440">
+  </picture>
+</p>
+
 **Run macOS on ARM computers Apple never made.**
 
 HackintARM boots a real, unmodified macOS on non-Apple AArch64 hardware. It
