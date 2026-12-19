@@ -44,7 +44,7 @@ The template in the repository is
 | `picker` | `1` | bool | Show Gatehouse's graphical boot picker. `off` boots macOS directly. |
 | `picker-timeout` | `10` | int 0–600 | Auto-boot countdown in seconds; `0` waits for a choice. Any input cancels it. Alias: `picker_timeout`. |
 | `picker-icon` | `generic` | string | `generic` uses the hard-drive/removable icon; `version` uses the auto-detected macOS version icon. Saved from the picker's Settings panel to `\gatehouse\picker.txt`. Alias: `picker_icon`. |
-| `boot-chime` | `0` | bool | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
+| `boot-chime` | `1` | bool | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
 | `chime-max` | `30` | int 0–600 | Maximum startup-sound length in seconds (also capped by the decoder buffer). Alias: `chime_max`. |
 | `audio` | `auto` | string | Startup-sound backend: `auto`, `hda`, `i2s`, `tdm` or `none`. `auto` picks the machine's I2S/TDM controller when configured, otherwise PCI HDA. |
 | `serial` | `3` | int 0–3 | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd. |

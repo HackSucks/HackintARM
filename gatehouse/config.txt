@@ -48,9 +48,10 @@ picker-timeout=10
 picker-icon=generic
 
 # Play `\startup.wav` or `\startup.mp3` from the ESP (root or \gatehouse)
-# before booting macOS.  `audio` is auto|hda|i2s|tdm|none; auto uses the
-# machine's I2S/TDM controller when it has one, otherwise PCI HDA.
-boot-chime=0
+# before booting macOS.  Enabled by default; set 0 or toggle it off in the
+# picker's Settings panel to boot silently.  `audio` is auto|hda|i2s|tdm|none;
+# auto uses the machine's I2S/TDM controller when it has one, otherwise PCI HDA.
+boot-chime=1
 audio=auto
 # chime-max=30
 

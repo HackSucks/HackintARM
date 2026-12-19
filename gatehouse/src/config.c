@@ -128,7 +128,7 @@ void gh_config_defaults(struct gh_config *c)
 	c->picker = 1;
 	c->picker_timeout = 10;
 	c->picker_icon_version = 0;
-	c->boot_chime = 0;
+	c->boot_chime = 1;
 	c->audio = GH_AUDIO_AUTO;
 	c->chime_max = 30;
 }

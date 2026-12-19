@@ -25,7 +25,7 @@ Unknown keys are ignored.
 | `picker` | `1` | Show the graphical boot picker before booting macOS. `off` restores the direct-to-macOS boot. |
 | `picker-timeout` | `10` | Auto-boot countdown in seconds. `0` waits for a choice. Any keyboard/pointer input cancels the countdown. Alias: `picker_timeout`. |
 | `picker-icon` | `generic` | macOS entry artwork: `generic` (hard-drive or removable icon) or `version` (the auto-detected macOS version icon). The picker's Settings panel also changes this and saves it in `\gatehouse\picker.txt`. Alias: `picker_icon`. |
-| `boot-chime` | `0` | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
+| `boot-chime` | `1` | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
 | `chime-max` | `30` | Maximum startup-sound duration in seconds (also bounded by the decoder's buffer). Alias: `chime_max`. |
 | `audio` | `auto` | Audio backend for the startup sound: `auto`, `hda`, `i2s`, `tdm` or `none`. `auto` uses the machine's I2S/TDM controller when it has one, otherwise PCI HDA. |
 | `serial` | `3` | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd, so only `3` allows a serial shell. |
