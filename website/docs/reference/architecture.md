@@ -42,6 +42,8 @@ The UEFI bootloader. Its responsibilities:
 - inject freestanding kexts into an in-memory auxiliary kernel collection;
 - load `lantern-service` (kernel, initramfs, device tree) into a reserved RAM
   window when `service=1`;
+- run incremental 16K→4K shadow page tables when the CPU lacks 16K stage-1
+  support (automatic; completely inactive on 16K-capable CPUs);
 - install Trestle at EL2 and jump to XNU.
 
 The on-disk kernel collection and the macOS disk are never modified.
@@ -105,7 +107,9 @@ Gatehouse and Trestle are built for **one** machine at a time. See
 With `service=1`, Gatehouse reserves a 1 GiB RAM window for `lantern-service`
 below the GPU carveout and trims XNU's memory to end where that window begins.
 Both guests share the same stage-2 tables: DRAM is Normal memory and everything
-else is Device memory.
+else is Device memory. On 4K-only CPUs, XNU's page-table pages are additionally
+mapped read-only so PTE updates trap to EL2 and update the 4K shadow mirror
+incrementally; the service guest and 16K-capable CPUs never use those traps.
 
 The service runs on the first core above XNU's with `overcommit=0`; with
 `overcommit=1` (the default) it is a single vCPU context time-shared on XNU's

@@ -159,7 +159,7 @@ hardware. See [Machines & Boards](../reference/machines.md) and the repository's
 | Requirement | Why it is required | Notes |
 |---|---|---|
 | AArch64 with **EL2** | XNU runs at EL1; Gatehouse/Trestle run at EL2 | Most modern AArch64 application SoCs have EL2 |
-| **16 KiB stage-1 granule** | macOS arm64 userspace and XNU are 16K-only | **Hard filter.** Check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default. 4K-only cores are excluded from XNU. |
+| **16 KiB stage-1 granule, or 4K shadow support** | macOS arm64 userspace and XNU are 16K-only | Direct on 16K cores (check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default). 4K-only cores use Gatehouse's incremental 16K→4K shadow page tables automatically. |
 | PAC support, or a CPU the PAC patch path handles | System binaries are arm64e | Native PAuth (Armv9) needs no patch; Cortex-A76-class CPUs use the identity PAC rewriter. |
 | GICv2 or GICv3 | XNU's VMApple kernel binds `AppleARMGICv2` / `AppleARMGICv3` | No Apple AIC shim is needed for the VMApple kernel |
 | UEFI, or another way to start Gatehouse | The loader is a PE32+ UEFI application | Locked secure-boot SoCs are out |
@@ -177,7 +177,7 @@ hardware. See [Machines & Boards](../reference/machines.md) and the repository's
 | **Rockchip RK3588** | 4× Cortex-A76 + 4× Cortex-A55 | yes (A76) | no (PAC patch path) | GIC-600 (GICv3) | <span class="status-planned">Planned</span> |
 | **Snapdragon X Elite** | Oryon | yes | yes | GICv3 | <span class="status-planned">Planned / candidate</span> |
 | **Armv9 SBC/laptop** | Cortex-X2 / A7xx | yes | yes | GICv3 | <span class="status-planned">Ideal if available</span> |
-| **Kirin 710A tablet** | Cortex-A73/A53 | **no** | no | — | <span class="status-no">Excluded from XNU</span> (service-only at best) |
+| **Kirin 710A tablet** | Cortex-A73/A53 | **no** | no | — | <span class="status-planned">Planned (4K shadow)</span> (no physical board yet) |
 
 !!! warning "No board has booted macOS yet"
 
@@ -191,6 +191,9 @@ hardware. See [Machines & Boards](../reference/machines.md) and the repository's
 - **Supported today:** x86-64 Linux host + QEMU `virt` + EDK2 AAVMF + macOS
   27.0/27.3 VMApple IPSW.
 - **Not supported:** Arm hosts, macOS/Windows build hosts, physical boards,
-  4K-page-only CPUs, audio/WiFi/Ethernet, laptop input.
+  audio/WiFi/Ethernet, laptop input.
+- **4K-only CPUs:** supported by Gatehouse's incremental shadow page tables
+  (automatic when `ID_AA64MMFR0_EL1.TGran16 == 0`), validated under QEMU with
+  `shadow=force`; no physical 4K-only board has been booted yet.
 - **Next hardware:** see [Supported Devices](supported-devices.md) and
   [Machines & Boards](../reference/machines.md).

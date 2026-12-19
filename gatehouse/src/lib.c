@@ -5,6 +5,7 @@
  * gatehouse/src/lib.c - freestanding string/memory helpers + logging.
  */
 #include "gh.h"
+#include "shadow.h"
 #include "version.h"
 
 /* SMP handoff: gh_secondary_args is filled by gh_psci (the release) and read
@@ -1472,6 +1473,10 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	if (ec == ESR_EC_SYSREG) {
 		u32 iss = (u32)(esr & 0x1ffffffu);
 		u32 op0 = (iss >> 20) & 3u;
+		u64 shadow_ret;
+
+		if (gh_shadow_sysreg(esr, elr, regs, &shadow_ret))
+			return shadow_ret;
 		u32 op2 = (iss >> 17) & 7u;
 		u32 op1 = (iss >> 14) & 7u;
 		u32 crn = (iss >> 10) & 0xfu;
@@ -1549,6 +1554,15 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		u64 size = 1ull << sas;
 		u64 mask = (size == 8) ? ~0ull : ((1ull << (size * 8)) - 1);
 		int is_write = (int)((iss >> 6) & 1u);
+		u64 shadow_ret;
+
+		/*
+		 * A write to a shadow page-table page (or a lazily released
+		 * read-only table page) is handled by the shadow layer before
+		 * the JIT code-page path below.
+		 */
+		if (gh_shadow_dabt(esr, far, hpfar, elr, regs, &shadow_ret))
+			return shadow_ret;
 
 		/*
 		 * A write to a page we made read-only while executable.  That is
@@ -1742,7 +1756,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	}
 
 	if (ec == ESR_EC_SW_STEP_LOW || ec == ESR_EC_SW_STEP_SAME) {
-		gh_pac_step_done();
+		if (!gh_shadow_step_done())
+			gh_pac_step_done();
 		return elr;
 	}
 

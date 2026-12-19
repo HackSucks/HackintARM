@@ -227,6 +227,8 @@ gh_jump_to_kernel:
 .Lno_overcommit:
 	/* Dedicated-core path: bring the service up on its own core. */
 	bl	gh_service_bringup
+	/* Arm shadow MMU traps if this core lacks a 16K stage-1 walker. */
+	bl	gh_shadow_boot_xnu
 
 	adr	x6, .Lenter
 	msr	elr_el2, x6

@@ -55,6 +55,7 @@ separates what is proven from what is incomplete or unsupported.
 | Co-located `lantern-service` | <span class="status-ok">Working</span> | Time-shares core 0 with XNU; no host process |
 | Durable xART seed | <span class="status-ok">Working</span> | `build/xart.img` via service |
 | Configurable identity | <span class="status-ok">Working</span> | `model`, `chip`, `serial-number` in config.txt |
+| 4K-only CPU shadow page tables | <span class="status-partial">Validated under QEMU `shadow=force`</span> | Automatic incremental 16K→4K translation on `TGran16 == 0`; no physical 4K-only board boot yet |
 
 ## Not working / limitations
 
@@ -72,7 +73,6 @@ separates what is proven from what is incomplete or unsupported.
 | Accelerated 3D performance | <span class="status-partial">Software only under QEMU</span> | Guest lavapipe is slow; TCG is slow |
 | Real Mac-style sleep/wake | <span class="status-no">Not validated</span> | Not part of the tested path |
 | Physical NVMe/SATA/USB storage backends | <span class="status-planned">Planned</span> | Behind future Trestle block backends |
-| 4K-page-only CPUs | <span class="status-no">Excluded</span> | XNU requires 16K granules; no shadow page tables |
 
 ## Known caveats
 

@@ -56,7 +56,7 @@ endif
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
-        src/pci.c
+        src/pci.c src/shadow.c src/shadow_core.c
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o
@@ -97,8 +97,17 @@ LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
            /base:0x40200000 /map:$(TARGET).map
 
-.PHONY: all clean trestle-coff
+.PHONY: all clean trestle-coff test-shadow
 all: $(TARGET)
+
+# Host unit test for the pure 16K walker / 4K shadow emitter (no EL2, no
+# firmware).  Uses the host compiler, not the freestanding target flags.
+HOSTCC ?= cc
+test-shadow:
+	@mkdir -p build
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I src \
+		src/shadow_core.c tests/shadow_test.c -o build/shadow_test
+	./build/shadow_test
 
 $(TARGET): $(OBJS) $(TRESTLE_LIB)
 	$(LD) $(LDFLAGS) $(OBJS) $(TRESTLE_LIB)

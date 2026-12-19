@@ -4,7 +4,7 @@ This is a separate subproject from the XNU bring-up. Linux is not ours; the
 part we design is **this use of it**: a firmware-class service that owns the
 GPU and scanout for Lantern while XNU keeps the whole SoC.
 
-The SoC-side reasons (16K granule, PAC, GIC, ADT) are in
+The SoC-side reasons (16K granule or 4K shadow, PAC, GIC, ADT) are in
 [`baremetal.md`](baremetal.md). This page records the service's own decisions.
 
 ## Shape

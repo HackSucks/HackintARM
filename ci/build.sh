@@ -69,6 +69,9 @@ make -C gatehouse -j"$JOBS"
 python3 machines/gen_gh.py --machine "$MACHINE" --check \
 	-o gatehouse/build/gh_machine.h
 
+step "Host shadow page-table core test"
+make -C gatehouse test-shadow
+
 step "Lantern's reims-vgpu fork (aarch64-musl, what the service links)"
 # The cross-build needs the musl sysroot the service also uses; fetch-deps.sh
 # builds it (and the Linux tree the service kernel is built from).

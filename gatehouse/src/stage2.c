@@ -31,6 +31,7 @@
  * moves the holes without touching this file.
  */
 #include "gh.h"
+#include "shadow.h"
 
 #define S2_DESC_VALID  0x1ull
 #define S2_DESC_TABLE  0x3ull
@@ -324,6 +325,10 @@ void gh_stage2_init(void)
 	gh_s2_vttbr = (u64)s2_l1;
 	gh_s2_vtcr = vtcr;
 
+	/* Detect whether XNU's 16K stage-1 tables need shadowing on this core
+	 * (or whether config.txt forced the path for testing). */
+	gh_shadow_init();
+
 	/*
 	 * Service tables: the same map, plus GIC holes.  The GIC lives in the
 	 * first 1 GiB block (0x0800_0000), which is all Device on every machine
@@ -432,20 +437,40 @@ static void s2_flush_all(void)
 			 "isb\n" ::: "memory");
 }
 
+/* Changing a stage-2 leaf permission also needs the combined stage-1+stage-2
+ * TLB entry invalidated.  `ipas2e1is` only clears stage-2 entries, so follow it
+ * with a stage-1 invalidation for the current VMID, as KVM does.  The barrier
+ * between the two is required: another CPU must not refill a combined entry
+ * from the old stage-2 mapping. */
+static void s2_flush_ipa_list(const u64 *ipas, u32 n)
+{
+	u32 i;
+
+	if (!n)
+		return;
+	__asm__ volatile("dsb ish" ::: "memory");
+	for (i = 0; i < n; i++) {
+		u64 ipa = ipas[i] & ~(S2_PAGE_4K - 1ULL);
+
+		__asm__ volatile("tlbi ipas2e1is, %0"
+		    :: "r"(ipa >> 12) : "memory");
+	}
+	__asm__ volatile("dsb ish\n"
+			 "tlbi vmalle1is\n"
+			 "dsb ish\n"
+			 "isb\n" ::: "memory");
+}
+
 static void s2_flush_ipa(u64 ipa)
 {
-	__asm__ volatile("dsb ish\n"
-			 "tlbi ipas2e1is, %0\n"
-			 "dsb ish\n"
-			 "isb\n" :: "r"(ipa >> 12) : "memory");
+	s2_flush_ipa_list(&ipa, 1);
 }
 
 /* Split the 1 GiB and 2 MiB blocks covering `ipa` down to a 4 KiB page.
  * Returns the L3 entry, or NULL when the tables are exhausted or the IPA is
  * not mapped. */
-static u64 *s2_page_entry(u64 ipa)
+static u64 *s2_page_entry_root(u64 *root, u64 ipa)
 {
-	u64 *root = s2_root();
 	u64 *l2;
 	u64 *l3;
 	u64 e, base, attr;
@@ -497,10 +522,15 @@ static u64 *s2_page_entry(u64 ipa)
 	return &l3[i3];
 }
 
-/* 0 on success, -1 if the IPA has no page descriptor. */
-int gh_stage2_page_state(u64 ipa, int *writable, int *executable)
+static u64 *s2_page_entry(u64 ipa)
 {
-	u64 *p = s2_page_entry(ipa & ~(S2_PAGE_4K - 1));
+	return s2_page_entry_root(s2_root(), ipa);
+}
+
+static int s2_page_state_root(u64 *root, u64 ipa, int *writable,
+    int *executable)
+{
+	u64 *p = s2_page_entry_root(root, ipa & ~(S2_PAGE_4K - 1));
 
 	if (!p)
 		return -1;
@@ -511,9 +541,10 @@ int gh_stage2_page_state(u64 ipa, int *writable, int *executable)
 	return 0;
 }
 
-int gh_stage2_page_set(u64 ipa, int writable, int executable)
+static int s2_page_set_root_noflush(u64 *root, u64 ipa, int writable,
+    int executable)
 {
-	u64 *p = s2_page_entry(ipa & ~(S2_PAGE_4K - 1));
+	u64 *p = s2_page_entry_root(root, ipa & ~(S2_PAGE_4K - 1));
 	u64 e;
 
 	if (!p)
@@ -526,8 +557,51 @@ int gh_stage2_page_set(u64 ipa, int writable, int executable)
 	if (!executable)
 		e |= S2_XN;
 	*p = e;
-	s2_flush_ipa(ipa);
 	return 0;
+}
+
+static int s2_page_set_root(u64 *root, u64 ipa, int writable, int executable)
+{
+	u64 page = ipa & ~(S2_PAGE_4K - 1ULL);
+	int rc = s2_page_set_root_noflush(root, page, writable, executable);
+
+	if (rc == 0)
+		s2_flush_ipa(page);
+	return rc;
+}
+
+/* 0 on success, -1 if the IPA has no page descriptor. */
+int gh_stage2_page_state(u64 ipa, int *writable, int *executable)
+{
+	return s2_page_state_root(s2_root(), ipa, writable, executable);
+}
+
+int gh_stage2_page_set(u64 ipa, int writable, int executable)
+{
+	return s2_page_set_root(s2_root(), ipa, writable, executable);
+}
+
+/* The shadow layer always edits XNU's map, even when it is called from a
+ * context-switch path before gh_vc_cur has been updated away from the
+ * service. */
+int gh_stage2_xnu_page_state(u64 ipa, int *writable, int *executable)
+{
+	return s2_page_state_root(s2_l1, ipa, writable, executable);
+}
+
+int gh_stage2_xnu_page_set(u64 ipa, int writable, int executable)
+{
+	return s2_page_set_root(s2_l1, ipa, writable, executable);
+}
+
+int gh_stage2_xnu_page_set_noflush(u64 ipa, int writable, int executable)
+{
+	return s2_page_set_root_noflush(s2_l1, ipa, writable, executable);
+}
+
+void gh_stage2_xnu_flush_ipa_list(const u64 *ipas, u32 n)
+{
+	s2_flush_ipa_list(ipas, n);
 }
 
 /*

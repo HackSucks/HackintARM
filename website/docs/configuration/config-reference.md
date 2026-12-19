@@ -47,6 +47,7 @@ The template in the repository is
 | `service` | `0` | bool | `1` boots the co-located `lantern-service` as a second EL1 guest beside XNU. The boot harness sets this automatically when `SVC=1`. |
 | `overcommit` | `0` | bool | With `service=1`, `1` time-shares the service on XNU's core 0 instead of reserving a dedicated core. The boot harness sets this when `OCC=1`. |
 | `svc-quantum` | `2` | int 0–1000 | Maximum service slice in milliseconds before Gatehouse returns the core to XNU. `0` disables the service-only timer once XNU is up, so the service yields only at its own WFI. Alias: `svc_quantum`. |
+| `shadow` | `auto` | string | Incremental 16 KiB→4 KiB shadow page tables for XNU. `auto` enables them only on CPUs without 16 KiB stage-1 support (`ID_AA64MMFR0_EL1.TGran16 == 0`) and skips them entirely on 16K-capable CPUs. `force` enables them on a 16K-capable CPU for QEMU/testing; `off` disables them even on 4K-only hardware. Booleans `true`/`on` and `false`/`off` map to `force`/`off`. Shadow traps apply only to XNU, never to the service guest. |
 
 ## Identity keys
 
@@ -211,6 +212,21 @@ The co-located service defaults are managed by the boot harness:
 core before Gatehouse returns it to XNU. `0` makes the service yield only at
 its own WFI after XNU is up; this is an advanced tuning knob.
 
+## Shadow page tables (testing)
+
+On a 4K-only CPU (`ID_AA64MMFR0_EL1.TGran16 == 0`), `shadow=auto` (the default)
+enables Gatehouse's incremental 16K→4K shadow page tables for XNU. On a
+16K-capable CPU, including the QEMU reference target, the shadow path is
+skipped completely and no MMU traps are armed. To exercise the same path on
+QEMU/16K hardware for testing:
+
+```ini
+shadow=force
+```
+
+`shadow=off` disables the path even on 4K-only hardware. The traps are armed
+only while XNU runs; the `lantern-service` guest never uses shadow mode.
+
 ## Complete example files
 
 ### Default reference configuration
@@ -225,6 +241,7 @@ boot-log=1
 boot-logo=1
 serial=3
 debug=0x14e
+shadow=auto
 ```
 
 ### Quiet boot with logo

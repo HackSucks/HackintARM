@@ -23,6 +23,7 @@
  * never mid-EL2-handler, so a single per-core EL2 stack suffices.
  */
 #include "gh.h"
+#include "shadow.h"
 
 /*
  * XNU keeps one context per core.  The service is a uniprocessor guest, so it
@@ -306,6 +307,8 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	SAVE(tpidr_el0, "tpidr_el0");
 	SAVE(tpidr_el1, "tpidr_el1");
 	SAVE(tpidrro_el0, "tpidrro_el0");
+	if (c != &gh_vc_svc)
+		gh_shadow_vcpu_save(gh_core_index(), c);
 	/*
 	 * FP/SIMD was saved in the EL2 trap frame on entry; the C handler may
 	 * have clobbered the live vector registers and FPCR/FPSR.
@@ -322,6 +325,8 @@ static void vcpu_save(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(c->spsr_el1));
 	__asm__ volatile("mrs %0, esr_el1" : "=r"(c->esr_el1));
 	__asm__ volatile("mrs %0, far_el1" : "=r"(c->far_el1));
+	__asm__ volatile("mrs %0, afsr0_el1" : "=r"(c->afsr0_el1));
+	__asm__ volatile("mrs %0, afsr1_el1" : "=r"(c->afsr1_el1));
 	/*
 	 * Per-guest GIC: XNU owns the physical CPU interface; the service owns
 	 * the paravirtual one (pvirq.c).  Neither carries the distributor or
@@ -385,6 +390,8 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	__asm__ volatile("msr spsr_el1, %0" :: "r"(c->spsr_el1));
 	__asm__ volatile("msr esr_el1, %0" :: "r"(c->esr_el1));
 	__asm__ volatile("msr far_el1, %0" :: "r"(c->far_el1));
+	__asm__ volatile("msr afsr0_el1, %0" :: "r"(c->afsr0_el1));
+	__asm__ volatile("msr afsr1_el1, %0" :: "r"(c->afsr1_el1));
 	if (gh_has_pauth) {
 		__asm__ volatile("msr s3_0_c2_c1_0, %0" :: "r"(c->pac[0]));
 		__asm__ volatile("msr s3_0_c2_c1_1, %0" :: "r"(c->pac[1]));
@@ -440,6 +447,9 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 #endif
 		ich_set_hcr(0ull);		/* no virtual CPU interface */
 		gh_pv_lend_enter();
+		/* Never trap the service's MMU registers or TLBIs to the
+		 * shadow layer: only XNU runs with 16K shadow translation. */
+		hcr_and(gh_shadow_hcr_bits());
 		hcr_or(HCR_IMO | HCR_FMO);
 		/*
 		 * Trap the service's WFI: a service that has nothing to do
@@ -460,14 +470,15 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		 * interrupts back out of the distributor, restore the physical
 		 * CPU interface XNU had, and stop the service slice timer.
 		 */
-		hcr_and(HCR_IMO | HCR_FMO | HCR_VI | HCR_VF);
+		hcr_and(HCR_IMO | HCR_FMO | HCR_VI | HCR_VF |
+		    gh_shadow_hcr_bits());
 		ich_set_hcr(0ull);
 		gh_pv_lend_leave();
 		__asm__ volatile("isb");
 		icc_load(c);
 		/* Trap XNU's idle WFI so the core can be lent to the service;
 		 * stop the service quantum so it cannot fire into XNU. */
-		hcr_or(HCR_TWI);
+		hcr_or(HCR_TWI | gh_shadow_hcr_bits());
 		cntp_disarm();
 	}
 	if (gh_have_tcr2) {
@@ -490,6 +501,8 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 	 * would invalidate every other core's XNU entries on every switch.
 	 */
 	__asm__ volatile("isb" ::: "memory");
+	if (c != &gh_vc_svc)
+		gh_shadow_vcpu_load(gh_core_index(), c);
 	__asm__ volatile("msr elr_el2, %0" :: "r"(c->elr));
 	__asm__ volatile("msr spsr_el2, %0" :: "r"(c->spsr));
 	__asm__ volatile("isb");

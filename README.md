@@ -76,7 +76,8 @@ means it's still working rather than stuck.
 
 The goal is for the same code to boot on actual ARM boards. A board needs:
 
-- 16 KiB page support
+- 16 KiB stage-1 page support, or a 4K-only CPU (Gatehouse's incremental
+  shadow page tables are automatic)
 - EL2 virtualization
 - PAC support (or a CPU the PAC patch path handles)
 - GICv2 or GICv3

@@ -496,6 +496,9 @@ gh_secondary_park:				/* x0 = CPU index */
 	isb
 8:
 
+	/* Arm shadow MMU traps for XNU on this core (no-op on 16K cores). */
+	bl	gh_shadow_boot_xnu
+
 	/* XNU's EL1 entry (and the context it passed) for this CPU. */
 	adrp	x4, gh_secondary_args
 	add	x4, x4, :lo12:gh_secondary_args

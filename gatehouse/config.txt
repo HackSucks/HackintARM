@@ -54,3 +54,10 @@ debug=0x14e
 # service=0
 # overcommit=0
 # svc-quantum=2
+
+# Shadow page tables for XNU's 16 KiB stage-1 translation.  `auto` enables
+# Gatehouse's incremental 16K->4K shadow only on CPUs without 16K stage-1
+# support (ID_AA64MMFR0_EL1.TGran16 == 0); 16K-capable CPUs run natively with
+# no traps.  `force` tests the shadow path on QEMU's 16K-capable CPU; `off`
+# disables it even on 4K-only hardware.
+# shadow=auto

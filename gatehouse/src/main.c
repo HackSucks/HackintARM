@@ -12,6 +12,7 @@
  */
 #include "gh.h"
 #include "config.h"
+#include "shadow.h"
 #include "version.h"
 #include "trestle_version.h"
 #include "lantern_version.h"
@@ -1172,6 +1173,7 @@ static int load_and_jump(void)
 		gh_config_describe(&cfg);
 	}
 	gh_overcommit = cfg.overcommit;
+	gh_shadow_request = cfg.shadow;
 
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
 	if (!kfile) {

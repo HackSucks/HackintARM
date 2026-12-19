@@ -24,6 +24,7 @@
  */
 #include "gh.h"
 #include "pauth.h"
+#include "shadow.h"
 
 #define GH_PAC_HVC_BASE     0x6800u
 #define GH_PAC_HVC_MASK     0xfe00u
@@ -409,39 +410,6 @@ static int pac_tlbi_variant(u32 insn, u32 *rt)
 	return -1;
 }
 
-static void pac_tlbi_one(u32 variant, u64 operand)
-{
-	int last = (int)(variant & 1u);
-	int all = (int)((variant >> 1) & 1u);
-	int local = (int)((variant >> 2) & 1u);
-
-	if (all) {
-		if (last) {
-			if (local)
-				__asm__ volatile("tlbi vaale1, %0" :: "r"(operand) : "memory");
-			else
-				__asm__ volatile("tlbi vaale1is, %0" :: "r"(operand) : "memory");
-		} else {
-			if (local)
-				__asm__ volatile("tlbi vaae1, %0" :: "r"(operand) : "memory");
-			else
-				__asm__ volatile("tlbi vaae1is, %0" :: "r"(operand) : "memory");
-		}
-	} else {
-		if (last) {
-			if (local)
-				__asm__ volatile("tlbi vale1, %0" :: "r"(operand) : "memory");
-			else
-				__asm__ volatile("tlbi vale1is, %0" :: "r"(operand) : "memory");
-		} else {
-			if (local)
-				__asm__ volatile("tlbi vae1, %0" :: "r"(operand) : "memory");
-			else
-				__asm__ volatile("tlbi vae1is, %0" :: "r"(operand) : "memory");
-		}
-	}
-}
-
 static void pac_emulate_tlbi(u32 variant, u32 rt, u64 *regs)
 {
 	u64 xt = (rt == 31u) ? 0 : regs[rt];
@@ -450,7 +418,8 @@ static void pac_emulate_tlbi(u32 variant, u32 rt, u64 *regs)
 	u32 scale = (u32)((xt >> 44) & 3u);
 	u32 num = (u32)((xt >> 39) & 0x1fu);
 	u32 asid = (u32)((xt >> 48) & 0xffffu);
-	unsigned page_shift = (tg >= 1 && tg <= 3) ? (10u + tg) : 12u;
+	/* TLBI range TG encoding: 1 = 4K, 2 = 16K, 3 = 64K. */
+	unsigned page_shift = (tg >= 1 && tg <= 3) ? (10u + 2u * tg) : 12u;
 	unsigned sign_bit = page_shift + 37 - 1;
 	u64 base = addr << page_shift;
 	u64 pages = (u64)(num + 1u) << (5u * scale + 1u);
@@ -488,7 +457,10 @@ static void pac_emulate_tlbi(u32 variant, u32 rt, u64 *regs)
 
 			if (!all)
 				operand |= (u64)asid << 48;
-			pac_tlbi_one(variant, operand);
+			/* On a 4K-only core every guest 16K page is four
+			 * 4K shadow entries; widen the guest TLBI to match. */
+			gh_shadow_tlbi_va(operand, last, all, local,
+			    page_shift);
 		}
 	}
 	__asm__ volatile("dsb ish\n\tisb" ::: "memory");

@@ -21,7 +21,7 @@ backends and macOS-side kexts — not another hypervisor layer.
 | Requirement | Why | Notes |
 |---|---|---|
 | AArch64 with EL2 | XNU runs at EL1; Gatehouse/Trestle need EL2 | essentially all AArch64 SoCs |
-| **16 KB stage-1 granule** | XNU arm64 is 16K-only; no 4K build exists for macOS userspace | **hard filter** — check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default |
+| **16 KB stage-1 granule, or 4K shadow support** | XNU arm64 is 16K-only; no 4K build exists for macOS userspace | Direct on 16K cores (check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default); 4K-only cores use Gatehouse's incremental 16K→4K shadow page tables automatically |
 | **PAC, or a PAC plan** | modern system binaries are arm64e-only | PAC is *optional* in Armv8.3, *mandatory* only in Armv9 |
 | GICv2/v3 | the VMApple XNU binds **GIC** (AppleARMGICv2/v3); the AVP tree is `gic,vmappl1` + `ARM,gicv3` | the machine file states `[gic] version` and the tree carries the matching compatible/regions; no AIC shim is needed for the VMApple kernel (that is only true of native Apple Silicon macOS) |
 | UEFI / unlockable boot | Trestle/Gatehouse loader + ADT | locked secure-boot SoCs are out |
@@ -35,7 +35,7 @@ backends and macOS-side kexts — not another hypervisor layer.
 | RK3588 SBC (4×A76 + 4×A55) | yes (A76) | **no** | general box; PAC patching; PanVK; dedicate an A55 to the GPU service |
 | Snapdragon X Elite (Oryon) | yes | **yes** | clean path, no PAC work; Turnip |
 | Armv9 SBC/laptop (X2/A7xx) | yes | yes | ideal if purchasable |
-| Kirin 710A tablet (A73/A53) | **no** | no | **excluded from XNU**; service node at best |
+| Kirin 710A tablet (A73/A53) | **no** | no | 4K-only shadow path (planned; no physical board yet) |
 
 Agreed: a first real target is an **A76-class board (Pi 5 or RK3588)** because it
 is cheap and available; the PAC patcher is what makes it viable.
@@ -227,27 +227,38 @@ userland on a Cortex-A76-class model, alongside SHA3.
 Fallback (debugging only, not production): trap and return the pointer unchanged
 ("always authenticates").
 
-## Decision 2 — 16 KB granule: require it; shadow page tables are last
+## Decision 2 — 16 KB granule: native on 16K hardware, shadowed on 4K-only cores
 
 No way to make a 4K-only core present a 16K stage-1 to XNU without either
 rebuilding the world (impossible: signed 16K-aligned userspace) or shadowing.
+Gatehouse therefore implements **incremental shadow page tables** in EL2 and
+selects them automatically from `ID_AA64MMFR0_EL1.TGran16`:
 
-The only non-interpreter technique is **shadow page tables** (nested-paging
-style), which is feasible but a large hypervisor feature:
+- On 16K-capable cores (`TGran16 != 0`), shadow mode is skipped completely
+  (unless `shadow=force` explicitly requests it for testing):
+  `HCR_EL2.TVM`/`TRVM`/`TTLB`/`TID3` stay clear, hardware uses XNU's 16K
+  `TTBR`/`TCR` directly, and there is no per-access or per-PTE cost.
+- On 4K-only cores (`TGran16 == 0`), XNU still sees and writes its own 16K
+  `TTBR0`/`TTBR1`/`TCR`/`SCTLR`. Gatehouse traps those register writes
+  (`HCR_EL2.TVM`/`TRVM`) and TLB maintenance (`HCR_EL2.TTLB`), gives hardware a
+  4K-translated TCR, 4K shadow roots and the guest SCTLR, and marks XNU's 16K
+  page-table pages read-only in stage 2.
+- A PTE write faults to EL2, updates guest memory, and mirrors only the
+  affected 4K shadow descriptors incrementally. Common stores and the atomic
+  LSE `CAS` commit are emulated directly; rarer unemulatable writes fall back
+  to one hardware single-step over that single 16K page (without touching
+  `PSTATE.D`, so guest exceptions cannot capture a modified DAIF state).
+- Trapped guest 16K VA/range TLBIs widen to four 4K hardware TLBIs per 16K
+  page; whole-ASID and all flushes use the corresponding 4K forms.
+- The traps are armed only for XNU. The service guest never runs with shadow
+  traps, and 16K-capable hardware never enters shadow mode at all.
 
-- trap `TTBR`/`TCR`/`SCTLR` writes (`HCR_EL2.TVM`) so XNU's 16K config never
-  reaches hardware;
-- mark XNU's page-table pages read-only in stage-2 so every PTE store faults to
-  EL2, which updates a 4K mirror and clears the fault;
-- trap `TLBI*` and flush the mirror.
-
-Cost is per page-table update and per TLB op, not per memory access. It only
-buys 4K-only cores (A73/A53 class).
-
-**Verdict: outside the supported hardware floor.** Shadow page tables are a
-large standalone feature, not part of the completed QEMU reference target or
-the standard board port. Require 16K hardware for XNU and treat 4K-only tablets
-such as the Kirin 710A as service-only devices.
+Cost is per page-table update and per trapped TLB op, not per memory access.
+`shadow=auto` (the default) follows `TGran16`; `shadow=force` exists only to
+exercise the shadow path on QEMU's 16K-capable CPU; `shadow=off` disables it
+even on a 4K-only core. The shadow path is validated under QEMU with
+`shadow=force`; a physical 4K-only board has not been brought up yet, and 16K
+boards are unaffected.
 
 ## Decision 3 — GPU: a tiny Linux service, not LDCL
 
@@ -348,7 +359,7 @@ sequence:
    path.~~ Done.
 2. ~~Virtual PCIe root complex, virtio-pci transport and virtio-blk backend
    contract.~~ Done; macOS drives a virtual endpoint and completes requests.
-3. First real board: Gatehouse/Trestle + ADT + 16K to a serial console.
+3. First real board: Gatehouse/Trestle + ADT + 16K (or 4K shadow) to a serial console.
    Validate the PAC story on A76 (patch) or Armv9 (native) and the board's GIC.
 4. Root storage: a physical NVMe/SATA/USB/SD backend behind
    `trestle_block_ops`, registered as virtual virtio-blk, and a cold boot from
@@ -356,7 +367,9 @@ sequence:
 5. GPU: tiny Linux guest + doorbell scheduling + KMS presentation on the
    board's panel; land the per-target size and runtime budget gates.
 6. Audio, WiFi and Ethernet as native kexts or service-backed devices.
-7. Optional: shadow page tables for 4K-only cores.
+7. ~~Shadow page tables for 4K-only cores (validated under QEMU with
+   `shadow=force`).~~ Done; physical 4K-only board validation remains for
+   bring-up.
 
 ## References
 

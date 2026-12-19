@@ -27,6 +27,7 @@ Unknown keys are ignored.
 | `service` | `0` | `1` boots the co-located lantern-service as a second EL1 guest beside XNU (see [`two-guest.md`](two-guest.md)). `boot_lantern.sh` stages the service files and turns this on by default (`SVC=1`). |
 | `overcommit` | `0` | With `service=1`, `1` time-shares the service onto XNU's core 0 instead of reserving a dedicated core, so QEMU needs no extra vCPU and the service tree names `cpu@0`. `boot_lantern.sh` sets this by default (`OCC=1`). |
 | `svc-quantum` | `2` | Maximum service slice in milliseconds before Gatehouse hands the core back to XNU. `0` disables the service-only timer once XNU is up, so the service yields only at its own WFI. Alias: `svc_quantum`. |
+| `shadow` | `auto` | Incremental 16 KiB→4 KiB shadow page tables for XNU. `auto` enables them only on CPUs without 16 KiB stage-1 support (`ID_AA64MMFR0_EL1.TGran16 == 0`) and skips them entirely on 16K-capable CPUs. `force` enables them on a 16K-capable CPU for QEMU/testing; `off` disables them even on 4K-only hardware. `true`/`on` and `false`/`off` are accepted as `force`/`off`. Shadow traps apply only to XNU, never to the service guest. |
 
 The template in [`gatehouse/config.txt`](../gatehouse/config.txt) documents each
 key inline.

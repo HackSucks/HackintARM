@@ -110,8 +110,8 @@ These are the devices that make up the working QEMU boot.
 | PAC / arm64e compatibility | <span class="status-ok">Supported</span> | Native on PAuth CPUs; identity rewriter on A76-class CPUs |
 | GICv2 and GICv3 | <span class="status-ok">Supported</span> | Both published from machine descriptions |
 | SMP | <span class="status-ok">Supported</span> | Multi-vCPU XNU bring-up |
-| 16 KiB stage-1 granule | <span class="status-ok">Required</span> | Hardware floor; no 4K-only support |
-| 4K-only cores (shadow page tables) | <span class="status-no">Excluded</span> | Large standalone feature, outside the reference target |
+| 16 KiB stage-1 granule | <span class="status-ok">Supported</span> | Native on 16K-capable CPUs (detected via `ID_AA64MMFR0_EL1.TGran16`) |
+| 4K-only cores (shadow page tables) | <span class="status-partial">Supported (QEMU forced-shadow validated)</span> | Automatic incremental 16K→4K shadow translation when `TGran16 == 0`; no physical 4K-only board booted yet |
 | macOS 27.0 (26A428) | <span class="status-ok">Supported</span> | Known-good release |
 | macOS 27.3 (26C62) | <span class="status-ok">Supported</span> | Newest tested release |
 | Older macOS releases | <span class="status-no">Not supported</span> | VMApple target starts at macOS 27.x |

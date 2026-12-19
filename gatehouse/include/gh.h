@@ -66,6 +66,13 @@ void gh_stage2_init(void);
  * address; gh_stage2_page_set() splits blocks down to 4 KiB as needed. */
 int  gh_stage2_page_state(u64 ipa, int *writable, int *executable);
 int  gh_stage2_page_set(u64 ipa, int writable, int executable);
+/* XNU's map specifically, for the shadow page-table layer. */
+int  gh_stage2_xnu_page_state(u64 ipa, int *writable, int *executable);
+int  gh_stage2_xnu_page_set(u64 ipa, int writable, int executable);
+/* Batch form: edit descriptors without a TLBI, then flush all changed IPAs
+ * once with the stage-2 + combined stage-1 invalidation sequence. */
+int  gh_stage2_xnu_page_set_noflush(u64 ipa, int writable, int executable);
+void gh_stage2_xnu_flush_ipa_list(const u64 *ipas, u32 n);
 /* Leave [base, base+size) absent from stage 2 so the byte accesses trap to
  * EL2.  Used for the root complex's ECAM and for BARs as the guest assigns
  * them. */
@@ -328,7 +335,7 @@ struct gh_vcpu_ctx {
 	 * DABT syndrome and delivers a bogus SIGSEGV at the other guest's
 	 * fault address.
 	 */
-	u64 esr_el1, far_el1;
+	u64 esr_el1, far_el1, afsr0_el1, afsr1_el1;
 	/*
 	 * FEAT_S1PIE / FEAT_TCR2.  With permission indirection on (TCR2_EL1),
 	 * a PTE's AP field indexes PIR_EL1/PIRE0_EL1 rather than naming the

@@ -236,6 +236,20 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 			applied += cfg_parse_bool(val, vlen, &c->service);
 		} else if (cfg_key_is(key, klen, "overcommit")) {
 			applied += cfg_parse_bool(val, vlen, &c->overcommit);
+		} else if (cfg_key_is(key, klen, "shadow")) {
+			int on;
+
+			if (cfg_key_is(val, vlen, "auto")) {
+				c->shadow = GH_SHADOW_AUTO;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "force")) {
+				c->shadow = GH_SHADOW_FORCE;
+				applied++;
+			} else if (cfg_parse_bool(val, vlen, &on)) {
+				c->shadow = on ? GH_SHADOW_FORCE :
+				    GH_SHADOW_OFF;
+				applied++;
+			}
 		} else if (cfg_key_is(key, klen, "svc-quantum") ||
 			   cfg_key_is(key, klen, "svc_quantum")) {
 			u32 n;
@@ -272,6 +286,11 @@ void gh_config_describe(const struct gh_config *c)
 	}
 	if (c->overcommit) {
 		gh_uart_puts(" overcommit=on");
+	}
+	if (c->shadow == GH_SHADOW_FORCE) {
+		gh_uart_puts(" shadow=force");
+	} else if (c->shadow == GH_SHADOW_OFF) {
+		gh_uart_puts(" shadow=off");
 	}
 	gh_uart_putc('\n');
 	if (c->bootargs[0]) {

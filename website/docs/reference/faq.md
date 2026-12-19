@@ -28,7 +28,8 @@ System Settings, graphics, keyboard and mouse input. See
 - Audio, WiFi and Ethernet.
 - Laptop PS/2 and I2C trackpad drivers.
 - iCloud, iMessage, App Store and other SEP-gated activation services.
-- 4K-page-only SoCs (excluded by the 16K granule requirement).
+- Physical bring-up of a 4K-only SoC (shadow page tables are implemented and
+  validated under QEMU with `shadow=force`).
 
 ### Why QEMU only right now?
 
@@ -115,7 +116,9 @@ Turnip, native backends), but those board backends are not implemented yet.
 
 Not yet. Pi 5 and RK3588 have machine descriptions and service configuration,
 but no physical board boot has been completed. The Kirin 710A tablet in the
-design notes is excluded from XNU because it lacks 16K granule support.
+design notes lacks native 16K stage-1 support; Gatehouse's incremental shadow
+page tables cover 4K-only cores, but no physical 4K-only board has been booted
+yet.
 
 ### How do I preserve my account when rebuilding?
 

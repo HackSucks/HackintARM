@@ -64,7 +64,19 @@ struct gh_config {
 	 * core 0 (the vCPU scheduler).  QEMU then needs no extra vCPU, and the
 	 * service's device tree names cpu@0. */
 	int overcommit;
+
+	/*
+	 * Shadow page tables.  Automatic on 4K-only processors (TGran16 == 0),
+	 * skipped entirely on hardware that walks 16K stage-1 tables itself.
+	 * `force` exists only for testing the shadow path on QEMU's 16K-capable
+	 * CPU; `off` disables it even on 4K-only hardware.
+	 */
+	int shadow;		/* GH_SHADOW_* */
 };
+
+#define GH_SHADOW_AUTO	0
+#define GH_SHADOW_FORCE	1
+#define GH_SHADOW_OFF	2
 
 void gh_config_defaults(struct gh_config *c);
 
