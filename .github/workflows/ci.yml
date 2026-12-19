@@ -228,6 +228,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -236,6 +237,20 @@ jobs:
 
       - name: Fast-forward main
         run: ci/promote.sh testing main
+
+      - name: Deploy wiki (dispatch Pages workflow)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run pages.yml --ref main; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "warning: could not dispatch pages.yml" >&2
+          exit 1
 
   release:
     name: Publish pre-release

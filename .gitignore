@@ -21,6 +21,9 @@ trestle/build/
 __pycache__/
 *.pyc
 
+# MkDocs wiki build output (source in website/)
+website/site/
+
 # Extracted Apple images: copyrighted, not distributed (see LICENSING.md)
 /kernel/
 

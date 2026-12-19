@@ -1,0 +1,149 @@
+# FAQ
+
+### What is HackintARM?
+
+HackintARM boots a real, unmodified macOS on non-Apple AArch64 hardware. It
+provides a UEFI bootloader (Gatehouse), an EL2 platform layer (Trestle), a
+paravirtual GPU stack (Lantern + `lantern-service`) and a few injected kexts so
+that Apple's VMApple kernel collection can run on a machine Apple did not sell.
+
+### Is it a virtual machine?
+
+Not in the sense of a VM app. On the QEMU reference target, QEMU emulates the
+Arm CPU and board; Gatehouse and Trestle are the firmware/platform that macOS
+boots on, and on real hardware they would run directly on the SoC. The goal is
+not to wrap macOS in a hypervisor product, but to give macOS the Apple virtual
+platform machine it expects.
+
+### What currently works?
+
+The complete QEMU `virt` reference target works with macOS 27.0 (26A428) and
+27.3 (26C62): boot, Setup Assistant, login, WindowServer/Metal, Dock, Finder,
+System Settings, graphics, keyboard and mouse input. See
+[What Works](what-works.md).
+
+### What does not work yet?
+
+- Booting on physical AArch64 boards (Pi 5 and RK3588 are planned).
+- Audio, WiFi and Ethernet.
+- Laptop PS/2 and I2C trackpad drivers.
+- iCloud, iMessage, App Store and other SEP-gated activation services.
+- 4K-page-only SoCs (excluded by the 16K granule requirement).
+
+### Why QEMU only right now?
+
+The platform architecture is complete and validated on QEMU: PAC rewriting,
+GICv2/v3, stage 2, the virtual PCIe root complex, virtio-blk, the paravirtual
+GPU and the co-located service. A physical port needs board-specific work:
+a boot front-end, storage backends, a DRM/KMS + Vulkan service build and input
+drivers. See [Supported Devices](../getting-started/supported-devices.md) and
+[Machines & Boards](machines.md).
+
+### Does HackintARM modify macOS files or the disk?
+
+No. Apple's files are never changed on disk. Kernel fixups, PAC rewriting,
+trust-cache setup and kext injection happen in memory as macOS boots. The
+kernel collection staged on the ESP gets a small QEMU binary patch; the
+pristine copy under `build/bnr/ipsw/` stays untouched and the macOS disk is
+never patched by the loader.
+
+### Which macOS versions are supported?
+
+The tested and supported baseline is **macOS 27.0 (26A428)** and **macOS 27.3
+(26C62)**, using the `VirtualMac2,1` / `vma2macosap` restore image. Older
+macOS releases are not supported. Newer VMApple 27.x releases can be tried by
+leaving the build unpinned; the loader locates fixups by symbol and instruction
+shape, not hardcoded offsets.
+
+### Why is the first boot so slow?
+
+The QEMU target runs on an x86-64 Linux host through software CPU emulation
+(TCG). Booting macOS, running Setup Assistant and building the first user
+session is CPU-intensive. Tens of minutes is normal. A black screen or spinner
+is not necessarily a hang: check `build/run/serial-latest.log`.
+
+Using 4 vCPUs (`-s run.cpus=4`) is often faster than 6 under TCG.
+
+### Why do I see SEP/keystore error messages in the log?
+
+Lines such as `no D-key present`, `D-key is not set yet`, or `unlock failed
+(-5)` trace the SEP-only key path. They do not block local login or the
+desktop. `TrestleSEP` and the emulated AES/XART path provide the software
+keystore needed for local login. Activation and iCloud/App Store need a real
+SEP-backed device identity and are not expected to work.
+
+### Do I need an Apple account or an IPSW?
+
+You need your own macOS restore image (IPSW) from Apple; the repo contains no
+Apple software. You do not need to sign in with Apple to reach the desktop, but
+the OOBE/setup flow is the stock macOS 27 Setup Assistant.
+
+### Where does `buildnrun` put everything?
+
+| Path | Contents |
+|---|---|
+| `build/bnr/ipsw/` | Fetched/decrypted IPSW pieces and `kernel.kc` |
+| `build/bnr/combined.img` | The macOS disk (System/Data/Preboot + iSC) |
+| `build/esp.img` | The UEFI ESP with Gatehouse, kernel, ADT, config, trust cache and kexts |
+| `build/service/` | Linux kernel, musl, lavapipe, reims-vgpu and service initramfs |
+| `build/run/` | Serial, QEMU and Lantern logs |
+| `build/bnr/venv/` | Private Python venv with `cryptography` and `lzfse` if needed |
+
+### Where is the EFI configuration? Is it OpenCore's `config.plist`?
+
+HackintARM uses a small text file, `\gatehouse\config.txt`, described in the
+[config.txt Reference](../configuration/config-reference.md). There is no
+OpenCore `config.plist` and no ACPI/kext plist tree: the machine description
+lives in `machines/<id>/machine.toml`, and macOS-side fixups are small
+injected kexts.
+
+### Can I change the model name and serial number?
+
+Yes. Set `model`, `chip` and `serial-number` in `gatehouse/config.txt`, or use
+`tools/gensmbios-silicon --out gatehouse/config.txt`. The identity is cosmetic
+and does not create an Apple activation identity. See
+[Identity & Serial](../configuration/identity.md).
+
+### Can I use a real GPU?
+
+On QEMU, the guest's Vulkan runs through software lavapipe inside
+`lantern-service`; there is no host GPU passthrough. On physical boards,
+Lantern is designed to use the target's real GPU through Vulkan (V3DV, PanVK,
+Turnip, native backends), but those board backends are not implemented yet.
+
+### Can I install this on a Raspberry Pi 5 / RK3588 / phone / tablet today?
+
+Not yet. Pi 5 and RK3588 have machine descriptions and service configuration,
+but no physical board boot has been completed. The Kirin 710A tablet in the
+design notes is excluded from XNU because it lacks 16K granule support.
+
+### How do I preserve my account when rebuilding?
+
+Use the build option `data_src`:
+
+```bash
+./buildnrun -s build.data_src=/path/to/old-combined.img
+```
+
+Also keep `build/xart.img` — the xART keystore seed — with your disk image.
+
+### Is there a downloadable prebuilt image?
+
+CI publishes the build artifacts of each successful `main` build as a GitHub
+pre-release (`BOOTAA64.EFI`, Trestle libraries/ADTs, reims-vgpu C library,
+service kernel/initramfs/images, `SHA256SUMS` with generated release notes).
+It does **not** publish macOS images, IPSWs, kernel collections or trust
+caches — those are Apple software and are never distributed. You build your
+own image from your own IPSW. See [Releases & Versions](releases.md).
+
+### Does it work on an Apple Silicon Mac?
+
+The target is non-Apple AArch64 machines. Building/running on an x86-64 Linux
+host with QEMU is the supported path. macOS/Windows hosts are not supported by
+the build scripts.
+
+### How can I help?
+
+See [Contributing](contributing.md). Run the build/test gates, read the
+developer docs, and never commit Apple binaries, decrypted images or trust
+caches.

@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* HackintARM Wiki - small cosmetic layer on top of Material for MkDocs. */
+
+:root {
+  --md-primary-fg-color: #27348b;
+  --md-primary-fg-color--light: #3f51b5;
+  --md-primary-fg-color--dark: #1a237e;
+  --md-accent-fg-color: #00acc1;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #3f51b5;
+  --md-hue: 230;
+}
+
+.md-typeset h1 {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.md-typeset h2 {
+  margin-top: 2.2em;
+  font-weight: 650;
+}
+
+.md-typeset h3 {
+  font-weight: 650;
+}
+
+.md-typeset table:not([class]) {
+  font-size: 0.78rem;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--md-primary-fg-color);
+  color: #fff;
+}
+
+[data-md-color-scheme="slate"] .md-typeset table:not([class]) th {
+  background-color: #2b3060;
+}
+
+.md-typeset code {
+  border-radius: 4px;
+}
+
+/* Homepage hero */
+.hackintarm-hero {
+  background: linear-gradient(135deg, #101638 0%, #27348b 55%, #0f6f8f 100%);
+  border-radius: 14px;
+  color: #f8f9ff;
+  margin: 0 0 1.6rem;
+  overflow: hidden;
+  padding: 2.4rem 2.2rem;
+}
+
+.hackintarm-hero .hero-logo {
+  display: block;
+  height: 46px;
+  margin-bottom: 1rem;
+  width: auto;
+}
+
+.hackintarm-hero h1 {
+  color: #fff;
+  font-size: 2.2rem;
+  line-height: 1.15;
+  margin: 0 0 0.6rem;
+}
+
+.hackintarm-hero p {
+  color: #dce4ff;
+  font-size: 1.02rem;
+  line-height: 1.65;
+  margin: 0;
+  max-width: 62ch;
+}
+
+.hackintarm-hero .hero-tag {
+  color: #9fe8f7;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  margin-bottom: 0.7rem;
+  text-transform: uppercase;
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin: 0.4rem 0 1.4rem;
+}
+
+.badge-row img {
+  height: 20px;
+}
+
+/* Status badges in tables and callouts */
+.status-ok,
+.status-partial,
+.status-no,
+.status-planned {
+  border-radius: 999px;
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.55rem;
+  white-space: nowrap;
+}
+
+.status-ok {
+  background: #d7f5df;
+  color: #0c6b2c;
+}
+
+.status-partial {
+  background: #fff0c2;
+  color: #7a5600;
+}
+
+.status-no {
+  background: #ffdcdc;
+  color: #9b1c1c;
+}
+
+.status-planned {
+  background: #e4e7ff;
+  color: #2a3a9c;
+}
+
+[data-md-color-scheme="slate"] .status-ok {
+  background: #173e27;
+  color: #7ee2a1;
+}
+
+[data-md-color-scheme="slate"] .status-partial {
+  background: #4a3a12;
+  color: #ffd772;
+}
+
+[data-md-color-scheme="slate"] .status-no {
+  background: #4b1d1d;
+  color: #ff9d9d;
+}
+
+[data-md-color-scheme="slate"] .status-planned {
+  background: #242a5e;
+  color: #b9c2ff;
+}
+
+/* Homepage cards */
+.card-grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  margin: 1.4rem 0;
+}
+
+.card {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 12px;
+  padding: 1rem 1.1rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease,
+    transform 0.15s ease;
+}
+
+.card:hover {
+  border-color: var(--md-primary-fg-color--light);
+  box-shadow: 0 6px 22px rgba(20, 30, 90, 0.12);
+  transform: translateY(-2px);
+}
+
+.card h3 {
+  margin: 0 0 0.4rem;
+}
+
+.card p {
+  font-size: 0.84rem;
+  line-height: 1.55;
+  margin: 0 0 0.7rem;
+}
+
+.card a {
+  font-weight: 600;
+}
+
+/* Screenshots */
+.hackintarm-shot {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.14);
+  display: block;
+  height: auto;
+  margin: 1rem auto;
+  max-width: 100%;
+}
+
+/* Step headings in the install guide */
+.step-label {
+  background: var(--md-primary-fg-color);
+  border-radius: 6px;
+  color: #fff;
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  margin: 0 0 0.5rem;
+  padding: 0.2rem 0.55rem;
+  text-transform: uppercase;
+}
+
+/* Keep the footer compact */
+.md-copyright {
+  font-size: 0.68rem;
+}

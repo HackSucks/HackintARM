@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# HackintARM Wiki - built with MkDocs Material and deployed to GitHub Pages.
+
+site_name: HackintARM Wiki
+site_url: https://hacksucks.github.io/HackintARM/
+site_description: >-
+  Documentation, installation guide, configuration reference and hardware
+  compatibility for HackintARM - macOS on non-Apple AArch64 hardware.
+site_author: HackintARM contributors
+
+repo_url: https://github.com/HackSucks/HackintARM
+repo_name: HackSucks/HackintARM
+edit_uri: edit/experimental/website/docs/
+
+copyright: >-
+  HackintARM is licensed under GPL-2.0-or-later. Not affiliated with,
+  endorsed by, or supported by Apple Inc.
+
+theme:
+  name: material
+  logo: assets/branding/mark-white.svg
+  favicon: assets/branding/favicon.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - navigation.path
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Introduction: getting-started/introduction.md
+      - Hardware Requirements: getting-started/hardware-requirements.md
+      - Supported Devices: getting-started/supported-devices.md
+  - Installation:
+      - Installation Guide: installation/installation-guide.md
+      - Manual Installation: installation/manual-installation.md
+      - Post-Installation: installation/post-installation.md
+  - Configuration:
+      - config.txt Reference: configuration/config-reference.md
+      - Boot Arguments: configuration/boot-arguments.md
+      - Identity & Serial: configuration/identity.md
+  - Reference:
+      - What Works: reference/what-works.md
+      - Architecture: reference/architecture.md
+      - Machines & Boards: reference/machines.md
+      - Troubleshooting: reference/troubleshooting.md
+      - FAQ: reference/faq.md
+      - Releases & Versions: reference/releases.md
+      - Contributing: reference/contributing.md
+
+extra:
+  generator: false
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/HackSucks/HackintARM
+      name: HackintARM on GitHub
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true

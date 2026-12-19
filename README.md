@@ -9,6 +9,7 @@ expects to find.
 
 <p align="center">
   <a href="https://github.com/HackSucks/HackintARM/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HackSucks/HackintARM/actions/workflows/ci.yml/badge.svg?branch=experimental"></a>
+  <a href="https://hacksucks.github.io/HackintARM/"><img alt="Wiki" src="https://img.shields.io/badge/wiki-GitHub%20Pages-blue"></a>
   <a href="https://github.com/HackSucks/HackintARM/releases"><img alt="Latest pre-release" src="https://img.shields.io/github/v/release/HackSucks/HackintARM?include_prereleases&label=pre-release&color=blue"></a>
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
   <img alt="Platform: AArch64" src="https://img.shields.io/badge/platform-AArch64-informational">
@@ -89,6 +90,7 @@ backends. Details are in [`docs/baremetal.md`](docs/baremetal.md) and
 
 ## Learn more
 
+- [The HackintARM Wiki](https://hacksucks.github.io/HackintARM/): installation guide, `config.txt`, supported devices and troubleshooting
 - [`docs/bringup.md`](docs/bringup.md): how the QEMU boot works
 - [`docs/config.md`](docs/config.md): boot options (CPUs, RAM, resolution)
 - [`docs/ipsw.md`](docs/ipsw.md): getting the macOS restore image

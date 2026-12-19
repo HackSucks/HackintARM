@@ -1,0 +1,140 @@
+# Architecture
+
+HackintARM is a small AArch64 platform stack underneath a stock macOS VMApple
+kernel collection. This page describes the components and the boot flow.
+
+## Boot flow
+
+```text
+EDK2 / UEFI firmware
+  │
+  └─ Gatehouse (UEFI PE32+ application)
+       ├─ reads \gatehouse\config.txt
+       ├─ builds ADT, NVRAM, trust cache and boot_args
+       ├─ loads the kernel collection from \gatehouse\kernel
+       ├─ applies in-memory kernel fixups
+       ├─ injects \gatehouse\*.kext into an auxiliary kernel collection
+       ├─ places lantern-service (Image + initramfs + DTB) in a RAM window
+       └─ installs Trestle at EL2 and erets to XNU at EL1
+            │
+            ├─ XNU (EL1) ── launchd ── Setup Assistant / WindowServer / desktop
+            │
+            └─ lantern-service (EL1, tiny Linux)
+                 └─ reims-vgpu ── Vulkan (lavapipe on QEMU) ── display scanout
+```
+
+Gatehouse runs at EL2 on QEMU (`virtualization=on`) and on a board. It builds
+the platform's stage-2 translation and trap vectors before handing control to
+XNU at EL1. Trestle remains resident at EL2 to service traps, emulate devices
+and schedule the service guest.
+
+## Components
+
+### Gatehouse (`gatehouse/`)
+
+The UEFI bootloader. Its responsibilities:
+
+- read the optional `\gatehouse\config.txt`;
+- build the Apple device tree (ADT) from the selected machine description;
+- set up NVRAM and the static trust cache;
+- load the kernel collection and apply version-independent in-memory fixups
+  (located by symbols and instruction shapes, not hardcoded addresses);
+- inject freestanding kexts into an in-memory auxiliary kernel collection;
+- load `lantern-service` (kernel, initramfs, device tree) into a reserved RAM
+  window when `service=1`;
+- install Trestle at EL2 and jump to XNU.
+
+The on-disk kernel collection and the macOS disk are never modified.
+
+### Trestle (`trestle/`)
+
+The platform library at EL2. It provides:
+
+- stage-2 memory translation and MMIO trap routing;
+- the virtual PCIe root complex (ECAM, config space, BARs, MSI-X/INTx);
+- virtio transport and device models (block, net, input, etc.);
+- platform device models: NVRAM, RTC, panic log, AES/XART accelerator;
+- GICv2/GICv3 support and interrupt routing;
+- the cooperative scheduler that time-shares `lantern-service` with XNU.
+
+### Lantern (`lantern/`) and lantern-service (`service/`)
+
+Lantern implements the VMApple paravirtual GPU contract used by the stock
+`AppleParavirtGPU` and `AppleParavirtIOSurface` kexts. It is split into:
+
+- **Guest-facing side** (`gatehouse/src/lantern.c`, stage 2): two MMIO windows
+  (`gfx`, `iosurface-mapper`), trap routing and interrupt injection.
+- **Protocol core**: the vendored reims-vgpu fork, which owns FIFOs, tasks,
+  resources, IOSurfaces and display state.
+- **Transport**: the co-located Linux guest (`lantern-service`), which runs
+  reims-vgpu over a shared-memory mailbox and presents frames through KMS.
+  A standalone host transport (`HOST=1`) also exists for diagnostics.
+
+On QEMU, `lantern-service` uses Mesa lavapipe as its software Vulkan ICD.
+On physical boards, the service would use the target's Vulkan driver.
+
+### Kexts (`kexts/`)
+
+Small freestanding Mach-O kernel extensions injected at boot:
+
+| Kext | Purpose |
+|---|---|
+| `HackintARMFixup` | General fixup kext registry; model/OOBE hooks |
+| `Stevedore` | Kernel thread that requests service slices via `GH_SVC_HVC` |
+| `TrestleSEP` | Seeds AppleKeyStore's cached XART decision for the software path |
+
+The injector supports up to 8 kexts, 16 segments each and a 64 MiB appended
+region. See the repository's `docs/kexts.md` for the ABI and PAC rules.
+
+### Machines (`machines/`)
+
+One directory per machine, containing `machine.toml` plus the service's
+configuration. A machine description is the single source of truth for:
+
+- identity strings;
+- SoC base, DRAM template, timebase;
+- GIC version and CPU topology;
+- device windows (UART, RTC, PCIe, AES/XART, Lantern windows);
+- QEMU launch facts (`[boot]`) for the QEMU machines.
+
+Gatehouse and Trestle are built for **one** machine at a time. See
+[Machines & Boards](machines.md).
+
+## Memory and the co-located service
+
+With `service=1`, Gatehouse reserves a 1 GiB RAM window for `lantern-service`
+below the GPU carveout and trims XNU's memory to end where that window begins.
+Both guests share the same stage-2 tables: DRAM is Normal memory and everything
+else is Device memory.
+
+The service runs on the first core above XNU's with `overcommit=0`; with
+`overcommit=1` (the default) it is a single vCPU context time-shared on XNU's
+cores. It yields at `WFI`, Lantern doorbells, idle-time borrowing and the
+`Stevedore` HVC. A slice ends when the service parks, an XNU interrupt is
+pending, or the `svc-quantum` timer expires.
+
+The xART seed blob is kept in a reserved window and mirrored by the service to
+the durable `build/xart.img` raw virtio-blk device, so the guest keystore
+survives reboots.
+
+## Trust model
+
+- Apple's files are never changed on disk.
+- Kernel fixups and PAC rewriting happen in memory, on resident pages, as code
+  executes.
+- Trust-cache and code-signing policy still apply to normal app launches; only
+  the page-integrity checks for pages rewritten by HackintARM are answered.
+- No SEP-backed device key exists. Local login and the desktop work; Apple
+  activation/iCloud/iMessage do not.
+
+## More detail
+
+The repository's developer docs go deeper:
+
+- [Boot and bring-up record](https://github.com/HackSucks/HackintARM/blob/experimental/docs/bringup.md)
+- [Lantern](https://github.com/HackSucks/HackintARM/blob/experimental/docs/lantern.md)
+- [lantern-service](https://github.com/HackSucks/HackintARM/blob/experimental/docs/lantern-service.md)
+- [Two guests under Gatehouse/Trestle](https://github.com/HackSucks/HackintARM/blob/experimental/docs/two-guest.md)
+- [Bare-metal AArch64](https://github.com/HackSucks/HackintARM/blob/experimental/docs/baremetal.md)
+- [Adding devices and backends](https://github.com/HackSucks/HackintARM/blob/experimental/docs/backends.md)
+- [Writing an injected kext](https://github.com/HackSucks/HackintARM/blob/experimental/docs/kexts.md)
