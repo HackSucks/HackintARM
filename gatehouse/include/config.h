@@ -72,11 +72,39 @@ struct gh_config {
 	 * CPU; `off` disables it even on 4K-only hardware.
 	 */
 	int shadow;		/* GH_SHADOW_* */
+
+	/*
+	 * Boot picker.  Enabled by default; `picker=off` keeps the old
+	 * direct-to-macOS behaviour.  `picker-timeout` is the auto-boot
+	 * countdown in seconds (0 waits for a choice).
+	 */
+	int picker;
+	u32 picker_timeout;
+
+	/* 1 = draw the auto-detected macOS version icon instead of the generic
+	 * hard-drive/removable icon for macOS entries. */
+	int picker_icon_version;
+
+	/* 1 = play `startup.wav` or `startup.mp3` from the ESP before booting
+	 * macOS (or chainloading, if the user has enabled it). */
+	int boot_chime;
+
+	/* Audio backend selection: auto prefers the machine's I2S/TDM
+	 * controller when configured, otherwise PCI HDA; the others force
+	 * one backend. */
+	int audio;		/* GH_AUDIO_* */
+	u32 chime_max;		/* seconds; 0 = no limit */
 };
 
 #define GH_SHADOW_AUTO	0
 #define GH_SHADOW_FORCE	1
 #define GH_SHADOW_OFF	2
+
+#define GH_AUDIO_AUTO	0
+#define GH_AUDIO_HDA	1
+#define GH_AUDIO_I2S	2
+#define GH_AUDIO_TDM	3
+#define GH_AUDIO_NONE	4
 
 void gh_config_defaults(struct gh_config *c);
 

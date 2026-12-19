@@ -83,6 +83,22 @@ def generate(m, out):
     w("#define GH_AES_WINDOW_SIZE      %s\n" % ull(aes0.size))
     w("#define GH_AES_IRQ_ID           %s\n\n" % u(aes0.irq))
 
+    # Optional boot audio controller (see machines/README.md).  A value of 0
+    # means Gatehouse has no platform controller and probes PCI HDA.
+    kind = {"none": 0, "hda": 1, "dw-i2s": 2, "dw-tdm": 3}.get(
+        m.audio_kind, 0)
+    w("/* Boot audio.  HDA is always discovered over PCI; dw-i2s/dw-tdm use\n"
+      " * the DesignWare I2S register block in PIO mode. */\n")
+    w("#define GH_AUDIO_KIND           %d\n" % kind)
+    w("#define GH_AUDIO_IS_TDM         %d\n" % (1 if m.audio_kind == "dw-tdm" else 0))
+    w("#define GH_AUDIO_BASE           %s\n" % ull(m.audio_base))
+    w("#define GH_AUDIO_SIZE           %s\n" % ull(m.audio_size))
+    w("#define GH_AUDIO_SLOTS          %d\n" % m.audio_slots)
+    w("#define GH_AUDIO_SLOT_WIDTH     %d\n" % m.audio_slot_width)
+    w("#define GH_AUDIO_FRAME_OFFSET   %d\n" % m.audio_frame_offset)
+    w("#define GH_AUDIO_FIFO_TH        %d\n" % m.audio_fifo_th)
+    w("#define GH_AUDIO_CLOCK_HZ       %s\n\n" % ull(m.audio_clock_hz))
+
     w("#endif /* GH_MACHINE_H */\n")
 
 

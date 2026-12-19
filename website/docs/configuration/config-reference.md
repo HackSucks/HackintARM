@@ -41,6 +41,12 @@ The template in the repository is
 | `bootargs` | *(empty)* | string | Extra kernel boot arguments appended verbatim to Gatehouse's own command line. Maximum 255 characters. |
 | `boot-log` | `1` | bool | Show the kernel's early and regular boot log: adds `-v kextlog=0xfff` and keeps the early `debug=` printing. `0` boots quiet. Aliases: `verbose`, `boot_log`. |
 | `boot-logo` | `0` (template sets `1`) | bool | Ask for the Apple logo and progress bar by dropping `-noprogress`. Aliases: `logo`, `boot_logo`. See the GOP note below. |
+| `picker` | `1` | bool | Show Gatehouse's graphical boot picker. `off` boots macOS directly. |
+| `picker-timeout` | `10` | int 0–600 | Auto-boot countdown in seconds; `0` waits for a choice. Any input cancels it. Alias: `picker_timeout`. |
+| `picker-icon` | `generic` | string | `generic` uses the hard-drive/removable icon; `version` uses the auto-detected macOS version icon. Saved from the picker's Settings panel to `\gatehouse\picker.txt`. Alias: `picker_icon`. |
+| `boot-chime` | `0` | bool | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
+| `chime-max` | `30` | int 0–600 | Maximum startup-sound length in seconds (also capped by the decoder buffer). Alias: `chime_max`. |
+| `audio` | `auto` | string | Startup-sound backend: `auto`, `hda`, `i2s`, `tdm` or `none`. `auto` picks the machine's I2S/TDM controller when configured, otherwise PCI HDA. |
 | `serial` | `3` | int 0–3 | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd. |
 | `debug` | `0x14e` | hex | XNU `debug=` flags. `0x14e` enables the early kernel print log plus the KDP bits; `0` silences it. Used when set, or when `boot-log=1` uses the default. |
 | `cpus` | machine description | int 1–256 | Override the number of CPUs published in the device tree and command line. Must match the actual vCPU count (QEMU `-smp`). Prefer the wizard's `run.cpus` option (1–8) or `boot_lantern.sh` `CPUS=`. |
@@ -153,6 +159,29 @@ serial=0
 
     `boot-log=1` is the equivalent of OpenCore's `-v`; it is very useful for
     the first boot and for troubleshooting.
+
+## Boot picker, EFI chainloading and startup sound
+
+The picker appears before XNU is loaded when `picker=1` and a GOP exists. It
+shows every `\gatehouse\kernel` volume as a macOS entry and every `*.efi` file
+under `\EFI` as a chainload target. Use the arrow keys or pointer to select,
+**Enter** to boot, **Tab** for Settings / Restart / Shut Down, and hold **E**
+when pressing a macOS entry (E then Enter/click) to edit that boot's extra
+arguments. Chainloaded EFI images are loaded with `LoadImage`/`StartImage`
+before `ExitBootServices`; returning images reopen the picker.
+
+The Settings panel toggles the version icon and startup sound and saves them
+in `\gatehouse\picker.txt`, which is read after `config.txt` and therefore
+wins on the next boot. The version icon uses the version auto-detected from
+`SystemVersion.plist` or the kernel's `Darwin Kernel Version` string; when
+off, a generic hard-drive or removable-drive icon is used.
+
+`boot-chime=1` searches for `\startup.wav` / `\startup.mp3` (and under
+`\gatehouse`) and plays it after macOS is selected. WAV supports PCM
+8/16/24/32 and float; MP3 is decoded with minimp3. Playback is best-effort
+through PCI HDA, or through a machine's `[audio]` DesignWare I2S/TDM
+controller. The boot logo is still macOS-only and never appears for a
+chainloaded EFI image.
 
 ## Apple logo and progress bar
 

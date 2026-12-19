@@ -38,7 +38,11 @@ separates what is proven from what is incomplete or unsupported.
 | Setup Assistant graphics | <span class="status-ok">Working</span> | 1:1 frames to the host display |
 | QEMU SDL display (1280×720) | <span class="status-ok">Working</span> | One virtio-gpu scanout window |
 | Paravirtual GPU protocol (PVG) | <span class="status-ok">Working</span> | reims-vgpu core, Vulkan backend |
-| Boot logo / progress bar | <span class="status-ok">Working when GOP exists</span> | `boot-logo=1`; virtio-gpu provides GOP |
+| Boot logo / progress bar | <span class="status-ok">Working when GOP exists</span> | `boot-logo=1`; virtio-gpu provides GOP; shown only for macOS boots |
+| Graphical boot picker | <span class="status-ok">Working</span> | OpenCanopy/macOS-style UI, auto macOS version detection, Settings, Restart/Shut Down |
+| EFI chainloading | <span class="status-ok">Working</span> | Discovers `\EFI\**\*.efi` on UEFI volumes; `LoadImage`/`StartImage`; returns to picker |
+| On-the-fly boot-arg editor | <span class="status-ok">Working</span> | Hold E while pressing a macOS entry |
+| Startup sound (WAV/MP3) | <span class="status-partial">HDA validated under QEMU; I2S/TDM via `[audio]`</span> | `boot-chime=1`; `\startup.wav` or `\startup.mp3`; backends HDA, DesignWare I2S/TDM |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | Single display port |
 | Host GPU passthrough | <span class="status-no">Not supported</span> | Guest uses lavapipe under QEMU |
 
@@ -64,7 +68,7 @@ separates what is proven from what is incomplete or unsupported.
 | Physical-board boot | <span class="status-no">Not yet</span> | Pi 5 / RK3588 are planned; no physical bring-up yet |
 | iCloud / iMessage / App Store activation | <span class="status-no">Not working</span> | SEP-backed D-key/UIK and Apple activation chain absent; `mobileactivationd` fails with `Invalid UIK/UCRT` |
 | Apple account / activation services | <span class="status-no">Limited</span> | SEP-gated services fail; local login/desktop is unaffected |
-| Audio | <span class="status-no">Not supported yet</span> | No audio backend |
+| Audio in macOS | <span class="status-no">Not supported yet</span> | The bootloader can play a startup sound; there is no macOS audio driver/backend |
 | WiFi | <span class="status-no">Not supported yet</span> | No WiFi backend |
 | Ethernet | <span class="status-no">Not supported yet</span> | Virtio-net is wired into QEMU but not a finished macOS feature |
 | Bluetooth | <span class="status-no">Not supported</span> | No implementation |

@@ -36,6 +36,24 @@ boot-log=1
 # boot_lantern.sh gives QEMU a `-device ramfb` GOP for this.
 boot-logo=1
 
+# Boot picker.  The graphical picker is drawn on the firmware framebuffer
+# before macOS starts.  `off` restores the direct-to-macOS boot.  The timeout
+# is the auto-boot countdown in seconds; 0 waits for a choice.
+picker=on
+picker-timeout=10
+
+# Draw the generic hard-drive/removable icon (`generic`) or the auto-detected
+# macOS version icon (`version`) for macOS entries.  The Settings button in
+# the picker also toggles this and saves the choice to \gatehouse\picker.txt.
+picker-icon=generic
+
+# Play `\startup.wav` or `\startup.mp3` from the ESP (root or \gatehouse)
+# before booting macOS.  `audio` is auto|hda|i2s|tdm|none; auto uses the
+# machine's I2S/TDM controller when it has one, otherwise PCI HDA.
+boot-chime=0
+audio=auto
+# chime-max=30
+
 # XNU serial console mode (`serial=`): 0 none, 1 output, 2 input,
 # 3 output+input.  3 is what exposes hw.serialdebugmode to launchd.
 serial=3

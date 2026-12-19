@@ -24,6 +24,8 @@
 
 static EFI_SYSTEM_TABLE *ST;
 static EFI_BOOT_SERVICES *BS;
+static EFI_HANDLE g_image_handle;
+static EFI_HANDLE g_boot_volume;
 
 /* Where the kernel image lands (V=P), chosen from the machine's RAM at run
  * time: the middle of the largest usable run, adjusted so the mach header
@@ -241,30 +243,58 @@ static void dump_config_tables(void)
 
 /* ------------------------------------------------------------------ */
 
+static EFI_FILE_PROTOCOL *open_volume_handle(EFI_HANDLE handle)
+{
+	EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+	EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = 0;
+	EFI_FILE_PROTOCOL *root = 0;
+
+	if (!handle ||
+	    EFI_ERROR(BS->HandleProtocol(handle, &fs_guid, (void **)&fs)) ||
+	    !fs)
+		return 0;
+	if (EFI_ERROR(fs->OpenVolume(fs, &root)))
+		return 0;
+	return root;
+}
+
 static EFI_FILE_PROTOCOL *open_root(void)
 {
 	EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+	EFI_GUID li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+	EFI_LOADED_IMAGE *li = 0;
 	EFI_HANDLE *handles = 0;
 	UINTN n = 0, i;
 	EFI_STATUS s;
-	EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
 	EFI_FILE_PROTOCOL *root;
 
+	/* Prefer the volume the firmware loaded Gatehouse from: that is the
+	 * ESP with \gatehouse\config.txt, the kernel and saved picker
+	 * settings.  If the loaded-image path has no filesystem, fall back to
+	 * the first SimpleFileSystem volume UEFI enumerates. */
+	if (g_image_handle &&
+	    !EFI_ERROR(BS->HandleProtocol(g_image_handle, &li_guid,
+	        (void **)&li)) && li && li->DeviceHandle) {
+		root = open_volume_handle(li->DeviceHandle);
+		if (root) {
+			g_boot_volume = li->DeviceHandle;
+			return root;
+		}
+	}
 	s = BS->LocateHandleBuffer(2 /* ByProtocol */, &fs_guid, 0, &n, &handles);
 	if (EFI_ERROR(s) || !handles || !n) {
 		gh_loghex("LocateHandleBuffer failed: ", s);
 		return 0;
 	}
 	for (i = 0; i < n; i++) {
-		s = BS->HandleProtocol(handles[i], &fs_guid, (void **)&fs);
-		if (EFI_ERROR(s)) {
-			continue;
-		}
-		s = fs->OpenVolume(fs, &root);
-		if (!EFI_ERROR(s)) {
+		root = open_volume_handle(handles[i]);
+		if (root) {
+			g_boot_volume = handles[i];
+			BS->FreePool(handles);
 			return root;
 		}
 	}
+	BS->FreePool(handles);
 	gh_log("no SimpleFileSystem volume found\n");
 	return 0;
 }
@@ -620,11 +650,21 @@ static int gop_video(struct gh_video *v)
 	v->row_bytes = v->base ?
 	    (u64)gop->Mode->Info->PixelsPerScanLine * 4u : 0;
 	v->depth = 32;
+	v->pixel_format = (u32)gop->Mode->Info->PixelFormat;
 	if (!v->base || !v->width || !v->height) {
 		gh_memset(v, 0, sizeof(*v));
 		return 0;
 	}
 	return 1;
+}
+
+static void gop_flush_frame(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
+{
+	if (gop && gop->Blt && gop->Mode && gop->Mode->Info) {
+		gop->Blt(gop, 0, EfiBltVideoToVideo, 0, 0, 0, 0,
+		    gop->Mode->Info->HorizontalResolution,
+		    gop->Mode->Info->VerticalResolution, 0);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1148,6 +1188,10 @@ static int load_and_jump(void)
 	int nk = 0;
 	u64 auxkc_size = 0;
 	u64 auxkc_pa = 0;
+	struct gh_video video;
+	int have_video;
+	char picker_bootargs[GH_CONFIG_BOOTARGS_MAX];
+	int have_picker_bootargs = 0;
 
 	root = open_root();
 	if (!root) {
@@ -1170,7 +1214,65 @@ static int load_and_jump(void)
 			gh_config_parse(&cfg, (const char *)cfile, csize);
 			BS->FreePool(cfile);
 		}
+		gh_picker_load_settings(BS, root, &cfg);
 		gh_config_describe(&cfg);
+	}
+
+	/* The picker draws on the firmware GOP before XNU claims it. */
+	gh_memset(&video, 0, sizeof(video));
+	have_video = gop_video(&video);
+	if (cfg.picker && have_video) {
+		for (;;) {
+			struct gh_picker_result pr;
+
+			gh_memset(&pr, 0, sizeof(pr));
+			if (gh_picker_show(ST, BS, g_image_handle,
+			    g_boot_volume, &video, &cfg, root, &pr) != 0) {
+				gh_log("picker: unavailable; booting default\n");
+				break;
+			}
+			if (pr.action == GH_PICKER_CHAINLOAD) {
+				gh_picker_chainload(ST, BS, g_image_handle,
+				    pr.volume, pr.path);
+				/* A returning EFI image comes back to the picker. */
+				gh_memset(&video, 0, sizeof(video));
+				have_video = gop_video(&video);
+				if (!have_video)
+					break;
+				continue;
+			}
+			if (pr.action == GH_PICKER_BOOT_MACOS) {
+				if (pr.volume && pr.volume != g_boot_volume) {
+					EFI_FILE_PROTOCOL *nr =
+					    gh_picker_open_volume(BS, pr.volume);
+
+					if (nr) {
+						root->Close(root);
+						root = nr;
+						g_boot_volume = pr.volume;
+					}
+				}
+				if (pr.bootargs_set) {
+					u64 k = 0;
+					while (pr.bootargs[k] &&
+					    k + 1 < sizeof(picker_bootargs)) {
+						picker_bootargs[k] =
+						    pr.bootargs[k];
+						k++;
+					}
+					picker_bootargs[k] = 0;
+					have_picker_bootargs = 1;
+				}
+				gh_uart_puts("picker: selected macOS");
+				if (have_picker_bootargs)
+					gh_uart_puts(" (edited boot args)");
+				gh_uart_putc('\n');
+			}
+			break;
+		}
+	}
+	if (cfg.boot_chime) {
+		gh_audio_play_startup(BS, root, &cfg, cfg.chime_max);
 	}
 	gh_overcommit = cfg.overcommit;
 	gh_shadow_request = cfg.shadow;
@@ -1927,13 +2029,10 @@ static int load_and_jump(void)
 		/*
 		 * Publish the firmware framebuffer for the boot graphics, before
 		 * the command line is composed so `boot-logo` only drops
-		 * `-noprogress` when there is somewhere to draw.
+		 * `-noprogress` when there is somewhere to draw.  This is also
+		 * the macOS-only boot logo: chainloaded EFI images never reach
+		 * this code.
 		 */
-		struct gh_video video;
-		int have_video;
-
-		gh_memset(&video, 0, sizeof(video));
-		have_video = gop_video(&video);
 		if (have_video) {
 			EFI_GUID gg = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
 			EFI_GRAPHICS_OUTPUT_PROTOCOL *ggop = 0;
@@ -1947,6 +2046,7 @@ static int load_and_jump(void)
 			gh_loghex("video row bytes : ", video.row_bytes);
 			if (cfg.boot_logo) {
 				gh_logo_draw(&video);
+				gop_flush_frame(ggop);
 			}
 		} else if (cfg.boot_logo) {
 			gh_uart_puts("boot-logo: no GOP framebuffer; "
@@ -2024,19 +2124,29 @@ static int load_and_jump(void)
 		 * code-signing page decision -- and only when we are actually
 		 * rewriting.  A fips_mode= in the boot config wins.
 		 */
-		if (gh_pac_rewriting() &&
-		    !cmd_has(cfg.bootargs, "fips_mode=") &&
-		    !cmd_has(extra, "fips_mode=")) {
-			cmd_add(cmdline, sizeof(cmdline), &cn, " fips_mode=4");
-		}
+		{
+			const char *cfg_args = have_picker_bootargs ?
+			    picker_bootargs : cfg.bootargs;
+			const char *extra_args = have_picker_bootargs ? "" :
+			    extra;
 
-		if (cfg.bootargs[0]) {
-			cmd_add(cmdline, sizeof(cmdline), &cn, " ");
-			cmd_add(cmdline, sizeof(cmdline), &cn, cfg.bootargs);
-		}
-		if (extra[0]) {
-			cmd_add(cmdline, sizeof(cmdline), &cn, " ");
-			cmd_add(cmdline, sizeof(cmdline), &cn, extra);
+			if (gh_pac_rewriting() &&
+			    !cmd_has(cfg_args, "fips_mode=") &&
+			    !cmd_has(extra_args, "fips_mode=")) {
+				cmd_add(cmdline, sizeof(cmdline), &cn,
+				    " fips_mode=4");
+			}
+
+			if (cfg_args[0]) {
+				cmd_add(cmdline, sizeof(cmdline), &cn, " ");
+				cmd_add(cmdline, sizeof(cmdline), &cn,
+				    cfg_args);
+			}
+			if (extra_args[0]) {
+				cmd_add(cmdline, sizeof(cmdline), &cn, " ");
+				cmd_add(cmdline, sizeof(cmdline), &cn,
+				    extra_args);
+			}
 		}
 
 		/* The panic region the ADT advertises must be where the image
@@ -2059,6 +2169,9 @@ static int load_and_jump(void)
 			u64 dram_top = gh_svc_ram_top ? gh_svc_ram_top :
 			    gh_memory_top() - GH_VRAM_SIZE;
 
+			gh_log("boot args       : ");
+			gh_log(cmdline);
+			nl();
 			sz = gh_bootargs_build((void *)ba_phys, win_virt,
 			    win_base, dram_top - win_base,
 			    dram_top - gh_memory_base(), top_of_boot, dt_va,
@@ -2105,6 +2218,7 @@ unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 
 	ST = st;
 	BS = st->BootServices;
+	g_image_handle = (EFI_HANDLE)image_handle;
 
 	/*
 	 * Remember where the firmware loaded this PE.  The guest gets one

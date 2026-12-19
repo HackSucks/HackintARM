@@ -125,6 +125,12 @@ void gh_config_defaults(struct gh_config *c)
 	c->serial = 3;
 	c->debug_set = 0;
 	c->debug = GH_CONFIG_DEFAULT_DEBUG;
+	c->picker = 1;
+	c->picker_timeout = 10;
+	c->picker_icon_version = 0;
+	c->boot_chime = 0;
+	c->audio = GH_AUDIO_AUTO;
+	c->chime_max = 30;
 }
 
 /* Copy at most cap-1 bytes of `v`, stopping at any newline. */
@@ -250,6 +256,63 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 				    GH_SHADOW_OFF;
 				applied++;
 			}
+		} else if (cfg_key_is(key, klen, "picker")) {
+			applied += cfg_parse_bool(val, vlen, &c->picker);
+		} else if (cfg_key_is(key, klen, "picker-timeout") ||
+			   cfg_key_is(key, klen, "picker_timeout")) {
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n <= 600) {
+				c->picker_timeout = n;
+				applied++;
+			}
+		} else if (cfg_key_is(key, klen, "picker-icon") ||
+			   cfg_key_is(key, klen, "picker_icon")) {
+			int on;
+
+			if (cfg_key_is(val, vlen, "version") ||
+			    cfg_key_is(val, vlen, "macos") ||
+			    cfg_key_is(val, vlen, "auto")) {
+				c->picker_icon_version = 1;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "generic") ||
+			    cfg_key_is(val, vlen, "drive")) {
+				c->picker_icon_version = 0;
+				applied++;
+			} else if (cfg_parse_bool(val, vlen, &on)) {
+				c->picker_icon_version = on;
+				applied++;
+			}
+		} else if (cfg_key_is(key, klen, "boot-chime") ||
+			   cfg_key_is(key, klen, "boot_chime") ||
+			   cfg_key_is(key, klen, "chime")) {
+			applied += cfg_parse_bool(val, vlen, &c->boot_chime);
+		} else if (cfg_key_is(key, klen, "chime-max") ||
+			   cfg_key_is(key, klen, "chime_max")) {
+			u32 n;
+
+			if (cfg_parse_udec(val, vlen, &n) && n <= 600) {
+				c->chime_max = n;
+				applied++;
+			}
+		} else if (cfg_key_is(key, klen, "audio")) {
+			if (cfg_key_is(val, vlen, "auto")) {
+				c->audio = GH_AUDIO_AUTO;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "hda")) {
+				c->audio = GH_AUDIO_HDA;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "i2s")) {
+				c->audio = GH_AUDIO_I2S;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "tdm")) {
+				c->audio = GH_AUDIO_TDM;
+				applied++;
+			} else if (cfg_key_is(val, vlen, "none") ||
+			    cfg_key_is(val, vlen, "off")) {
+				c->audio = GH_AUDIO_NONE;
+				applied++;
+			}
 		} else if (cfg_key_is(key, klen, "svc-quantum") ||
 			   cfg_key_is(key, klen, "svc_quantum")) {
 			u32 n;
@@ -291,6 +354,28 @@ void gh_config_describe(const struct gh_config *c)
 		gh_uart_puts(" shadow=force");
 	} else if (c->shadow == GH_SHADOW_OFF) {
 		gh_uart_puts(" shadow=off");
+	}
+	gh_uart_puts(" picker=");
+	gh_uart_puts(c->picker ? "on" : "off");
+	if (c->picker) {
+		gh_uart_puts(" timeout=");
+		gh_uart_putdec((u64)c->picker_timeout);
+		gh_uart_puts(" icon=");
+		gh_uart_puts(c->picker_icon_version ? "version" : "generic");
+	}
+	gh_uart_puts(" chime=");
+	gh_uart_puts(c->boot_chime ? "on" : "off");
+	gh_uart_puts(" audio=");
+	if (c->audio == GH_AUDIO_HDA) {
+		gh_uart_puts("hda");
+	} else if (c->audio == GH_AUDIO_I2S) {
+		gh_uart_puts("i2s");
+	} else if (c->audio == GH_AUDIO_TDM) {
+		gh_uart_puts("tdm");
+	} else if (c->audio == GH_AUDIO_NONE) {
+		gh_uart_puts("none");
+	} else {
+		gh_uart_puts("auto");
 	}
 	gh_uart_putc('\n');
 	if (c->bootargs[0]) {

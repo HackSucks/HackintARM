@@ -22,6 +22,12 @@ Unknown keys are ignored.
 | `bootargs` | *(empty)* | Extra kernel boot arguments, appended to Gatehouse's own. |
 | `boot-log` | `1` | Show the kernel's early and regular boot log. `1` adds `-v kextlog=0xfff` and keeps the early `debug=` printing; `0` boots quiet. This is the OpenCore `-v` equivalent. Aliases: `verbose`, `boot_log`. |
 | `boot-logo` | `0` | Ask for the Apple logo and progress bar by dropping `-noprogress`. See the note below. Aliases: `logo`, `boot_logo`. |
+| `picker` | `1` | Show the graphical boot picker before booting macOS. `off` restores the direct-to-macOS boot. |
+| `picker-timeout` | `10` | Auto-boot countdown in seconds. `0` waits for a choice. Any keyboard/pointer input cancels the countdown. Alias: `picker_timeout`. |
+| `picker-icon` | `generic` | macOS entry artwork: `generic` (hard-drive or removable icon) or `version` (the auto-detected macOS version icon). The picker's Settings panel also changes this and saves it in `\gatehouse\picker.txt`. Alias: `picker_icon`. |
+| `boot-chime` | `0` | Play `startup.wav` or `startup.mp3` from the ESP before booting macOS. Aliases: `boot_chime`, `chime`. |
+| `chime-max` | `30` | Maximum startup-sound duration in seconds (also bounded by the decoder's buffer). Alias: `chime_max`. |
+| `audio` | `auto` | Audio backend for the startup sound: `auto`, `hda`, `i2s`, `tdm` or `none`. `auto` uses the machine's I2S/TDM controller when it has one, otherwise PCI HDA. |
 | `serial` | `3` | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd, so only `3` allows a serial shell. |
 | `debug` | `0x14e` | `debug=` flags in hex. `0x14e` enables the early kernel print log plus the KDP bits; `0` silences it. |
 | `service` | `0` | `1` boots the co-located lantern-service as a second EL1 guest beside XNU (see [`two-guest.md`](two-guest.md)). `boot_lantern.sh` stages the service files and turns this on by default (`SVC=1`). |
@@ -54,6 +60,52 @@ With `SVC=0` and no `CONFIG`, the ESP keeps whatever config it already carries.
 
 The older one-line `\gatehouse\bootargs` file is still read (after
 `bootargs=`), so existing diagnostic workflows keep working.
+
+## Boot picker and EFI chainloading
+
+With `picker=1`, Gatehouse draws a macOS-style picker on the firmware's GOP
+framebuffer. It lists every `\gatehouse\kernel` volume as a macOS entry and
+every `*.efi` file under `\EFI` on the SimpleFileSystem volumes UEFI exposes as
+a chainload target.
+
+- Arrow keys / pointer select, **Enter** boots.
+- **Hold E** while pressing a macOS entry (E then Enter/click) opens the
+  one-shot boot-argument editor. The edited arguments apply to this boot only;
+  `config.txt` is not rewritten.
+- **Tab** moves to the Settings / Restart / Shut Down buttons.
+- The Settings panel toggles the macOS version icon and the startup sound, and
+  writes those two choices to `\gatehouse\picker.txt` (loaded after
+  `config.txt`, so a saved choice wins).
+- Chainloaded EFI images are loaded with `LoadImage`/`StartImage` before
+  `ExitBootServices`; when an image returns, the picker reappears.
+
+The picker uses `picker-icon=version` only after auto-detecting the macOS
+version from `SystemVersion.plist` or the kernel collection's
+`Darwin Kernel Version` string. The generic hard-drive/removable icon is the
+default.
+
+## Startup sound
+
+`boot-chime=1` makes Gatehouse look for `\startup.wav` or `\startup.mp3`
+(also under `\gatehouse`) on the selected ESP and play it after macOS is
+selected, before the kernel load. Both formats are decoded to 48 kHz stereo
+16-bit:
+
+- WAV: PCM 8/16/24/32-bit and IEEE float 32/64-bit; mono or multichannel.
+- MP3: decoded by minimp3 (vendored under `third_party/minimp3`, CC0).
+
+Audio output is best-effort. `audio=auto` probes the machine's I2S/TDM
+controller first when `machine.toml` has an `[audio]` block, then a PCI Intel
+HDA controller. On QEMU/AAVMF add an HDA device and an audio backend:
+
+```sh
+QEMU_EXTRA="-audiodev wav,id=snd,path=/tmp/chime.wav \
+  -device intel-hda -device hda-duplex,audiodev=snd" ./boot_lantern.sh
+```
+
+A machine without audio hardware logs `audio: no usable ...` and continues.
+Startup sound is independent of the boot logo: the logo is still shown only
+when macOS is the selection, and chainloaded EFI images never get it.
 
 ## Apple logo and progress bar
 

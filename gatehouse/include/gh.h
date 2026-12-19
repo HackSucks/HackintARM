@@ -35,6 +35,7 @@ void gh_uart_putdec(u64 v);
 /* lib.c */
 void *gh_memset(void *d, int c, u64 n);
 void *gh_memcpy(void *d, const void *s, u64 n);
+void *gh_memmove(void *d, const void *s, u64 n);
 int   gh_memcmp(const void *a, const void *b, u64 n);
 u64   gh_strlen(const char *s);
 void  gh_log(const char *s);
@@ -642,10 +643,19 @@ struct gh_video {
 	u64 width;      /* pixels */
 	u64 height;     /* pixels */
 	u64 depth;      /* bits per pixel */
+	u32 pixel_format; /* EFI_GRAPHICS_PIXEL_FORMAT */
 };
 
 /* gh_logo.c - the HackintARM mark, white on black, centred on a 32-bit GOP. */
 void gh_logo_draw(const struct gh_video *v);
+
+/* picker.c - graphical boot picker, EFI chainloader and boot-args editor. */
+#include "picker.h"
+
+/* audio.c - startup sound playback (WAV/MP3, HDA and I2S/TDM). */
+struct gh_config;
+int gh_audio_play_startup(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
+    const struct gh_config *cfg, u64 max_seconds);
 
 int gh_bootargs_build(void *dst, u64 virt_base, u64 phys_base, u64 mem_size,
     u64 mem_size_actual, u64 top_of_kernel_data, u64 dt_phys, u32 dt_len,

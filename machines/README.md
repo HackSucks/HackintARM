@@ -120,6 +120,21 @@ passthrough = false       # QEMU bring-up uses true; boards use false
 [nvram]
 size = 8192
 
+# Optional boot-time audio controller for Gatehouse's startup sound.  Leave
+# out for PCI-HDA-only machines.  `dw-i2s` and `dw-tdm` drive a DesignWare I2S
+# block in PIO mode; `slots`/`slot_width`/`frame_offset` select TDM framing.
+# Stereo TDM uses slots 0 and 1 of `slots`; `frame_offset` is the DSP_A/B
+# frame offset (0 = DSP_B, 1 = DSP_A).  `slot_width` is 16, 24 or 32 bits.
+# [audio]
+# kind = "dw-i2s"       # none | hda | dw-i2s | dw-tdm
+# base = 0x...          # controller MMIO window
+# size = 0x1000
+# slots = 2
+# slot_width = 16
+# frame_offset = 0
+# fifo_th = 8
+# clock_hz = 0
+
 [[window]]                # one per device; the names are the contract
 name = "uart0"
 phys = 0x09000000

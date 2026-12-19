@@ -39,7 +39,7 @@ Still to come:
 
 - Booting on real hardware (the first bring-up target)
 - Laptop keyboard and trackpad drivers
-- Audio, WiFi and Ethernet
+- Audio in macOS (the bootloader can play a `startup.wav`/`startup.mp3`), WiFi and Ethernet
 
 It's not a finished installer or a supported product, so expect rough edges.
 Apple's files are never changed on disk; all patches happen in memory as
@@ -49,7 +49,7 @@ macOS loads.
 
 | Part | What it does |
 |---|---|
-| **Gatehouse** | The UEFI bootloader. Loads macOS's kernel and hands off to it. |
+| **Gatehouse** | The UEFI bootloader: graphical boot picker, EFI chainloader, startup sound, macOS kernel handoff. |
 | **Trestle** | The platform layer. Supplies the devices and PCIe layout macOS expects. |
 | **Lantern** | The graphics bridge. Turns macOS's graphics protocol into Vulkan on your real GPU. |
 | **lantern-service** | A small Linux helper that owns the GPU and screen on real boards. |
@@ -119,8 +119,8 @@ decrypted images or trust caches.
 Thanks to [reims-vgpu](https://github.com/steelbrain/reims-vgpu) for the
 paravirtual GPU backend, [Acidanthera](https://github.com/acidanthera) for the
 kexts and the Lilu/WhateverGreen lineage, [Build'n Run](third_party/buildnrun)
-for the restore-image wizard, and the EDK2/AAVMF, QEMU, Mesa and Linux
-projects.
+for the restore-image wizard, [minimp3](third_party/minimp3) for startup-sound
+MP3 decoding, and the EDK2/AAVMF, QEMU, Mesa and Linux projects.
 
 ## License and disclaimer
 

@@ -159,7 +159,21 @@ class Machine:
         self.kernel_img_base = int(panic.get("kernel_img_base", 0))
 
         self.nvram_size = int(data.get("nvram", {}).get("size", 8192))
-        pcie = data.get("pcie", {})
+        # Optional boot-audio controller.  `kind` is hda (discovered over PCI),
+        # dw-i2s or dw-tdm (the DesignWare I2S block, PIO mode).  A board that
+        # leaves [audio] out has no platform audio controller; Gatehouse then
+        # falls back to PCI HDA.
+        audio = data.get("audio", {})
+        self.audio_kind = audio.get("kind", "none")
+        self.audio_base = int(audio.get("base", 0))
+        self.audio_size = int(audio.get("size", 0))
+        self.audio_slots = int(audio.get("slots", 2))
+        self.audio_slot_width = int(audio.get("slot_width", 16))
+        self.audio_frame_offset = int(audio.get("frame_offset", 0))
+        self.audio_fifo_th = int(audio.get("fifo_th", 8))
+        self.audio_clock_hz = int(audio.get("clock_hz", 0))
+        self.pcie = data.get("pcie", {})
+        pcie = self.pcie
         self.fold_intx_lines = int(pcie.get("fold_intx_lines", 0))
         # Bring-up only: forward config accesses for slots the Trestle root
         # complex does not own to the physical ECAM at the same address (what
@@ -239,6 +253,24 @@ class Machine:
                                     self.soc_base, self.soc_base + self.soc_size))
         if self.cpus < 1:
             raise MachineError("%s: the machine has no CPUs" % self.id)
+        if self.audio_kind not in ("none", "hda", "dw-i2s", "dw-tdm"):
+            raise MachineError(
+                "%s: audio.kind %r (expected none, hda, dw-i2s or dw-tdm)"
+                % (self.id, self.audio_kind))
+        if self.audio_kind in ("dw-i2s", "dw-tdm"):
+            if self.audio_base == 0 or self.audio_size == 0:
+                raise MachineError(
+                    "%s: %s audio needs base and size"
+                    % (self.id, self.audio_kind))
+            if self.audio_slots < 1 or self.audio_slots > 16:
+                raise MachineError(
+                    "%s: audio.slots must be 1..16" % self.id)
+            if self.audio_kind == "dw-tdm" and self.audio_slots < 2:
+                raise MachineError(
+                    "%s: stereo TDM audio needs at least 2 slots" % self.id)
+            if self.audio_slot_width not in (16, 24, 32):
+                raise MachineError(
+                    "%s: audio.slot_width must be 16, 24 or 32" % self.id)
         if self.cpu_clusters:
             for c in self.cpu_clusters:
                 if c.count < 1:

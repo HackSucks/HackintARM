@@ -20,7 +20,7 @@ TARGETFLAGS := --target=aarch64-unknown-windows
 # u64 stores into one 16-byte store at an 8-byte offset.
 CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
            -fshort-wchar -mno-red-zone -mstrict-align -O2 -g -Wall -Wextra \
-           -Werror -Wno-unused-parameter -Iinclude -Ibuild -I../lantern/include \
+           -Werror -Wno-unused-parameter -Iinclude -Ibuild -I../lantern/include -I../third_party/minimp3 \
            -I../trestle/include -ffunction-sections -fdata-sections \
            -march=armv8-a+pauth
 # Lantern's paravirtual GPU host transport is part of the default build.
@@ -56,7 +56,7 @@ endif
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
-        src/pci.c src/shadow.c src/shadow_core.c
+        src/pci.c src/shadow.c src/shadow_core.c src/picker.c src/audio.c
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o

@@ -16,6 +16,7 @@ typedef unsigned char      UINT8;
 typedef unsigned short     UINT16;
 typedef unsigned int       UINT32;
 typedef unsigned long long UINT64;
+typedef signed short       INT16;
 typedef signed long long   INT64;
 typedef unsigned long long UINTN;
 typedef signed long long   INTN;
@@ -103,6 +104,77 @@ typedef struct {
 	CHAR16 UnicodeChar;
 } EFI_INPUT_KEY;
 
+typedef struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
+struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL {
+	EFI_STATUS (EFIAPI *Reset)(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *, BOOLEAN);
+	EFI_STATUS (EFIAPI *ReadKeyStroke)(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *,
+	    EFI_INPUT_KEY *);
+	VOID *WaitForKey;
+};
+
+/* EFI_SIMPLE_POINTER_PROTOCOL (UEFI 2.10 section 12.5). */
+typedef signed int INT32;
+typedef struct {
+	UINT64 ResolutionX;
+	UINT64 ResolutionY;
+	UINT64 ResolutionZ;
+	BOOLEAN LeftButton;
+	BOOLEAN RightButton;
+	UINTN AbsoluteMinX;
+	UINTN AbsoluteMinY;
+	UINTN AbsoluteMinZ;
+	UINTN AbsoluteMaxX;
+	UINTN AbsoluteMaxY;
+	UINTN AbsoluteMaxZ;
+	UINT32 Attribute;
+} EFI_SIMPLE_POINTER_MODE;
+
+typedef struct {
+	INT32 RelativeMovementX;
+	INT32 RelativeMovementY;
+	INT32 RelativeMovementZ;
+	BOOLEAN LeftButton;
+	BOOLEAN RightButton;
+} EFI_SIMPLE_POINTER_STATE;
+
+typedef struct EFI_SIMPLE_POINTER_PROTOCOL EFI_SIMPLE_POINTER_PROTOCOL;
+struct EFI_SIMPLE_POINTER_PROTOCOL {
+	EFI_STATUS (EFIAPI *Reset)(EFI_SIMPLE_POINTER_PROTOCOL *, BOOLEAN);
+	EFI_STATUS (EFIAPI *GetState)(EFI_SIMPLE_POINTER_PROTOCOL *,
+	    EFI_SIMPLE_POINTER_STATE *);
+	VOID *WaitForInput;
+	EFI_SIMPLE_POINTER_MODE *Mode;
+};
+
+/* EFI_ABSOLUTE_POINTER_PROTOCOL (UEFI 2.10 section 12.7), used by USB
+ * tablets/touchpads such as QEMU's usb-tablet. */
+typedef struct {
+	UINT64 CurrentX;
+	UINT64 CurrentY;
+	UINT64 CurrentZ;
+	BOOLEAN LeftButton;
+	BOOLEAN RightButton;
+} EFI_ABSOLUTE_POINTER_STATE;
+
+typedef struct {
+	UINT64 AbsoluteMinX;
+	UINT64 AbsoluteMinY;
+	UINT64 AbsoluteMinZ;
+	UINT64 AbsoluteMaxX;
+	UINT64 AbsoluteMaxY;
+	UINT64 AbsoluteMaxZ;
+	UINT32 Attributes;
+} EFI_ABSOLUTE_POINTER_MODE;
+
+typedef struct EFI_ABSOLUTE_POINTER_PROTOCOL EFI_ABSOLUTE_POINTER_PROTOCOL;
+struct EFI_ABSOLUTE_POINTER_PROTOCOL {
+	EFI_STATUS (EFIAPI *Reset)(EFI_ABSOLUTE_POINTER_PROTOCOL *, BOOLEAN);
+	EFI_STATUS (EFIAPI *GetState)(EFI_ABSOLUTE_POINTER_PROTOCOL *,
+	    EFI_ABSOLUTE_POINTER_STATE *);
+	VOID *WaitForInput;
+	EFI_ABSOLUTE_POINTER_MODE *Mode;
+};
+
 typedef struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL;
 struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
 	VOID *Reset;
@@ -113,7 +185,7 @@ struct EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
 	VOID *SetAttribute;
 	VOID *ClearScreen;
 	VOID *SetCursorPosition;
-	VOID *EnableCursor;
+	EFI_STATUS (EFIAPI *EnableCursor)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *, BOOLEAN);
 	VOID *Mode;
 };
 
@@ -147,10 +219,11 @@ struct EFI_BOOT_SERVICES {
 	VOID *LocateDevicePath;
 	VOID *InstallConfigurationTable;
 	/* Image Services */
-	VOID *LoadImage;
-	VOID *StartImage;
-	VOID *Exit;
-	VOID *UnloadImage;
+	EFI_STATUS (EFIAPI *LoadImage)(BOOLEAN, EFI_HANDLE, VOID *,
+	    VOID *, UINTN, EFI_HANDLE *);
+	EFI_STATUS (EFIAPI *StartImage)(EFI_HANDLE, UINTN *, CHAR16 **);
+	EFI_STATUS (EFIAPI *Exit)(EFI_HANDLE, EFI_STATUS, UINTN, CHAR16 *);
+	EFI_STATUS (EFIAPI *UnloadImage)(EFI_HANDLE);
 	EFI_STATUS (EFIAPI *ExitBootServices)(EFI_HANDLE, UINTN);
 	VOID *GetNextMonotonicCount;
 	EFI_STATUS (EFIAPI *Stall)(UINTN);
@@ -174,6 +247,53 @@ struct EFI_BOOT_SERVICES {
 	VOID *CreateEventEx;
 };
 
+/* EFI_RUNTIME_SERVICES (leading layout through ResetSystem).  Only
+ * ResetSystem is called by Gatehouse; the full table order is kept so the
+ * member lands at the firmware's real offset. */
+typedef struct {
+	UINT16 Year;
+	UINT8 Month;
+	UINT8 Day;
+	UINT8 Hour;
+	UINT8 Minute;
+	UINT8 Second;
+	UINT8 Pad1;
+	UINT32 Nanosecond;
+	INT16 TimeZone;
+	UINT8 Daylight;
+	UINT8 Pad2;
+} EFI_TIME;
+
+#define EFI_RESET_COLD       0
+#define EFI_RESET_WARM       1
+#define EFI_RESET_SHUTDOWN   2
+#define EFI_RESET_PLATFORM   3
+
+typedef struct EFI_RUNTIME_SERVICES EFI_RUNTIME_SERVICES;
+struct EFI_RUNTIME_SERVICES {
+	EFI_TABLE_HEADER Hdr;
+	/* Time Services */
+	VOID *GetTime;
+	VOID *SetTime;
+	VOID *GetWakeupTime;
+	VOID *SetWakeupTime;
+	/* Virtual Memory Services */
+	VOID *SetVirtualAddressMap;
+	VOID *ConvertPointer;
+	/* Variable Services */
+	VOID *GetVariable;
+	VOID *GetNextVariableName;
+	VOID *SetVariable;
+	/* Miscellaneous Services */
+	VOID *GetNextHighMonotonicCount;
+	VOID (EFIAPI *ResetSystem)(UINT32, EFI_STATUS, UINTN, VOID *);
+	/* UEFI 2.0 Capsule Services */
+	VOID *UpdateCapsule;
+	VOID *QueryCapsuleCapabilities;
+	/* Miscellaneous UEFI 2.0 Service */
+	VOID *QueryVariableInfo;
+};
+
 typedef struct EFI_SYSTEM_TABLE EFI_SYSTEM_TABLE;
 struct EFI_SYSTEM_TABLE {
 	EFI_TABLE_HEADER Hdr;
@@ -181,12 +301,12 @@ struct EFI_SYSTEM_TABLE {
 	UINT32 FirmwareRevision;
 	UINT32 _pad;
 	EFI_HANDLE ConsoleInHandle;
-	VOID *ConIn;
+	EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ConIn;
 	EFI_HANDLE ConsoleOutHandle;
 	EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
 	EFI_HANDLE StandardErrorHandle;
 	VOID *StdErr;
-	VOID *RuntimeServices;
+	EFI_RUNTIME_SERVICES *RuntimeServices;
 	EFI_BOOT_SERVICES *BootServices;
 	UINTN NumberOfTableEntries;
 	EFI_CONFIGURATION_TABLE *ConfigurationTable;
@@ -200,20 +320,25 @@ struct EFI_SYSTEM_TABLE {
 typedef struct EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
 typedef EFI_STATUS (EFIAPI *EFI_FILE_OPEN)(EFI_FILE_PROTOCOL *, EFI_FILE_PROTOCOL **, CHAR16 *, UINT64, UINT64);
 typedef EFI_STATUS (EFIAPI *EFI_FILE_CLOSE)(EFI_FILE_PROTOCOL *);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_DELETE)(EFI_FILE_PROTOCOL *);
 typedef EFI_STATUS (EFIAPI *EFI_FILE_READ)(EFI_FILE_PROTOCOL *, UINTN *, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_WRITE)(EFI_FILE_PROTOCOL *, UINTN *, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_SET_POSITION)(EFI_FILE_PROTOCOL *, UINT64);
 typedef EFI_STATUS (EFIAPI *EFI_FILE_GET_INFO)(EFI_FILE_PROTOCOL *, EFI_GUID *, UINTN *, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_SET_INFO)(EFI_FILE_PROTOCOL *, EFI_GUID *, UINTN, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_FLUSH)(EFI_FILE_PROTOCOL *);
 struct EFI_FILE_PROTOCOL {
 	UINT64 Revision;
 	EFI_FILE_OPEN     Open;
 	EFI_FILE_CLOSE    Close;
-	VOID             *Delete;
+	EFI_FILE_DELETE   Delete;
 	EFI_FILE_READ     Read;
-	VOID             *Write;
+	EFI_FILE_WRITE    Write;
 	VOID             *GetPosition;
-	VOID             *SetPosition;
+	EFI_FILE_SET_POSITION SetPosition;
 	EFI_FILE_GET_INFO GetInfo;
-	VOID             *SetInfo;
-	VOID             *Flush;
+	EFI_FILE_SET_INFO SetInfo;
+	EFI_FILE_FLUSH    Flush;
 };
 
 typedef struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
@@ -298,6 +423,21 @@ typedef struct {
 } EFI_PIXEL_BITMASK;
 
 typedef struct {
+	UINT8 Blue;
+	UINT8 Green;
+	UINT8 Red;
+	UINT8 Reserved;
+} EFI_GRAPHICS_OUTPUT_BLT_PIXEL;
+
+typedef enum {
+	EfiBltVideoFill = 0,
+	EfiBltVideoToBltBuffer = 1,
+	EfiBltBufferToVideo = 2,
+	EfiBltVideoToVideo = 3,
+	EfiGraphicsOutputBltOperationMax
+} EFI_GRAPHICS_OUTPUT_BLT_OPERATION;
+
+typedef struct {
 	UINT32                    Version;
 	UINT32                    HorizontalResolution;
 	UINT32                    VerticalResolution;
@@ -320,12 +460,114 @@ struct EFI_GRAPHICS_OUTPUT_PROTOCOL {
 	EFI_STATUS (EFIAPI *QueryMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, UINT32,
 	    UINTN *, EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **);
 	EFI_STATUS (EFIAPI *SetMode)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, UINT32);
-	VOID *Blt;
+	EFI_STATUS (EFIAPI *Blt)(EFI_GRAPHICS_OUTPUT_PROTOCOL *,
+	    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *, EFI_GRAPHICS_OUTPUT_BLT_OPERATION,
+	    UINTN, UINTN, UINTN, UINTN, UINTN, UINTN, UINTN);
 	EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 };
 
 #define EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID \
 	EFI_GUID_INIT(0x9042a9de,0x23dc,0x4a38,0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a)
+
+/* EFI_BLOCK_IO_PROTOCOL: just enough to ask whether a volume is removable. */
+typedef struct {
+	UINT32 MediaId;
+	BOOLEAN RemovableMedia;
+	BOOLEAN MediaPresent;
+	BOOLEAN LogicalPartition;
+	BOOLEAN ReadOnly;
+	BOOLEAN WriteCaching;
+	UINT32 BlockSize;
+	UINT32 IoAlign;
+	UINT64 LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct EFI_BLOCK_IO_PROTOCOL EFI_BLOCK_IO_PROTOCOL;
+struct EFI_BLOCK_IO_PROTOCOL {
+	UINT64 Revision;
+	EFI_BLOCK_IO_MEDIA *Media;
+	VOID *Reset;
+	VOID *ReadBlocks;
+	VOID *WriteBlocks;
+	VOID *FlushBlocks;
+};
+
+#define EFI_BLOCK_IO_PROTOCOL_GUID \
+	EFI_GUID_INIT(0x964e5b21,0x6459,0x11d2,0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b)
+
+/* EFI_PCI_IO_PROTOCOL (UEFI 2.10 section 14.4), enough for HDA discovery and
+ * BAR register access.  The layout is spec order; only Pci, Mem and the DMA
+ * Map helpers are used. */
+typedef enum {
+	EfiPciIoWidthUint8 = 0,
+	EfiPciIoWidthUint16,
+	EfiPciIoWidthUint32,
+	EfiPciIoWidthUint64,
+	EfiPciIoWidthFifoUint8,
+	EfiPciIoWidthFifoUint16,
+	EfiPciIoWidthFifoUint32,
+	EfiPciIoWidthFifoUint64,
+	EfiPciIoWidthFillUint8,
+	EfiPciIoWidthFillUint16,
+	EfiPciIoWidthFillUint32,
+	EfiPciIoWidthFillUint64,
+	EfiPciIoWidthMaximum
+} EFI_PCI_IO_WIDTH;
+
+typedef enum {
+	EfiPciIoOperationBusMasterRead = 0,
+	EfiPciIoOperationBusMasterWrite,
+	EfiPciIoOperationBusMasterCommonBuffer,
+	EfiPciIoOperationMaximum
+} EFI_PCI_IO_PROTOCOL_OPERATION;
+
+typedef struct EFI_PCI_IO_PROTOCOL EFI_PCI_IO_PROTOCOL;
+typedef EFI_STATUS (EFIAPI *EFI_PCI_IO_PROTOCOL_MEM)(EFI_PCI_IO_PROTOCOL *,
+    EFI_PCI_IO_WIDTH, UINT8, UINT64, UINTN, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_PCI_IO_PROTOCOL_CONFIG)(EFI_PCI_IO_PROTOCOL *,
+    EFI_PCI_IO_WIDTH, UINT32, UINTN, VOID *);
+typedef EFI_STATUS (EFIAPI *EFI_PCI_IO_PROTOCOL_MAP)(EFI_PCI_IO_PROTOCOL *,
+    EFI_PCI_IO_PROTOCOL_OPERATION, VOID *, UINTN *, EFI_PHYSICAL_ADDRESS *,
+    VOID **);
+typedef EFI_STATUS (EFIAPI *EFI_PCI_IO_PROTOCOL_UNMAP)(EFI_PCI_IO_PROTOCOL *,
+    VOID *);
+
+typedef struct {
+	EFI_PCI_IO_PROTOCOL_MEM Read;
+	EFI_PCI_IO_PROTOCOL_MEM Write;
+} EFI_PCI_IO_PROTOCOL_ACCESS;
+
+typedef struct {
+	EFI_PCI_IO_PROTOCOL_CONFIG Read;
+	EFI_PCI_IO_PROTOCOL_CONFIG Write;
+} EFI_PCI_IO_PROTOCOL_CONFIG_ACCESS;
+
+typedef EFI_STATUS (EFIAPI *EFI_PCI_IO_PROTOCOL_POLL_IO_MEM)(
+    EFI_PCI_IO_PROTOCOL *, EFI_PCI_IO_WIDTH, UINT8, UINT64, UINT64,
+    UINT64, UINT64, UINT64 *);
+
+struct EFI_PCI_IO_PROTOCOL {
+	EFI_PCI_IO_PROTOCOL_POLL_IO_MEM PollMem;
+	EFI_PCI_IO_PROTOCOL_POLL_IO_MEM PollIo;
+	EFI_PCI_IO_PROTOCOL_ACCESS Mem;
+	EFI_PCI_IO_PROTOCOL_ACCESS Io;
+	EFI_PCI_IO_PROTOCOL_CONFIG_ACCESS Pci;
+	EFI_PCI_IO_PROTOCOL_ACCESS CopyMem;
+	EFI_PCI_IO_PROTOCOL_MAP Map;
+	EFI_PCI_IO_PROTOCOL_UNMAP Unmap;
+	VOID *AllocateBuffer;
+	VOID *FreeBuffer;
+	VOID *Flush;
+	VOID *GetLocation;
+	VOID *Attributes;
+	VOID *GetBarAttributes;
+	VOID *SetBarAttributes;
+	UINT64 RomSize;
+	VOID *RomImage;
+};
+
+#define EFI_PCI_IO_PROTOCOL_GUID \
+	EFI_GUID_INIT(0x4cf5b200,0x68b8,0x4ca5,0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a)
 
 typedef struct {
 	UINT32 Revision;

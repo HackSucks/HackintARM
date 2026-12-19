@@ -80,6 +80,24 @@ void *gh_memset(void *d, int c, u64 n)
 	return d;
 }
 
+void *gh_memmove(void *d, const void *s, u64 n)
+{
+	u8 *dd = (u8 *)d;
+	const u8 *ss = (const u8 *)s;
+	u64 i;
+
+	if (dd == ss || n == 0)
+		return d;
+	if (dd < ss || dd >= ss + n) {
+		for (i = 0; i < n; i++)
+			dd[i] = ss[i];
+	} else {
+		for (i = n; i > 0; i--)
+			dd[i - 1] = ss[i - 1];
+	}
+	return d;
+}
+
 void *gh_memcpy(void *d, const void *s, u64 n)
 {
 	u8 *dp = (u8 *)d;

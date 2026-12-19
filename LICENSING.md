@@ -40,6 +40,8 @@ linked into Gatehouse/Trestle; see *The Linux service stays isolated*.
 | **Build'n Run** | `third_party/buildnrun/` | `GPL-2.0-or-later` | maintained by the HackintARM authors and relicensed here; it is not a vendored upstream snapshot |
 | **reims-vgpu fork** | `third_party/reims-vgpu/` | `GPL-2.0-or-later OR LGPL-3.0-or-later` | upstream dual licence; our fork keeps it. See its `LICENSE` and `LICENSES/` |
 | **go-apfs-v2** | `third_party/go-apfs-v2/` | `MIT` | with Apache-2.0, BSD-3-Clause and zlib parts documented in its `NOTICE`; keep those notices |
+| **minimp3** | `third_party/minimp3/` | `CC0-1.0` | public-domain MP3 decoder plus local freestanding port shim |
+| Boot-picker bitmap font | `gatehouse/src/gh_picker_font.h` | `OFL-1.1` (Adwaita Sans) | generated 8x16 ASCII glyphs; see file header |
 | Linux, musl, QEMU, SDL3, metal2vulkan, crates.io dependencies | fetched into `build/` or resolved by Cargo | their own licences | build inputs/dependencies; not re-licensed by this project |
 
 ## Why "or later"
@@ -92,6 +94,9 @@ notice; do not rewrite them with the `GPL-2.0-or-later` header.
 * **Build'n Run** is the authors' own project. It previously had no explicit
   licence; it is now licensed `GPL-2.0-or-later` and carries SPDX headers plus a
   local `LICENSE` file.
+* **minimp3** keeps its CC0 1.0 dedication (`third_party/minimp3/LICENSE`);
+  `minimp3_port.h` is a local CC0 freestanding shim. The boot-picker font
+  table is generated from Adwaita Sans (SIL Open Font License 1.1).
 * **metal2vulkan**, **QEMU**, **SDL3** and fetched crates are not re-licensed
   here. They are resolved/fetched at build time and keep their upstream
   licences. Patches under `service/patches/` apply to those inputs and follow
