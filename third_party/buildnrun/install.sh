@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+
 # Build a single-file bnr and install it.  Usage: ./install.sh [--uninstall]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

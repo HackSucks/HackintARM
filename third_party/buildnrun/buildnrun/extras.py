@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+
 """Extras: run history and ETA, dependency graph, standalone scripts,
 plugin scaffolding, tips and the little celebration."""
 import json

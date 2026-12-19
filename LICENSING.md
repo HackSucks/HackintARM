@@ -1,65 +1,104 @@
 # Licensing
 
-HackintARM is a mixed-licence tree. This file is the authoritative statement of
-which licence applies to which part, and why the combination is lawful. It is
-written to be read alongside [`LICENSE`](LICENSE) (the GNU GPL version 2 text).
+HackintARM is a mixed-licence tree. This file is the authoritative map of which
+licence applies to which part, and how the combination is distributed. It is
+written to be read alongside [`LICENSE`](LICENSE), which contains the GNU GPL
+version 2 text.
 
 ## The rule
 
 **Everything HackintARM authors is `GPL-2.0-or-later`** — the GNU General Public
-License, version 2, *or any later version*. This is expressed per file with an
-SPDX header:
+License, version 2, *or any later version* — unless a file says otherwise with a
+specific SPDX header. This is expressed per file:
 
-```
+```c
 SPDX-License-Identifier: GPL-2.0-or-later
 ```
 
-The "or later" is deliberate and load-bearing; see *Why "or later"* below.
+The "or later" is deliberate. It keeps our own code compatible with optional
+GPLv3 components and with the dual-licensed reims-vgpu fork (see below).
+
+The exception is the code built into the **service's Linux kernel**: that
+kernel is GPL-2.0-only, so the small IRQ-chip source and Linux patch placed in
+it are marked `GPL-2.0-only`. The service kernel is a separate guest image, not
+linked into Gatehouse/Trestle; see *The Linux service stays isolated*.
 
 ## Per-component breakdown
 
 | Component | Path | Licence | Notes |
-|-----------|------|---------|-------|
-| Gatehouse (UEFI bootloader) | `gatehouse/` | `GPL-2.0-or-later` | our code |
-| Trestle (hypervisor) | `trestle/` | `GPL-2.0-or-later` | our code |
-| Host tooling | `tools/`, `qemu/` | `GPL-2.0-or-later` | our code |
-| Acidanthera kexts (Lilu, WhateverGreen, AppleALC, VirtualSMC, …) built for ARM64 | `plugins/`, `kexts/` (when present) | `GPL-3.0-or-later` | third-party, verbatim upstream |
-| Linux driver glue (`GPL-2.0-only`) | `drivers/linux/` (when present) | `GPL-2.0-only` | isolated; see below |
+|---|---|---|---|
+| Gatehouse (UEFI bootloader), including the shadow page-table layer | `gatehouse/` | `GPL-2.0-or-later` | our code |
+| Trestle (EL2 platform hypervisor) | `trestle/` | `GPL-2.0-or-later` | our code |
+| Lantern host/protocol integration and shared headers | `lantern/` | `GPL-2.0-or-later` | our code; links the reims-vgpu fork |
+| Injected macOS kexts | `kexts/` | `GPL-2.0-or-later` | our own kexts, not Acidanthera plugins |
+| service `/init`, counters, SDL stubs, build glue | `service/` except `service/irqchip/` and `service/patches/` | `GPL-2.0-or-later` | our code |
+| Lantern IRQ chip built into the Linux service kernel | `service/irqchip/irq-lantern.c` | `GPL-2.0-only` | isolated guest kernel, see below |
+| Linux kernel patch applied to the fetched tree | `service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch` | `GPL-2.0-only` | follows the Linux tree it patches |
+| Metal2Vulkan deadline patch | `service/patches/0002-metal2vulkan-air-attempt-deadline.patch` | metal2vulkan's licence | patch to an upstream dependency, not vendored |
+| Reims-vgpu page-size patch | `patches/reims-vgpu-arm64-guest-page-size.patch` | `GPL-2.0-or-later OR LGPL-3.0-or-later` | follows the reims-vgpu fork |
+| Host tools, CI, machine files, QEMU launchers, docs, wiki | `tools/`, `ci/`, `machines/`, `qemu/`, `bnr/`, `docs/`, `website/` | `GPL-2.0-or-later` | our code |
+| **Build'n Run** | `third_party/buildnrun/` | `GPL-2.0-or-later` | maintained by the HackintARM authors and relicensed here; it is not a vendored upstream snapshot |
+| **reims-vgpu fork** | `third_party/reims-vgpu/` | `GPL-2.0-or-later OR LGPL-3.0-or-later` | upstream dual licence; our fork keeps it. See its `LICENSE` and `LICENSES/` |
+| **go-apfs-v2** | `third_party/go-apfs-v2/` | `MIT` | with Apache-2.0, BSD-3-Clause and zlib parts documented in its `NOTICE`; keep those notices |
+| Linux, musl, QEMU, SDL3, metal2vulkan, crates.io dependencies | fetched into `build/` or resolved by Cargo | their own licences | build inputs/dependencies; not re-licensed by this project |
 
 ## Why "or later"
 
-Acidanthera's kexts are licensed `GPL-3.0-or-later`. The GPL is a *copyleft*
-licence, and copyleft licences only combine when their terms are compatible:
+Our own code is `GPL-2.0-or-later`. The GPL is copyleft, and copyleft works
+combine only when their terms are compatible:
 
-* `GPL-2.0-or-later` **+** `GPL-3.0-or-later` → **compatible.** The "or later"
-  on both sides lets every party select GPLv3, so the combined work ships under
-  **GPL-3.0-or-later**.
-* `GPL-2.0-only` **+** `GPL-3.0-or-later` → **incompatible.** There is no version
-  both sides can agree on. This combination is forbidden.
+* `GPL-2.0-or-later` **+** `GPL-2.0-or-later` → compatible.
+* `GPL-2.0-or-later` **+** `GPL-3.0-or-later` → compatible. The "or later" on
+  the GPLv2 side lets the combined work be distributed under GPLv3.
+* `GPL-2.0-only` **+** `GPL-3.0-or-later` → **incompatible**. There is no
+  version both sides can agree on, so this combination is forbidden.
 
-So the base licence for our own code is chosen as `GPL-2.0-or-later`, never
-`GPL-2.0-only`. A build that links a GPLv3 plugin against the core is, as a
-whole, distributed under **GPL-3.0-or-later** (the "or later" in the core's
-licence is *exercised* by that build, it does not change the core's own terms).
+In particular, `third_party/reims-vgpu` is dual-licensed
+`GPL-2.0-or-later OR LGPL-3.0-or-later`. For the combined HackintARM build we
+select its `GPL-2.0-or-later` option, which matches our own code. A build that
+adds a GPL-3.0-only optional component (for example a third-party kext) must
+exercise the "or later" in our code and ship the combined work under GPLv3.
+The base licence for our code is therefore never `GPL-2.0-only`.
 
-## Linux `GPL-2.0-only` code stays isolated
+## The Linux service stays isolated
 
-Parts of the Linux kernel (and many in-tree drivers) are `GPL-2.0-only`. Code
-that imports them therefore cannot be pulled into the GPLv3 combined work.
+The co-located GPU service is a mini Linux guest. Its kernel is built from a
+fetched Linux tree plus a machine fragment, our `service/irqchip/irq-lantern.c`
+and `service/patches/0001-...`; that combined kernel is **GPL-2.0-only**.
 
-Rule: **any module that links `GPL-2.0-only` code lives in its own directory,
-is its own independently-distributed binary (a loadable kernel module or a
-separate process), and communicates with the rest of HackintARM only across a
-stable, non-derived interface** (ioctl/uAPI, sysfs, a wire protocol, shared
-memory with a documented ABI). It is never statically linked into the
-GPLv3 core, and it is not a "work based on" the GPLv3 core.
+That kernel is not linked into Gatehouse, Trestle, Lantern or the injected
+kexts. It is a separate EL1 guest with its own address space and image. Its
+userspace `/init` is a separate process, built from our `GPL-2.0-or-later`
+sources and linked with musl and the reims-vgpu fork. The two sides communicate
+through a documented, stable boundary: Linux syscalls/uapi, DRM/KMS ioctls and
+the Lantern shared-memory mailbox/IRQ protocol. No GPL-2.0-only kernel code is
+statically linked into the GPLv2-or-later platform core.
+
+The fetched Linux and musl trees themselves are build inputs under `build/` and
+are not committed or distributed by HackintARM; they keep their own licences.
 
 ## Third-party files
 
-Files copied from another project keep that project's licence and its copyright
-notice; do not rewrite them with the `GPL-2.0-or-later` header. When a file is
-adapted (not copied verbatim), state the origin and the licence that applies to
-the adaptation.
+Files copied from another project keep that project's licence and copyright
+notice; do not rewrite them with the `GPL-2.0-or-later` header.
+
+* **reims-vgpu** keeps its upstream `LICENSE`, `LICENSES/` and per-crate licence
+  metadata. Our modifications are under the same dual licence; the fork's
+  `GPL-2.0-or-later` option is the one used by the combined build.
+* **go-apfs-v2** keeps its MIT `LICENSE` and `NOTICE`, plus the component
+  licence files under `pkg/` and `internal/`. The NOTICE records the
+  Apache-2.0, BSD-3-Clause and zlib portions; those notices must travel with
+  any redistribution.
+* **Build'n Run** is the authors' own project. It previously had no explicit
+  licence; it is now licensed `GPL-2.0-or-later` and carries SPDX headers plus a
+  local `LICENSE` file.
+* **metal2vulkan**, **QEMU**, **SDL3** and fetched crates are not re-licensed
+  here. They are resolved/fetched at build time and keep their upstream
+  licences. Patches under `service/patches/` apply to those inputs and follow
+  the patched component's terms.
+
+When a file is adapted (not copied verbatim), state the origin and the licence
+that applies to the adaptation.
 
 ## The Apple binaries are not distributed
 

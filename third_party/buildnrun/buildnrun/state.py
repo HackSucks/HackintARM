@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+
 """Remembered answers (.bnr/state.json). Secrets are never written."""
 import json
 import os

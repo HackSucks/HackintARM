@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+
 """Turns selected plugins plus answers into steps and runs them."""
 import codecs
 import os

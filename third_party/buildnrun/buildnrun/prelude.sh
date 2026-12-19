@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 HackintARM contributors
+
 # Helpers available in every bash/sh step.
 bnr_log()  { printf '==> %s\n' "$*"; }
 bnr_warn() { printf 'warning: %s\n' "$*" >&2; }

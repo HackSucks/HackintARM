@@ -84,3 +84,12 @@ also available as `bnr guide` or `?` in the menu.
 - Windows has no full-screen UI unless a curses package is installed, and
   aborting does not kill grandchild processes there.
 - `bnr_uninstall` removes recorded files, not directories.
+
+## License
+
+Build'n Run is part of HackintARM and is licensed under the GNU General
+Public License, version 2, or (at your option) any later version
+(`GPL-2.0-or-later`). See [`LICENSE`](LICENSE) and the repository's
+[`LICENSING.md`](../../LICENSING.md) for the full tree. It was previously
+distributed without an explicit licence; the copyright holder has now granted
+one under these terms.
