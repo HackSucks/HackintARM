@@ -9,6 +9,11 @@
 # toolchain inside build/cctools so a clean checkout needs no system
 # cctools-port or libdispatch packages.
 #
+# cctools still uses the host's libuuid and libbsd (headers and link
+# libraries), plus the host C/C++ runtime.  On Debian/Ubuntu those are
+# uuid-dev and libbsd-dev; the script checks for them and fails with a clear
+# hint before downloading or building anything.
+#
 # Environment:
 #   CCTOOLS_BUILD      build tree (default build/cctools)
 #   CCTOOLS_PREFIX     install prefix (default $CCTOOLS_BUILD)
@@ -55,14 +60,17 @@ need() {
 mkdir -p "$BUILD" "$SRC" "$CACHE" "$(dirname "$PREFIX")"
 
 cleanup() {
-	rm -rf -- "$CCTOOLS_SRC.extract" "$LIBDISPATCH_SRC.extract" 2>/dev/null || true
+	rm -rf -- "$CCTOOLS_SRC.extract" "$LIBDISPATCH_SRC.extract" \
+		"$BUILD/.depcheck.c" "$BUILD/.depcheck" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-# A completed install is keyed by both source revisions.
+# A completed install is keyed by both source revisions.  Also make sure the
+# cached linker actually starts (a missing runtime library is not a cache hit).
 if [ -x "$LD" ] && \
    [ "$(cat "$BUILD/.cctools-ref" 2>/dev/null || true)" = "$CCTOOLS_REF" ] && \
-   [ "$(cat "$BUILD/.libdispatch-ref" 2>/dev/null || true)" = "$LIBDISPATCH_REF" ]; then
+   [ "$(cat "$BUILD/.libdispatch-ref" 2>/dev/null || true)" = "$LIBDISPATCH_REF" ] && \
+   "$LD" -v >/dev/null 2>&1; then
 	echo "cctools ready (cached): $LD"
 	exit 0
 fi
@@ -80,7 +88,28 @@ need tar "needed to unpack the source tarballs"
 need "$CC_BIN" "install clang (cctools-port requires clang)"
 need "$CXX_BIN" "install clang (cctools-port requires clang++)"
 need make "install GNU make"
-need cmake "needed to build the bundled libdispatch; install cmake (and libbsd-dev on Debian/Ubuntu)"
+need cmake "needed to build the bundled libdispatch; install cmake"
+
+check_link() { # check_link NAME LIBS SOURCE HINT
+	local name=$1 libs=$2 source=$3 hint=$4
+	local src="$BUILD/.depcheck.c" out="$BUILD/.depcheck"
+	printf '%s\n' "$source" > "$src"
+	if ! "$CC_BIN" -x c "$src" -o "$out" $libs >/dev/null 2>&1; then
+		rm -f -- "$src" "$out"
+		die "missing $name development files ($hint)"
+	fi
+	rm -f -- "$src" "$out"
+}
+
+check_link libuuid -luuid \
+'#include <uuid/uuid.h>
+int main(void) { unsigned char b[16]; uuid_generate_random(b); return 0; }' \
+	"install uuid-dev on Debian/Ubuntu, uuid-devel on Fedora, util-linux-libs on Arch"
+check_link libbsd -lbsd \
+'#include <bsd/stdlib.h>
+#include <stdlib.h>
+int main(void) { void *p = reallocf(NULL, 1); free(p); return 0; }' \
+	"install libbsd-dev on Debian/Ubuntu, libbsd-devel on Fedora, libbsd on Arch"
 
 fetch() { # fetch DEST URL
 	local dest=$1 url=$2 part="$1.part" attempt
@@ -152,7 +181,16 @@ extract "$CACHE/cctools-port-$CCTOOLS_REF.tar.gz" "$CCTOOLS_SRC"
 
 (
 	cd "$CCTOOLS_SRC/cctools"
+	need_configure=no
 	if [ ! -f config.status ] || [ ! -f Makefile ]; then
+		need_configure=yes
+	elif ! grep -q -- '-DHAVE_UUID_UUID_H=1' Makefile || \
+	     ! grep -q -- '-DHAVE_REALLOCF=1' Makefile; then
+		# A partial/old configure run may have missed libuuid or libbsd.
+		log "reconfiguring cctools-port (libuuid/libbsd detection changed)"
+		need_configure=yes
+	fi
+	if [ "$need_configure" = yes ]; then
 		log "configuring cctools-port ($CCTOOLS_REF) for aarch64-apple-darwin"
 		CC="$CC_BIN" CXX="$CXX_BIN" ./configure \
 			--prefix="$PREFIX" \
@@ -163,12 +201,17 @@ extract "$CACHE/cctools-port-$CCTOOLS_REF.tar.gz" "$CCTOOLS_SRC"
 			--with-libdispatch="$DEPS_PREFIX" \
 			--with-libblocksruntime="$DEPS_PREFIX"
 	fi
+	grep -q -- '-DHAVE_UUID_UUID_H=1' Makefile || \
+		die "cctools configure did not find libuuid (install uuid-dev and re-run)"
+	grep -q -- '-DHAVE_REALLOCF=1' Makefile || \
+		die "cctools configure did not find libbsd (install libbsd-dev and re-run)"
 	log "building cctools-port ld64"
 	make -j"$JOBS"
 	make install
 )
 
 [ -x "$LD" ] || die "cctools build finished but $LD is missing"
-"$LD" -v >/dev/null 2>&1 || true
+"$LD" -v >/dev/null 2>&1 || \
+	die "built $LD but it cannot run; check the runtime libuuid/libbsd/libstdc++ libraries"
 printf '%s\n' "$CCTOOLS_REF" > "$BUILD/.cctools-ref"
 echo "cctools ready: $LD"

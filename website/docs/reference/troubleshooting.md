@@ -45,6 +45,22 @@ replacement.
 The check happens before the large disk image write, so you can fix it and
 re-run without losing the image step.
 
+### `build-cctools: missing libuuid/libbsd development files`
+
+cctools' linker links the host's libuuid and libbsd (in addition to the
+libdispatch it builds from source). Install the development packages:
+
+```bash
+# Debian/Ubuntu
+sudo apt-get install uuid-dev libbsd-dev cmake
+# Fedora
+sudo dnf install uuid-devel libbsd-devel cmake
+# Arch
+sudo pacman -S util-linux-libs libbsd cmake
+```
+
+Then re-run `tools/bnr/build-cctools.sh` or the wizard's `deps` stage.
+
 ### The Python venv or `pip install` fails
 
 The first stage needs `cryptography` and `lzfse` for IPSW decryption.
@@ -124,7 +140,8 @@ Re-run `lantern/build-reims-aarch64.sh` or the wizard's `deps` stage.
 
 ### Service kernel build fails
 
-Check that the `aarch64-linux-gnu-` cross compiler is installed and that
+Check that the `aarch64-linux-gnu-` cross compiler and `rsync` are installed
+(the Linux `headers_install` step uses `rsync`) and that
 `service/fetch-deps.sh` completed:
 
 ```bash

@@ -10,7 +10,8 @@ Builds everything the boot needs besides the macOS image itself:
   * the Python decoder modules the IPSW step uses (`cryptography` and `lzfse`,
     installed into build/bnr/venv only when the system Python lacks them);
   * cctools-port's ld64 (`aarch64-apple-darwin-ld`) from source, together with
-    the libdispatch/BlocksRuntime closure it needs, into build/cctools;
+    the libdispatch/BlocksRuntime closure it needs, into build/cctools (using
+    the system libuuid and libbsd development files);
   * the Linux 6.18 tree and the aarch64 musl sysroot;
   * the QEMU-only lavapipe Vulkan ICD the service dlopens;
   * Lantern's reims-vgpu fork, cross-built for aarch64-musl;
@@ -80,6 +81,14 @@ hint = install Rust and cargo, with rustup target add aarch64-unknown-linux-musl
 any = cmake
 hint = install cmake (builds the bundled libdispatch for cctools ld64)
 
+[require libuuid-dev]
+file = /usr/include/uuid/uuid.h
+hint = install uuid-dev (Debian/Ubuntu), uuid-devel (Fedora) or util-linux-libs (Arch); cctools ld64 links libuuid
+
+[require libbsd-dev]
+file = /usr/include/bsd/stdlib.h
+hint = install libbsd-dev (Debian/Ubuntu), libbsd-devel (Fedora) or libbsd (Arch); cctools ld64 links libbsd
+
 [require curl]
 any = curl
 hint = install curl (the service, cctools and IPSW downloads use it)
@@ -95,6 +104,10 @@ hint = install xz-utils (the Linux kernel tarball is .tar.xz)
 [require patch]
 any = patch
 hint = install patch (the service kernel and reims-vgpu sources are patched at build time)
+
+[require rsync]
+any = rsync
+hint = install rsync (the Linux kernel's headers_install step uses it)
 
 [require cpio]
 any = cpio

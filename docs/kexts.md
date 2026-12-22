@@ -71,7 +71,9 @@ that path automatically); to build just the linker manually:
 tools/bnr/build-cctools.sh
 ```
 
-Or put your own `aarch64-apple-darwin-ld` on `PATH` / set `LD=...`.
+The build needs the host's `libuuid` and `libbsd` development files
+(`uuid-dev` and `libbsd-dev` on Debian/Ubuntu), plus cmake for the bundled
+libdispatch. Or put your own `aarch64-apple-darwin-ld` on `PATH` / set `LD=...`.
 
 The build scripts sample kernel symbol addresses from the target collection and
 pass them to the compiler as `-D` values. That is deliberate: the kext has no

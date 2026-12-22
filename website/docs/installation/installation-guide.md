@@ -33,9 +33,10 @@ Checklist:
 - [ ] At least **60–80 GiB of free disk** (100 GiB comfortable)
 - [ ] A working internet connection for the first build
 - [ ] QEMU `qemu-system-aarch64`, EDK2 AAVMF firmware, Go, Rust with the musl
-      target, clang/lld/llvm, cmake, the `aarch64-linux-gnu-` cross toolchain,
-      mtools, dosfstools and Python 3 with venv (`deps` builds cctools ld64 from
-      source; no system cctools-port is required)
+      target, clang/lld/llvm, cmake, libuuid and libbsd development files,
+      rsync, the `aarch64-linux-gnu-` cross toolchain, mtools, dosfstools and
+      Python 3 with venv (`deps` builds cctools ld64 from source; no system
+      cctools-port is required)
 - [ ] No Apple binaries are included in the repo; the wizard fetches an IPSW
       from Apple for you
 
@@ -78,9 +79,9 @@ rustup target add aarch64-unknown-linux-musl
 ```
 
 The `deps` stage builds cctools-port's `aarch64-apple-darwin-ld` and its
-libdispatch dependency from source into `build/cctools`. You do not need to
-install cctools-port separately; to use a linker of your own, set `LD=` for the
-build step.
+libdispatch dependency from source into `build/cctools`, linking the host's
+libuuid and libbsd. You do not need to install cctools-port separately; to use
+a linker of your own, set `LD=` for the build step.
 
 !!! note "Python modules are installed for you"
 
@@ -163,8 +164,8 @@ The first stage prepares everything that lives *outside* the macOS image:
 | Step | What happens | Outputs |
 |---|---|---|
 | **Python IPSW modules** | Checks `cryptography` and `lzfse`; creates `build/bnr/venv` and installs them if needed | `build/bnr/venv/` |
-| **cctools ld64** | Builds cctools-port's `aarch64-apple-darwin-ld` (and its bundled libdispatch) from source; incremental and cached by source revision | `build/cctools/bin/aarch64-apple-darwin-ld` |
-| **Linux and musl build inputs** | Downloads Linux 6.18.67 and musl 1.2.5 and builds an aarch64 musl sysroot | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
+| **cctools ld64** | Builds cctools-port's `aarch64-apple-darwin-ld` (and its bundled libdispatch) from source using host libuuid/libbsd; incremental and cached by source revision | `build/cctools/bin/aarch64-apple-darwin-ld` |
+| **Linux and musl build inputs** | Downloads Linux 6.18.67 and musl 1.2.5 and builds an aarch64 musl sysroot (the Linux header install uses `rsync`) | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
 | **Vulkan software ICD** | Downloads Alpine's aarch64 `mesa-vulkan-swrast` and `vulkan-loader` closure | `build/service/lavapipe-root/` |
 | **reims-vgpu** | Cross-builds Lantern's vendored reims-vgpu fork for aarch64 musl | `build/service/reims-aarch64/lib/libreims_vgpu_c.a`, `build/service/reims-aarch64/include/reims_vgpu.h` |
 | **Service kernel** | Builds the tiny Linux `Image` from `tinyconfig` + `machines/qemu-virt/kernel.fragment` | `build/service/linux-6.18.67/arch/arm64/boot/Image` |

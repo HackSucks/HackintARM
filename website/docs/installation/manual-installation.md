@@ -41,7 +41,9 @@ make -C service kernel
 make -C service
 ```
 
-This produces:
+`tools/bnr/build-cctools.sh` needs `cmake` and the system `libuuid`/`libbsd`
+development files (`uuid-dev`, `libbsd-dev` on Debian/Ubuntu); the service
+header install needs `rsync`. This produces:
 
 - `build/cctools/bin/aarch64-apple-darwin-ld` (built from source)
 - `build/service/linux-6.18.67/` and `build/service/musl-aarch64/`

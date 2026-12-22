@@ -22,7 +22,7 @@ CROSS=${CROSS:-aarch64-linux-gnu-}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
 
 die() { echo "fetch-deps: $*" >&2; exit 1; }
-for cmd in curl tar xz make bc patch "${CROSS}gcc" "${CROSS}strip"; do
+for cmd in curl tar xz make bc patch rsync "${CROSS}gcc" "${CROSS}strip"; do
 	command -v "$cmd" >/dev/null 2>&1 || die "missing '$cmd'"
 done
 

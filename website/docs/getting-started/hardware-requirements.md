@@ -43,10 +43,11 @@ an install hint.
 | `python3` + `venv` | IPSW and build helpers | `python3`, `python3-venv`, `python3-pip`; `cryptography` and `lzfse` are installed automatically into `build/bnr/venv` if missing |
 | `go` | `tools/mkcombined`, `tools/mkisc` | `go` |
 | `make`, `bc`, `git`, `clang`, `lld`, `llvm-objcopy`, `llvm-ar` | Gatehouse, Trestle, service, kexts | `make`, `bc`, `git`, `clang`, `lld`, `llvm` |
+| `rsync` | Installing Linux uapi headers for the service | `rsync` |
 | `aarch64-linux-gnu-gcc` and binutils | Service kernel and musl sysroot | `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross` |
 | `rustc`, `cargo` with `aarch64-unknown-linux-musl` | reims-vgpu | Install with rustup, then `rustup target add aarch64-unknown-linux-musl` |
 | `aarch64-apple-darwin-ld` | Injected kexts | Built automatically from cctools-port source into `build/cctools` by `deps`; override with `LD=/path/to/ld64` if you already have one |
-| `cmake` | Building bundled libdispatch for cctools ld64 | `cmake` (plus `libbsd-dev` on Debian/Ubuntu) |
+| `cmake`, libuuid and libbsd development files | Building bundled libdispatch and cctools ld64 | `cmake`, `libbsd-dev`, `uuid-dev` (Fedora: `libbsd-devel`, `uuid-devel`; Arch: `libbsd`, `util-linux-libs`) |
 | `mcopy`, `mkfs.vfat` | Building the FAT32 ESP | `mtools`, `dosfstools` |
 | `curl`, `tar`, `unzip`, `cpio`, `gzip`, `xz`, `patch` | Downloads, archives and patches | Base Linux tools |
 | `Vulkan` runtime | Guest lavapipe / host display | `libvulkan1`, `vulkan-tools` (optional diagnostics) |
@@ -56,9 +57,10 @@ an install hint.
     `ld64.lld` does not reliably implement `-kext` or the arm64e pointer-auth
     relocations used by the injected kexts. The `deps` stage builds
     cctools-port and its bundled libdispatch from source into `build/cctools`
-    and the kext/ESP scripts use that linker automatically. You can still put
-    another `aarch64-apple-darwin-ld` on `PATH` or set `LD=/path/to/ld64` to
-    override it. The build fails early with a clear message if the linker is
+    (linking the host's libuuid and libbsd) and the kext/ESP scripts use that
+    linker automatically. You can still put another `aarch64-apple-darwin-ld`
+    on `PATH` or set `LD=/path/to/ld64` to override it. The build fails early
+    with a clear message if the linker or a cctools build dependency is
     missing.
 
 ### Debian / Ubuntu setup
@@ -69,7 +71,7 @@ Tested host family: Debian/Ubuntu 24.04.
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   qemu-system-arm qemu-efi-aarch64 \
-  clang lld llvm make cmake libbsd-dev patch bc git \
+  clang lld llvm make cmake libbsd-dev uuid-dev patch bc git rsync \
   python3 python3-venv python3-pip \
   gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
   go rustc cargo \
@@ -90,11 +92,13 @@ packages and make sure `aarch64-unknown-linux-musl` is available to Cargo.
 ### Fedora / Arch notes
 
 Package names vary by distribution. You need the same commands listed in the
-table above. On Fedora, the QEMU binary is in `qemu-system-aarch64` and the
-firmware in `edk2-aarch64`; on Arch, look for `qemu-full` (or
+table above. On Fedora, the QEMU binary is in `qemu-system-aarch64`, the
+firmware in `edk2-aarch64`, and cctools' library dependencies are
+`libbsd-devel` and `uuid-devel`; on Arch, look for `qemu-full` (or
 `qemu-system-aarch64`), `edk2-aarch64`, `clang`, `lld`, `llvm`, `go`, `rust`,
-`mtools`, `dosfstools` and `aarch64-linux-gnu-gcc`. Run `./buildnrun check`
-after installing; it tells you exactly which command is still missing.
+`cmake`, `rsync`, `libbsd`, `util-linux-libs`, `mtools`, `dosfstools` and
+`aarch64-linux-gnu-gcc`. Run `./buildnrun check` after installing; it tells
+you exactly which command or header is still missing.
 
 ### Verify the host
 

@@ -10,10 +10,10 @@
 # that is ci/test.sh, which needs the artifacts this leaves behind.
 #
 # Requirements on the host: clang, lld, llvm-ar/llvm-objcopy, GNU make,
-# python3, the `aarch64-linux-gnu-` cross toolchain, rustup and a C compiler
-# for musl.  On Debian/Ubuntu:
+# python3, rsync, the `aarch64-linux-gnu-` cross toolchain, rustup and a C
+# compiler for musl.  On Debian/Ubuntu:
 #
-#   apt-get install clang lld llvm make python3 gcc-aarch64-linux-gnu
+#   apt-get install clang lld llvm make python3 rsync gcc-aarch64-linux-gnu
 #
 # Runs the same way locally and in CI; the workflow is a thin wrapper.
 set -euo pipefail

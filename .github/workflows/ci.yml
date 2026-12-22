@@ -43,7 +43,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm make python3 cpio gzip xz-utils \
+            clang lld llvm make cmake libbsd-dev uuid-dev patch bc git rsync \
+            python3 cpio gzip xz-utils \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Rust
@@ -111,7 +112,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm make python3 cpio gzip xz-utils \
+            clang lld llvm make cmake libbsd-dev uuid-dev patch bc git rsync \
+            python3 cpio gzip xz-utils \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Rust

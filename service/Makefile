@@ -100,6 +100,8 @@ $(KERNEL_IMAGE): $(KERNEL_PATCHES)
 headers: $(KHDR)/.stamp
 
 $(KHDR)/.stamp:
+	@command -v rsync >/dev/null 2>&1 || \
+	    { echo "service: rsync not found; install rsync (Linux headers_install uses it)" >&2; exit 1; }
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 INSTALL_HDR_PATH=$(KHDR) headers_install
 	touch $@
 
