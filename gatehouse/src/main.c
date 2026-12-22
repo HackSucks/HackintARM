@@ -327,32 +327,46 @@ static void *read_file_opt(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
 	s = f->GetInfo(f, &info_id, &info_sz, 0);
 	if (s != EFI_BUFFER_TOO_SMALL || info_sz < sizeof(EFI_FILE_INFO)) {
 		gh_loghex("GetInfo(size) failed: ", s);
+		f->Close(f);
 		return 0;
 	}
 	info_sz += 64;
 	s = BS->AllocatePool(2 /* EfiLoaderData */, info_sz, (void **)&info);
 	if (EFI_ERROR(s)) {
 		gh_loghex("AllocatePool(info) failed: ", s);
+		f->Close(f);
 		return 0;
 	}
 	s = f->GetInfo(f, &info_id, &info_sz, info);
 	if (EFI_ERROR(s)) {
 		gh_loghex("GetInfo failed: ", s);
+		BS->FreePool(info);
+		f->Close(f);
 		return 0;
 	}
 	*out_size = info->FileSize;
 	BS->FreePool(info);
 
-	s = BS->AllocatePool(2, (UINTN)*out_size, &buf);
+	/* Allocate at least one byte so an empty file still returns a non-NULL
+	 * buffer distinct from a missing file (UEFI pool size 0 is not
+	 * portable). */
+	s = BS->AllocatePool(2, (UINTN)(*out_size ? *out_size : 1), &buf);
 	if (EFI_ERROR(s)) {
 		gh_loghex("AllocatePool(file) failed: ", s);
+		f->Close(f);
 		return 0;
 	}
 	rsz = (UINTN)*out_size;
-	s = f->Read(f, &rsz, buf);
-	if (EFI_ERROR(s) || rsz != *out_size) {
-		gh_loghex("Read short/failed: ", s);
-		gh_loghex("  bytes read: ", rsz);
+	if (*out_size) {
+		s = f->Read(f, &rsz, buf);
+		if (EFI_ERROR(s) || rsz != *out_size) {
+			if (EFI_ERROR(s))
+				gh_loghex("Read failed: ", s);
+			gh_loghex("  bytes read: ", rsz);
+			BS->FreePool(buf);
+			f->Close(f);
+			return 0;
+		}
 	}
 	f->Close(f);
 	return buf;
@@ -601,14 +615,17 @@ static void gop_pick_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
 		h = info->VerticalResolution;
 		/* Row bytes are PixelsPerScanLine * 4: 16-byte alignment means
 		 * the line holds a multiple of 4 pixels. */
-		if (w < 640 || !h || (info->PixelsPerScanLine & 3) != 0)
+		if (w < 640 || !h || (info->PixelsPerScanLine & 3) != 0) {
+			BS->FreePool(info);
 			continue;
+		}
 		if (w == 1920 && h == 1080)
 			score = 0xffffffffu;
 		else if (w == 1280 && h == 720)
 			score = 0xfffffffeu;
 		else
 			score = w * h;
+		BS->FreePool(info);
 		if (!have || score > best_score) {
 			best = i;
 			best_score = score;

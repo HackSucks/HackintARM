@@ -117,7 +117,13 @@ static void au_rs_init(struct au_resamp *r, short *out, u32 cap_frames,
 	r->out = out;
 	r->cap_frames = cap_frames;
 	r->src_rate = src_rate ? src_rate : AU_RATE;
-	r->step = ((u64)AU_RATE << 16) / r->src_rate;
+	/*
+	 * phase advances in output samples and is spent at 65536 (one source
+	 * frame) per input frame, so each output step is one output frame in
+	 * units of source frames: src_rate / AU_RATE.  The inverse here made
+	 * every file play at (src_rate / 48 kHz)^2 speed and pitch.
+	 */
+	r->step = ((u64)r->src_rate << 16) / AU_RATE;
 	if (!r->step)
 		r->step = 1;
 }
@@ -144,8 +150,11 @@ static void au_rs_frame(struct au_resamp *r, int l, int lr)
 	}
 	while (r->phase < 65536u && r->frames < r->cap_frames) {
 		int t = (int)r->phase;
-		int ol = r->last_l + ((l - r->last_l) * t >> 16);
-		int or_ = r->last_r + ((lr - r->last_r) * t >> 16);
+		/* 16-bit delta * 16-bit weight overflows int; it needs 64 bits. */
+		int ol = r->last_l + (int)(((long long)(l - r->last_l) *
+		    t) >> 16);
+		int or_ = r->last_r + (int)(((long long)(lr - r->last_r) *
+		    t) >> 16);
 
 		r->out[r->frames * 2] = (short)au_clamp16(ol);
 		r->out[r->frames * 2 + 1] = (short)au_clamp16(or_);
@@ -175,6 +184,17 @@ static int au_id4(const u8 *p, const char *s)
 {
 	return p[0] == (u8)s[0] && p[1] == (u8)s[1] && p[2] == (u8)s[2] &&
 	    p[3] == (u8)s[3];
+}
+
+static int au_f2s16(double d)
+{
+	if (d != d)	/* NaN */
+		return 0;
+	if (d > 1.0)
+		d = 1.0;
+	else if (d < -1.0)
+		d = -1.0;
+	return (int)(d * 32767.0);
 }
 
 static int au_wav_decode(const u8 *buf, u64 len, struct au_resamp *rs)
@@ -214,7 +234,14 @@ static int au_wav_decode(const u8 *buf, u64 len, struct au_resamp *rs)
 		return -1;
 	if (format != 1 && format != 3)
 		return -1;
+	if (format == 1 && bits != 8 && bits != 16 && bits != 24 &&
+	    bits != 32)
+		return -1;
+	if (format == 3 && bits != 32 && bits != 64)
+		return -1;
 	if (channels > 8 || bits > 64)
+		return -1;
+	if (block_align < (u32)channels * (u32)(bits / 8))
 		return -1;
 	au_rs_init(rs, rs->out, rs->cap_frames, rate);
 
@@ -235,13 +262,13 @@ static int au_wav_decode(const u8 *buf, u64 len, struct au_resamp *rs)
 					u32 x = au_rd32(sp);
 					float f;
 					gh_memcpy(&f, &x, 4);
-					v = (int)(f * 32767.0f);
+					v = au_f2s16((double)f);
 				} else if (format == 3 && bits == 64) {
 					u64 x = (u64)au_rd32(sp) |
 					    ((u64)au_rd32(sp + 4) << 32);
 					double d;
 					gh_memcpy(&d, &x, 8);
-					v = (int)(d * 32767.0);
+					v = au_f2s16(d);
 				} else if (bits == 8) {
 					v = ((int)sp[0] - 128) << 8;
 				} else if (bits == 16) {
