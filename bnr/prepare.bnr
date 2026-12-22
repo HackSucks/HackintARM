@@ -14,7 +14,8 @@ libLaunchServicesSupport are extracted from SystemOS; the iSC container is
 generated with mkisc.
 
 Everything lands in $BNR_IPSW (build/bnr/ipsw by default), and every step is
-idempotent, so a dropped 25 GiB download resumes by re-running.
+idempotent: a dropped download or interrupted decryption resumes from the last
+completed cluster/chunk instead of starting over.
 
 By default this picks the newest VirtualMac2,1 firmware on ipsw.me.  The old
 26A428 (macOS 27.0) build is still known-good, but the loader locates its
@@ -50,15 +51,39 @@ when = source == local
 any = python3
 hint = install Python 3 (plistlib, urllib and cryptography are used)
 
+[require unzip]
+any = unzip
+hint = install unzip (needed to read a local IPSW file)
+when = source == local
+
 [step resolve]
 title = Resolve IPSW
 run:
     PY="${PYTHON:-python3}"
     mkdir -p "$BNR_IPSW"
     case "$OPT_SOURCE" in
-      url)   printf '%s\n' "$OPT_URL" > "$BNR_IPSW/ipsw.url"; bnr_log "using $OPT_URL" ;;
-      local) printf '%s\n' "$OPT_IPSW" > "$BNR_IPSW/ipsw.path"; bnr_log "using $OPT_IPSW" ;;
-      auto)  "$PY" tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --build "$OPT_BUILD" --out "$BNR_IPSW/ipsw.url" ;;
+      url)
+        rm -f "$BNR_IPSW/ipsw.path"
+        tmp="$BNR_IPSW/ipsw.url.part"
+        printf '%s\n' "$OPT_URL" > "$tmp"
+        mv "$tmp" "$BNR_IPSW/ipsw.url"
+        bnr_log "using $OPT_URL"
+        ;;
+      local)
+        [ -f "$OPT_IPSW" ] || bnr_die "IPSW file not found: $OPT_IPSW"
+        rm -f "$BNR_IPSW/ipsw.url"
+        tmp="$BNR_IPSW/ipsw.path.part"
+        printf '%s\n' "$OPT_IPSW" > "$tmp"
+        mv "$tmp" "$BNR_IPSW/ipsw.path"
+        bnr_log "using $OPT_IPSW"
+        ;;
+      auto)
+        rm -f "$BNR_IPSW/ipsw.path"
+        tmp="$BNR_IPSW/ipsw.url.part"
+        rm -f "$tmp"
+        "$PY" tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --build "$OPT_BUILD" --out "$tmp"
+        mv "$tmp" "$BNR_IPSW/ipsw.url"
+        ;;
     esac
 
 [step manifest]
@@ -66,12 +91,32 @@ title = Read BuildManifest
 run:
     PY="${PYTHON:-python3}"
     if [ -f "$BNR_IPSW/ipsw.path" ]; then
-      unzip -p "$(cat "$BNR_IPSW/ipsw.path")" BuildManifest.plist > "$BNR_IPSW/BuildManifest.plist"
+      ipsw_path=$(cat "$BNR_IPSW/ipsw.path")
+      src_id="local:$ipsw_path:$(stat -c '%s:%Y' "$ipsw_path" 2>/dev/null || echo missing)"
     else
-      "$PY" tools/ipsw_extract.py --url "$(cat "$BNR_IPSW/ipsw.url")" \
-        --extract BuildManifest.plist --out "$BNR_IPSW/BuildManifest.plist"
+      ipsw_url=$(cat "$BNR_IPSW/ipsw.url")
+      src_id="url:$ipsw_url"
     fi
-    "$PY" tools/bnr/members.py "$BNR_IPSW/BuildManifest.plist" > "$BNR_IPSW/members.env"
+    if [ -s "$BNR_IPSW/BuildManifest.plist" ] && \
+       [ "$(cat "$BNR_IPSW/BuildManifest.source" 2>/dev/null || true)" = "$src_id" ]; then
+      bnr_log "using cached BuildManifest.plist"
+    else
+      tmp="$BNR_IPSW/BuildManifest.plist.part"
+      rm -f "$tmp"
+      if [ -f "$BNR_IPSW/ipsw.path" ]; then
+        [ -f "$ipsw_path" ] || bnr_die "IPSW file not found: $ipsw_path"
+        unzip -p "$ipsw_path" BuildManifest.plist > "$tmp"
+      else
+        "$PY" tools/ipsw_extract.py --url "$ipsw_url" \
+          --extract BuildManifest.plist --out "$tmp"
+      fi
+      mv "$tmp" "$BNR_IPSW/BuildManifest.plist"
+      printf '%s\n' "$src_id" > "$BNR_IPSW/BuildManifest.source"
+    fi
+    tmp="$BNR_IPSW/members.env.part"
+    rm -f "$tmp"
+    "$PY" tools/bnr/members.py "$BNR_IPSW/BuildManifest.plist" > "$tmp"
+    mv "$tmp" "$BNR_IPSW/members.env"
     cat "$BNR_IPSW/members.env"
 
 [step fetch]

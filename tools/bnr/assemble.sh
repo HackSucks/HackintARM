@@ -12,6 +12,13 @@
 #              ADT and the ESP are built for that one machine
 #   CPUS       vCPU count for the generated ADT (default 6)
 #   BUILD_ESP  1 (default) or 0
+#   LD         Mach-O linker (default: build/cctools/bin/aarch64-apple-darwin-ld
+#              when built, else aarch64-apple-darwin-ld on PATH)
+#
+# The disk image and ESP are written to temporary files and renamed into place
+# only after success, so an interrupted build leaves the previous working
+# outputs intact.  If the image inputs have not changed since the last
+# successful run, the APFS image is reused and only the ESP is rebuilt.
 
 set -euo pipefail
 
@@ -22,9 +29,10 @@ export GOTMPDIR=${GOTMPDIR:-$WORK/.gotmp}
 export GOCACHE=${GOCACHE:-$WORK/.gocache}
 mkdir -p "$GOTMPDIR" "$GOCACHE"
 
+die() { echo "assemble: $*" >&2; exit 1; }
+
 if [ ! -f "$WORK/members.env" ]; then
-	echo "assemble: $WORK/members.env missing (run prepare first)" >&2
-	exit 1
+	die "$WORK/members.env missing (run prepare first)"
 fi
 # shellcheck disable=SC1090
 . "$WORK/members.env"
@@ -42,85 +50,176 @@ APPOS=${APPOS_IMG:-$WORK/appos.dmg}
 DYLD=${DYLD:-$WORK/dyld}
 LSS=${LSS:-$WORK/lss.dylib}
 
-[ -s "$WORK/root.dmg" ] || { echo "assemble: $WORK/root.dmg missing" >&2; exit 1; }
-[ -s "$WORK/isc.img" ] || { echo "assemble: $WORK/isc.img missing" >&2; exit 1; }
+[ -s "$WORK/root.dmg" ] || die "$WORK/root.dmg missing"
+[ -s "$WORK/isc.img" ] || die "$WORK/isc.img missing"
+if [ -n "$DATA_SRC" ] && [ ! -s "$DATA_SRC" ]; then
+	die "DATA_SRC not found: $DATA_SRC"
+fi
+
+PART_IMAGE=""
+PART_ESP=""
+cleanup() {
+	[ -n "$PART_IMAGE" ] && rm -f -- "$PART_IMAGE" 2>/dev/null || true
+	[ -n "$PART_ESP" ] && rm -f -- "$PART_ESP" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 # Check the ESP inputs before the expensive disk-image write.
 if [ "$BUILD_ESP" = 1 ]; then
 	KERNEL_KC=${KERNEL_KC:-$WORK/kernel.kc}
 	[ -s "$KERNEL_KC" ] || KERNEL_KC=kernel/kernelcache.release.vma2.kc
 	if [ ! -s "$KERNEL_KC" ]; then
-		echo "assemble: no kernel collection found (checked $WORK/kernel.kc and kernel/)" >&2
-		echo "assemble: the IPSW step must produce $WORK/kernel.kc before the ESP can be built" >&2
-		exit 1
+		die "no kernel collection found (checked $WORK/kernel.kc and kernel/); the IPSW step must produce $WORK/kernel.kc before the ESP can be built"
 	fi
-	LD=${LD:-aarch64-apple-darwin-ld}
+	if [ -z "${LD:-}" ]; then
+		if [ -x "$ROOT/build/cctools/bin/aarch64-apple-darwin-ld" ]; then
+			LD="$ROOT/build/cctools/bin/aarch64-apple-darwin-ld"
+		else
+			LD=aarch64-apple-darwin-ld
+		fi
+	fi
 	if ! command -v "$LD" >/dev/null 2>&1; then
-		echo "assemble: '$LD' not found; the injected kexts need cctools-port's ld64" >&2
-		echo "assemble: install cctools-port and put aarch64-apple-darwin-ld on PATH, or set LD=" >&2
-		exit 1
+		die "'$LD' not found; run tools/bnr/build-cctools.sh (or ./buildnrun run deps), or set LD="
 	fi
+	for tool in mcopy mkfs.vfat python3; do
+		command -v "$tool" >/dev/null 2>&1 || \
+			die "missing '$tool' (needed to build the ESP; run ./buildnrun check)"
+	done
+	export LD
 fi
 
 echo "== build mkcombined =="
 (cd tools/mkcombined && go build -o mkcombined .)
 
-echo "== write $OUT =="
-SRC="$WORK/root.dmg" \
-ISC="$WORK/isc.img" \
-OUT="$OUT" SIZE="$SIZE" DATA_SRC="$DATA_SRC" QUIET_OOBE="$QUIET_OOBE" \
-SYSTEMOS="$SYSTEMOS" APPOS="$APPOS" DYLD="$DYLD" LSS="$LSS" \
-./mkimage.sh
+# Build the ESP's binaries before the expensive APFS image write, so a compile
+# or linker error does not cost a full disk-image pass.
+if [ "$BUILD_ESP" = 1 ]; then
+	echo "== build injected kexts =="
+	for b in "$ROOT"/kexts/*/build.sh; do
+		[ -x "$b" ] || continue
+		KC="$KERNEL_KC" LD="$LD" "$b"
+	done
+	echo "== build Gatehouse for $MACHINE =="
+	make -C gatehouse MACHINE="$MACHINE"
+fi
+
+image_fingerprint() {
+	{
+		printf 'v3 OUT=%s SIZE=%s DATA_SRC=%s QUIET_OOBE=%s\n' \
+			"$OUT" "$SIZE" "$DATA_SRC" "$QUIET_OOBE"
+		local f
+		for f in "$WORK/root.dmg" "$WORK/isc.img" "$SYSTEMOS" "$APPOS" \
+			"$LSS"; do
+			if [ -e "$f" ]; then
+				stat -c '%n %s %y' "$f"
+			else
+				printf '%s missing\n' "$f"
+			fi
+		done
+		for f in "$ROOT/mkimage.sh" "$ROOT/tools/mkcombined/mkcombined"; do
+			if [ -f "$f" ]; then
+				sha256sum "$f"
+			else
+				printf '%s missing\n' "$f"
+			fi
+		done
+		if [ -d "$DYLD" ]; then
+			find "$DYLD" -type f -printf '%P %s %T@\n' | LC_ALL=C sort | sha256sum
+		else
+			printf 'dyld missing\n'
+		fi
+		if [ -d "$ROOT/tools/quiet-oobe" ]; then
+			find "$ROOT/tools/quiet-oobe" -type f -print0 | LC_ALL=C sort -z | \
+				xargs -0 sha256sum
+		fi
+		if [ -n "$DATA_SRC" ] && [ -e "$DATA_SRC" ]; then
+			stat -c '%n %s %y' "$DATA_SRC"
+		fi
+	} | sha256sum | awk '{print $1}'
+}
+
+image_stamp="$WORK/assemble-image.stamp"
+fp=$(image_fingerprint)
+cur_stat=""
+[ -s "$OUT" ] && cur_stat=$(stat -c '%s %y' "$OUT" 2>/dev/null || true)
+stamp_fp=""
+stamp_stat=""
+if [ -f "$image_stamp" ]; then
+	stamp_fp=$(sed -n '1p' "$image_stamp")
+	stamp_stat=$(sed -n '2p' "$image_stamp")
+fi
+
+if [ -s "$OUT" ] && [ "$stamp_fp" = "$fp" ] && [ "$stamp_stat" = "$cur_stat" ]; then
+	echo "== reuse $OUT (inputs unchanged) =="
+else
+	mkdir -p "$(dirname "$OUT")"
+	PART_IMAGE="$OUT.part"
+	rm -f -- "$PART_IMAGE"
+	echo "== write $OUT =="
+	SRC="$WORK/root.dmg" \
+	ISC="$WORK/isc.img" \
+	OUT="$PART_IMAGE" SIZE="$SIZE" DATA_SRC="$DATA_SRC" QUIET_OOBE="$QUIET_OOBE" \
+	SYSTEMOS="$SYSTEMOS" APPOS="$APPOS" DYLD="$DYLD" LSS="$LSS" \
+	./mkimage.sh
+	[ -s "$PART_IMAGE" ] || die "mkimage did not produce $OUT"
+	mv -f -- "$PART_IMAGE" "$OUT"
+	PART_IMAGE=""
+	printf '%s\n%s\n' "$fp" "$(stat -c '%s %y' "$OUT")" > "$image_stamp.part"
+	mv -f -- "$image_stamp.part" "$image_stamp"
+fi
 
 if [ "$BUILD_ESP" != 1 ]; then
 	echo "assemble: image done (ESP skipped)"
 	exit 0
 fi
 
-echo "== build injected kexts =="
-for b in "$ROOT"/kexts/*/build.sh; do
-	[ -x "$b" ] || continue
-	KC="$KERNEL_KC" "$b"
-done
-
 echo "== build Gatehouse and the ESP for $MACHINE =="
-make -C gatehouse MACHINE="$MACHINE"
-mkdir -p build/esp/EFI/BOOT build/esp/gatehouse
-python3 gatehouse/dt/build_adt.py -o build/esp/gatehouse/gatehouse.adt \
+ESP_DIR="$ROOT/build/esp"
+rm -rf "$ESP_DIR"
+mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/gatehouse"
+python3 gatehouse/dt/build_adt.py -o "$ESP_DIR/gatehouse/gatehouse.adt" \
 	--machine "$MACHINE" --cpus "$CPUS" --gsrp syscfg --root "$OUT"
-cp gatehouse/BOOTAA64.EFI build/esp/EFI/BOOT/BOOTAA64.EFI
-cp gatehouse/BOOTAA64.EFI build/esp/gatehouse/BOOTAA64.EFI
-cp gatehouse/config.txt build/esp/gatehouse/config.txt
-cp "$KERNEL_KC" build/esp/gatehouse/kernel
-PRISTINE="$KERNEL_KC" STAGED=build/esp/gatehouse/kernel \
+cp gatehouse/BOOTAA64.EFI "$ESP_DIR/EFI/BOOT/BOOTAA64.EFI"
+cp gatehouse/BOOTAA64.EFI "$ESP_DIR/gatehouse/BOOTAA64.EFI"
+cp gatehouse/config.txt "$ESP_DIR/gatehouse/config.txt"
+cp "$KERNEL_KC" "$ESP_DIR/gatehouse/kernel"
+PRISTINE="$KERNEL_KC" STAGED="$ESP_DIR/gatehouse/kernel" \
 	python3 tools/patch_kernel.py mrs
 # Gatehouse injects kexts from \gatehouse into an in-memory auxiliary kernel
 # collection.  Every kext was just rebuilt against this kernel collection
 # above, so stage them all; boot_lantern.sh also refreshes them at boot.
-for k in kexts/*.kext; do
-	[ -s "$k" ] && cp "$k" build/esp/gatehouse/
+for k in "$ROOT"/kexts/*.kext; do
+	if [ -s "$k" ]; then
+		cp "$k" "$ESP_DIR/gatehouse/"
+	fi
 done
 if [ -s "$WORK/trustcache.done" ]; then
-	cp "$WORK/trustcache.done" build/esp/gatehouse/trustcache
+	cp "$WORK/trustcache.done" "$ESP_DIR/gatehouse/trustcache"
 elif [ -s "$WORK/trustcache.release.vma2" ]; then
-	cp "$WORK/trustcache.release.vma2" build/esp/gatehouse/trustcache
+	cp "$WORK/trustcache.release.vma2" "$ESP_DIR/gatehouse/trustcache"
 elif [ -s build/trustcache.release.vma2 ]; then
 	echo "assemble: $WORK/trustcache.done missing; using build/trustcache.release.vma2" >&2
-	cp build/trustcache.release.vma2 build/esp/gatehouse/trustcache
-else
+	cp build/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
+elif [ -s kernel/trustcache.release.vma2 ]; then
 	# Never silently fall back to the pristine IPSW cache: it lacks the
 	# transplanted libLaunchServicesSupport and the cryptex binaries, so AMFI
 	# rejects them and userspace crash-loops.  Say so loudly instead.
 	echo "assemble: WARNING: no merged trust cache; the pristine IPSW cache" >&2
 	echo "assemble: lacks the cryptex/libLaunchServicesSupport entries" >&2
-	cp kernel/trustcache.release.vma2 build/esp/gatehouse/trustcache
+	cp kernel/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
+else
+	die "no trust cache found (expected $WORK/trustcache.done)"
 fi
 
-rm -f build/esp.img
 # Room for the macOS kernel *and* the co-located service's kernel+initramfs
 # (docs/two-guest.md); boot_lantern.sh copies the service files in at boot.
-truncate -s 512M build/esp.img
-mkfs.vfat -F 32 build/esp.img
-mcopy -s -i build/esp.img build/esp/EFI ::/EFI
-mcopy -s -i build/esp.img build/esp/gatehouse ::/gatehouse
+ESP_IMG="$ROOT/build/esp.img"
+PART_ESP="$ESP_IMG.part"
+rm -f -- "$PART_ESP"
+truncate -s 512M "$PART_ESP"
+mkfs.vfat -F 32 "$PART_ESP"
+mcopy -s -i "$PART_ESP" "$ESP_DIR/EFI" ::/EFI
+mcopy -s -i "$PART_ESP" "$ESP_DIR/gatehouse" ::/gatehouse
+mv -f -- "$PART_ESP" "$ESP_IMG"
+PART_ESP=""
 echo "assemble: done ($OUT, build/esp.img)"

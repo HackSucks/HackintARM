@@ -18,7 +18,8 @@
 #   KC   kernel collection to sample symbols from
 #        (default kernel/kernelcache.release.vma2.kc)
 #   CC   C compiler (default clang)
-#   LD   cctools ld64 (default aarch64-apple-darwin-ld)
+#   LD   cctools ld64 (default: build/cctools/bin/aarch64-apple-darwin-ld
+#        when built, else aarch64-apple-darwin-ld on PATH)
 #   OUT  output kext (default kexts/TrestleSEP.kext)
 set -euo pipefail
 
@@ -26,15 +27,25 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 KC="${KC:-$ROOT/kernel/kernelcache.release.vma2.kc}"
 CC="${CC:-clang}"
-LD="${LD:-aarch64-apple-darwin-ld}"
+if [[ -z "${LD:-}" ]]; then
+	if [[ -x "$ROOT/build/cctools/bin/aarch64-apple-darwin-ld" ]]; then
+		LD="$ROOT/build/cctools/bin/aarch64-apple-darwin-ld"
+	else
+		LD=aarch64-apple-darwin-ld
+	fi
+fi
 OUT="${OUT:-$ROOT/kexts/TrestleSEP.kext}"
 
 if [[ ! -f "$KC" ]]; then
 	echo "error: kernel collection not found: $KC" >&2
 	exit 1
 fi
+if ! command -v "$CC" >/dev/null 2>&1; then
+	echo "error: $CC not found; install clang or set CC=" >&2
+	exit 1
+fi
 if ! command -v "$LD" >/dev/null 2>&1; then
-	echo "error: $LD not found; build cctools-port and put it on PATH or set LD=" >&2
+	echo "error: $LD not found; run tools/bnr/build-cctools.sh (or ./buildnrun run deps), or set LD=" >&2
 	exit 1
 fi
 
@@ -128,7 +139,9 @@ SEGADDR="${SEG1ADDR:-0xfffffe000bdac000}"
 "$CC" -target arm64e-apple-macos27 -ffreestanding -fno-stack-protector \
 	-fno-builtin -fno-common -O2 "${DEFS[@]}" \
 	-c "$HERE/TrestleSEP.c" -o "$TMP/TrestleSEP.o"
+mkdir -p "$(dirname "$OUT")"
 "$LD" -kext -arch arm64e -platform_version macos 27.0 27.0 \
-	-seg1addr "$SEGADDR" -o "$OUT" "$TMP/TrestleSEP.o"
+	-seg1addr "$SEGADDR" -o "$TMP/TrestleSEP.kext" "$TMP/TrestleSEP.o"
+mv -f "$TMP/TrestleSEP.kext" "$OUT"
 
 echo "built $OUT (IOLog=$IOLOG_ADDR, xart=$XART_NOTE, link base=$SEGADDR)"

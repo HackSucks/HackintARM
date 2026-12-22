@@ -144,7 +144,8 @@ class Requirement:
         if self.file:
             p = Path(expand(self.file, env)).expanduser()
             return (p if p.is_absolute() else root / p).exists()
-        return any(shutil.which(c, path=env.get("PATH")) for c in self.any)
+        return any(shutil.which(expand(c, env), path=env.get("PATH"))
+                   for c in self.any)
 
 
 class Step:

@@ -166,12 +166,19 @@ def fcs_symmetric_key(fields, verbose=False):
 # --------------------------------------------------------------------------
 
 def http_fetch(url, start, end, retries=6):
+    want = end - start + 1
+    if want <= 0:
+        return b""
     last = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"Range": "bytes=%d-%d" % (start, end)})
             with urllib.request.urlopen(req, timeout=180) as r:
-                return r.read()
+                data = r.read()
+            if len(data) != want:
+                raise IOError("range %d-%d returned %d bytes, wanted %d"
+                              % (start, end, len(data), want))
+            return data
         except Exception as e:  # noqa: BLE001
             last = e
             time.sleep(min(2 ** attempt, 20))
@@ -201,12 +208,22 @@ class HTTPMemberReader:
         self.pos = 0
         self.buf = b""
 
+    def seek(self, pos):
+        if pos < 0 or pos > self.size:
+            raise ValueError("seek %d outside member (size %d)" % (pos, self.size))
+        self.pos = pos
+        self.buf = b""
+
     def read(self, n):
         while len(self.buf) < n:
             if self.pos + len(self.buf) >= self.size:
                 raise EOFError("short read from IPSW member")
             end = min(self.pos + len(self.buf) + self.chunk, self.size) - 1
-            self.buf += http_fetch(self.url, self.base + self.pos + len(self.buf), self.base + end)
+            chunk = http_fetch(self.url, self.base + self.pos + len(self.buf),
+                               self.base + end)
+            if not chunk:
+                raise EOFError("empty range from IPSW member")
+            self.buf += chunk
         out, self.buf = self.buf[:n], self.buf[n:]
         self.pos += n
         return out
@@ -228,6 +245,12 @@ class FileReader:
     def skip(self, n):
         self.f.seek(n, os.SEEK_CUR)
         self.pos += n
+
+    def seek(self, pos):
+        if pos < 0 or pos > self.size:
+            raise ValueError("seek %d outside file (size %d)" % (pos, self.size))
+        self.f.seek(pos)
+        self.pos = pos
 
 
 # --------------------------------------------------------------------------
@@ -270,7 +293,41 @@ def _decompress(data, comp, out_size):
     raise SystemExit("unsupported AEA compression %r" % chr(comp))
 
 
-def decrypt(src, out_path, key, info_only=False, verbose=True, limit=0):
+def _load_resume_state(path, expected):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict) or st.get("version") != 1:
+        return None
+    for key, value in expected.items():
+        if st.get(key) != value:
+            return None
+    try:
+        cluster = int(st["cluster"])
+        written = int(st["written"])
+        src_pos = int(st["src_pos"])
+        cluster_hmac = bytes.fromhex(st["cluster_hmac"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(cluster_hmac) != 32:
+        return None
+    return {"cluster": cluster, "written": written, "src_pos": src_pos,
+            "cluster_hmac": cluster_hmac}
+
+
+def _save_resume_state(path, state):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def decrypt(src, out_path, key, info_only=False, verbose=True, limit=0,
+            no_resume=False):
     head = src.read(12)
     magic, profile, alen = struct.unpack_from("<4sII", head, 0)
     if magic != MAGIC:
@@ -299,6 +356,8 @@ def decrypt(src, out_path, key, info_only=False, verbose=True, limit=0):
     rh = _aes_ctr(rk[32:64], rk[64:80], root_data + auth_data)
     file_size, enc_size, seg_size, segs_per_cluster, comp, checksum = \
         struct.unpack_from("<QQIIBB", rh, 0)
+    if checksum not in CK_SIZE:
+        raise SystemExit("unsupported AEA checksum type %d" % checksum)
     seg_hdr_size = CK_SIZE[checksum] + 8
 
     if verbose or info_only:
@@ -312,73 +371,141 @@ def decrypt(src, out_path, key, info_only=False, verbose=True, limit=0):
 
     clusters = (file_size + seg_size * segs_per_cluster - 1) // (seg_size * segs_per_cluster)
     target = min(file_size, limit) if limit else file_size
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    state_path = out_path + ".state"
+    expected = {
+        "version": 1,
+        "auth_hash": hashlib.sha256(auth_data).hexdigest(),
+        "root_hmac": root_hmac.hex(),
+        "file_size": file_size,
+        "target": target,
+    }
+
     # Written strictly sequentially (positions are monotonic); gaps are padded
     # with zeros rather than preallocating with truncate(), which not every
     # filesystem accepts at these sizes.
-    out = open(out_path, "wb")
-    written = 0
+    st = None if no_resume else _load_resume_state(state_path, expected)
+    resume = False
+    if st is not None and 0 <= st["cluster"] <= clusters and \
+       0 <= st["written"] <= target and 0 <= st["src_pos"] <= src.size and \
+       os.path.exists(out_path) and os.path.getsize(out_path) >= st["written"]:
+        resume = True
+
+    if resume:
+        src.seek(st["src_pos"])
+        out = open(out_path, "r+b")
+        out.truncate(st["written"])
+        out.seek(st["written"])
+        written = st["written"]
+        start_cluster = st["cluster"]
+        cluster_hmac = st["cluster_hmac"]
+        if verbose:
+            print("  resuming at cluster %d/%d (%.2f%%, %d/%d bytes)"
+                  % (start_cluster, clusters, 100.0 * written / max(target, 1),
+                     written, target))
+    else:
+        try:
+            os.unlink(state_path)
+        except OSError:
+            pass
+        out = open(out_path, "wb")
+        written = 0
+        start_cluster = 0
+
     t0 = time.time()
-    stop = False
-    for cindex in range(clusters):
-        cluster_key = hkdf(main_key, b"", K_CLUSTER + struct.pack("<I", cindex), 32)
-        chk = hkdf(cluster_key, b"", K_CLUSTER_HDR, 80)
+    try:
+        for cindex in range(start_cluster, clusters):
+            cluster_key = hkdf(main_key, b"", K_CLUSTER + struct.pack("<I", cindex), 32)
+            chk = hkdf(cluster_key, b"", K_CLUSTER_HDR, 80)
 
-        enc_hdrs = src.read(seg_hdr_size * segs_per_cluster)
-        next_cluster_mac = src.read(32)
-        seg_mac_data = src.read(32 * segs_per_cluster)
+            enc_hdrs = src.read(seg_hdr_size * segs_per_cluster)
+            next_cluster_mac = src.read(32)
+            seg_mac_data = src.read(32 * segs_per_cluster)
 
-        calc = hmac_ad(chk[:32], enc_hdrs, next_cluster_mac + seg_mac_data)
-        if not hmac.compare_digest(calc, cluster_hmac):
-            raise SystemExit("cluster %d HMAC mismatch" % cindex)
-        hdr_data = _aes_ctr(chk[32:64], chk[64:80], enc_hdrs)
+            calc = hmac_ad(chk[:32], enc_hdrs, next_cluster_mac + seg_mac_data)
+            if not hmac.compare_digest(calc, cluster_hmac):
+                raise SystemExit("cluster %d HMAC mismatch" % cindex)
+            hdr_data = _aes_ctr(chk[32:64], chk[64:80], enc_hdrs)
 
-        seg_hdrs = []
-        for idx in range(segs_per_cluster):
-            dsz, csz, ck = struct.unpack_from("<II32s", hdr_data, idx * seg_hdr_size)
-            seg_hdrs.append((dsz, csz, ck))
-        seg_macs = [seg_mac_data[i * 32:i * 32 + 32] for i in range(segs_per_cluster)]
+            seg_hdrs = []
+            for idx in range(segs_per_cluster):
+                off = idx * seg_hdr_size
+                if checksum == CK_SHA256:
+                    dsz, csz, ck = struct.unpack_from("<II32s", hdr_data, off)
+                else:
+                    dsz, csz = struct.unpack_from("<II", hdr_data, off)
+                    ck = b""
+                seg_hdrs.append((dsz, csz, ck))
+            seg_macs = [seg_mac_data[i * 32:i * 32 + 32] for i in range(segs_per_cluster)]
 
-        for idx, (dsz, csz, ck) in enumerate(seg_hdrs):
-            if dsz == 0:
-                continue
-            seg = src.read(csz)
-            sk = hkdf(cluster_key, b"", K_SEGMENT + struct.pack("<I", idx), 80)
-            if not hmac.compare_digest(hmac_ad(sk[:32], seg, b""), seg_macs[idx]):
-                raise SystemExit("segment %d/%d HMAC mismatch" % (cindex, idx))
-            plain = _aes_ctr(sk[32:64], sk[64:80], seg)
-            if dsz != csz:
-                plain = _decompress(plain, comp, dsz)
-            if len(plain) != dsz:
-                raise SystemExit("segment %d/%d size %d != %d" % (cindex, idx, len(plain), dsz))
-            if checksum == CK_SHA256 and hashlib.sha256(plain).digest() != ck:
-                raise SystemExit("segment %d/%d SHA-256 mismatch" % (cindex, idx))
-            pos = cindex * seg_size * segs_per_cluster + idx * seg_size
-            if pos > written:                     # gap / sparse region
-                out.write(b"\x00" * min(pos - written, target - written))
-                written = min(pos, target)
-            if written < target:
-                out.write(plain[:target - written])
-                written += min(len(plain), target - written)
-            if written >= target:
-                stop = True
+            stop = False
+            for idx, (dsz, csz, ck) in enumerate(seg_hdrs):
+                if dsz == 0:
+                    continue
+                seg = src.read(csz)
+                sk = hkdf(cluster_key, b"", K_SEGMENT + struct.pack("<I", idx), 80)
+                if not hmac.compare_digest(hmac_ad(sk[:32], seg, b""), seg_macs[idx]):
+                    raise SystemExit("segment %d/%d HMAC mismatch" % (cindex, idx))
+                plain = _aes_ctr(sk[32:64], sk[64:80], seg)
+                if dsz != csz:
+                    plain = _decompress(plain, comp, dsz)
+                if len(plain) != dsz:
+                    raise SystemExit("segment %d/%d size %d != %d" % (cindex, idx, len(plain), dsz))
+                if checksum == CK_SHA256 and hashlib.sha256(plain).digest() != ck:
+                    raise SystemExit("segment %d/%d SHA-256 mismatch" % (cindex, idx))
+                pos = cindex * seg_size * segs_per_cluster + idx * seg_size
+                if pos > written:                     # gap / sparse region
+                    out.write(b"\x00" * min(pos - written, target - written))
+                    written = min(pos, target)
+                if written < target:
+                    out.write(plain[:target - written])
+                    written += min(len(plain), target - written)
+                if written >= target:
+                    stop = True
+                    break
+
+            cluster_hmac = next_cluster_mac
+            pct = 100.0 * written / max(target, 1)
+            print("  cluster %2d/%d  %6.2f%%  %d/%d  (%.1f MiB/s)"
+                  % (cindex + 1, clusters, pct, written, target,
+                     (written / (1 << 20)) / max(time.time() - t0, 1e-6)),
+                  end="\r", flush=True)
+            if stop or written >= target:
                 break
+            # Make the output durable before recording that this cluster is
+            # complete; a crash after the checkpoint resumes from here.
+            out.flush()
+            os.fsync(out.fileno())
+            _save_resume_state(state_path, {
+                "version": 1,
+                "auth_hash": expected["auth_hash"],
+                "root_hmac": expected["root_hmac"],
+                "file_size": file_size,
+                "target": target,
+                "cluster": cindex + 1,
+                "written": written,
+                "src_pos": src.pos,
+                "cluster_hmac": cluster_hmac.hex(),
+            })
 
-        cluster_hmac = next_cluster_mac
-        pct = 100.0 * written / target
-        print("  cluster %2d/%d  %6.2f%%  %d/%d  (%.1f MiB/s)"
-              % (cindex + 1, clusters, pct, written, target,
-                 (written / (1 << 20)) / max(time.time() - t0, 1e-6)),
-              end="\r", flush=True)
-        if stop or written >= target:
-            break
-    if written < target:                          # trailing gap
-        out.write(b"\x00" * (target - written))
-        written = target
+        if written < target:                          # trailing gap
+            out.write(b"\x00" * (target - written))
+            written = target
+        out.flush()
+        os.fsync(out.fileno())
+    finally:
+        out.close()
     print()
-    out.close()
     got = os.path.getsize(out_path)
     if got != target:
         raise SystemExit("output size %d != expected %d" % (got, target))
+    for path in (state_path, state_path + ".tmp"):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     print("wrote %s (%d bytes)" % (out_path, got))
 
 
@@ -409,6 +536,8 @@ def main():
     ap.add_argument("--info", action="store_true", help="print the root header and stop")
     ap.add_argument("--limit", type=int, default=0,
                     help="produce only the first N bytes of output (probe)")
+    ap.add_argument("--no-resume", action="store_true",
+                    help="ignore any partial output/checkpoint and start over")
     args = ap.parse_args()
 
     if args.url:
@@ -424,7 +553,8 @@ def main():
     if not args.info and not args.out:
         raise SystemExit("--out is required unless --info")
 
-    decrypt(reader, args.out, key, info_only=args.info, limit=args.limit)
+    decrypt(reader, args.out, key, info_only=args.info, limit=args.limit,
+            no_resume=args.no_resume)
 
 
 if __name__ == "__main__":

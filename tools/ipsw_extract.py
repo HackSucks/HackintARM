@@ -40,20 +40,34 @@ RETRIES = 8
 
 
 def content_length(url):
-    req = urllib.request.Request(url, method="HEAD")
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return int(r.headers["Content-Length"])
+    last = None
+    for attempt in range(RETRIES):
+        try:
+            req = urllib.request.Request(url, method="HEAD")
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return int(r.headers["Content-Length"])
+        except Exception as e:                      # noqa: BLE001
+            last = e
+            time.sleep(min(2 ** attempt, 30))
+    raise last
 
 
 def fetch(url, start, end):
     """Range-fetch [start, end] inclusive, with backoff on transient errors."""
+    want = end - start + 1
+    if want <= 0:
+        return b""
     last = None
     for attempt in range(RETRIES):
         try:
             req = urllib.request.Request(
                 url, headers={"Range": "bytes=%d-%d" % (start, end)})
             with urllib.request.urlopen(req, timeout=180) as r:
-                return r.read()
+                data = r.read()
+            if len(data) != want:
+                raise IOError("range %d-%d returned %d bytes, wanted %d"
+                              % (start, end, len(data), want))
+            return data
         except Exception as e:                      # noqa: BLE001
             last = e
             time.sleep(min(2 ** attempt, 30))

@@ -58,13 +58,20 @@ not assume a copied `Info.plist` will be honoured.
 You need:
 
 - clang with the `arm64e-apple-macos` target (the host clang is usually fine);
-- cctools-port's `aarch64-apple-darwin-ld` (recommended);
+- cctools-port's `aarch64-apple-darwin-ld`;
 - the kernel collection you will boot, for symbol sampling:
   `kernel/kernelcache.release.vma2.kc`.
 
 `ld64.lld` does not implement `-kext` or the arm64e `__ptrauth` start/stop
-relocations reliably. Use cctools ld64; the existing build scripts check for it
-and fail with a clear message.
+relocations reliably. Use cctools ld64. `./buildnrun run deps` builds it from
+source into `build/cctools/bin/aarch64-apple-darwin-ld` (the build scripts pick
+that path automatically); to build just the linker manually:
+
+```sh
+tools/bnr/build-cctools.sh
+```
+
+Or put your own `aarch64-apple-darwin-ld` on `PATH` / set `LD=...`.
 
 The build scripts sample kernel symbol addresses from the target collection and
 pass them to the compiler as `-D` values. That is deliberate: the kext has no
@@ -187,8 +194,9 @@ Copy an existing directory and change the names:
 ```sh
 cp -r kexts/HackintARMFixup kexts/MyDriver
 # edit kexts/MyDriver/MyDriver.c and kexts/MyDriver/build.sh
-LD=/path/to/cctools/bin/aarch64-apple-darwin-ld \
-    ./kexts/MyDriver/build.sh
+./kexts/MyDriver/build.sh
+# or override the linker explicitly:
+LD=/path/to/cctools/bin/aarch64-apple-darwin-ld ./kexts/MyDriver/build.sh
 ```
 
 The script should:

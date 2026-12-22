@@ -86,23 +86,49 @@ def main():
         print("wrote       : %s" % args.payload)
 
     if args.decompress:
-        payload_path = args.payload or (args.file + ".payload")
-        if not args.payload:
-            with open(payload_path, "wb") as f:
+        tmp_out = args.decompress + ".tmp"
+        if not lzfse:
+            # Raw payload: copy (do not move args.payload away if both outputs
+            # were requested).
+            with open(tmp_out, "wb") as f:
                 f.write(payload)
-        if lzfse:
+            os.replace(tmp_out, args.decompress)
+        else:
             # Prefer the Python module (no external binary), then the
             # command-line lzfse tool.  The BNR prepare step runs in whatever
             # Python environment the user has; this keeps it version-agnostic.
             try:
                 import lzfse as _lzfse
-                with open(args.decompress, "wb") as f:
-                    f.write(_lzfse.decompress(payload))
             except ImportError:
-                subprocess.run(["lzfse", "-decode", "-i", payload_path,
-                                "-o", args.decompress], check=True)
-        else:
-            os.replace(payload_path, args.decompress)
+                _lzfse = None
+            try:
+                if _lzfse is not None:
+                    with open(tmp_out, "wb") as f:
+                        f.write(_lzfse.decompress(payload))
+                else:
+                    payload_path = args.payload or (args.decompress + ".payload.tmp")
+                    if not args.payload:
+                        with open(payload_path, "wb") as f:
+                            f.write(payload)
+                    try:
+                        subprocess.run(["lzfse", "-decode", "-i", payload_path,
+                                        "-o", tmp_out], check=True)
+                    except FileNotFoundError:
+                        sys.exit("lzfse decompression needs the Python `lzfse` "
+                                 "module or the `lzfse` command-line tool")
+                    finally:
+                        if not args.payload:
+                            try:
+                                os.unlink(payload_path)
+                            except OSError:
+                                pass
+                os.replace(tmp_out, args.decompress)
+            except Exception:
+                try:
+                    os.unlink(tmp_out)
+                except OSError:
+                    pass
+                raise
         print("wrote       : %s (%d bytes)" % (args.decompress, os.path.getsize(args.decompress)))
 
 

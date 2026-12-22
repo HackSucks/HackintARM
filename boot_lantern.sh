@@ -82,14 +82,36 @@ HOST=${HOST:-0}
 # (lantern_mode=WxH wins if present), so the one place a resolution is chosen
 # on QEMU is the virtio-gpu below.
 MODE=${MODE:-1280x720}
-case "$MODE" in
-	[0-9]*x[0-9]*) XRES=${MODE%x*}; YRES=${MODE#*x} ;;
-	*) echo "MODE must be WxH, got '$MODE'" >&2; exit 1 ;;
-esac
+if [[ "$MODE" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+	XRES=${BASH_REMATCH[1]}; YRES=${BASH_REMATCH[2]}
+	if [ "$XRES" -lt 320 ] || [ "$YRES" -lt 200 ]; then
+		echo "MODE must be at least 320x200, got '$MODE'" >&2; exit 1
+	fi
+else
+	echo "MODE must be WxH (for example 1280x720), got '$MODE'" >&2; exit 1
+fi
+[ -s "$ROOT/build/esp.img" ] || {
+	echo "boot_lantern: build/esp.img missing; run the build stage first" >&2; exit 1
+}
+[ -s "${ROOTIMG:-/mnt/windows2/combined_lss2.img}" ] || {
+	echo "boot_lantern: ROOTIMG not found: ${ROOTIMG:-/mnt/windows2/combined_lss2.img}" >&2; exit 1
+}
+[ -f "$FW_CODE" ] || {
+	echo "boot_lantern: EDK2 AAVMF firmware not found (tried FW_CODE and common paths); install qemu-efi-aarch64 or set FW_CODE=" >&2; exit 1
+}
+command -v qemu-system-aarch64 >/dev/null 2>&1 || {
+	echo "boot_lantern: qemu-system-aarch64 not found; install QEMU" >&2; exit 1
+}
 # Falling back to an XNU-only boot when the service has not been built keeps a
 # plain macOS boot working; the service is the honest default once it exists.
+SERVICE_TARGET=${SERVICE_TARGET:-$MACHINE}
+SVC_INITRAMFS="$ROOT/build/service/out/$SERVICE_TARGET/initramfs.cpio.gz"
+if [ ! -s "$SVC_INITRAMFS" ] && [ "$SERVICE_TARGET" != qemu-virt ] && \
+   [ -s "$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz" ]; then
+	SVC_INITRAMFS="$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz"
+fi
 if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
-                         [ ! -s "$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz" ]; }; then
+                         [ ! -s "$SVC_INITRAMFS" ]; }; then
 	echo "service: not built; booting XNU only" >&2
 	echo "service: build it with: make -C service kernel && make -C service" >&2
 	SVC=0
@@ -134,25 +156,33 @@ if [ -f "$ROOT/build/esp.img" ] && [ -f "$ROOT/gatehouse/dt/build_adt.py" ]; the
 		ADT_CHIP=$(sed -n 's/^[[:space:]]*chip[[:space:]]*=[[:space:]]*//p' "$CFG_ADT" | tail -1)
 		ADT_SERIAL=$(sed -n 's/^[[:space:]]*serial-number[[:space:]]*=[[:space:]]*//p' "$CFG_ADT" | tail -1)
 	fi
+	mkdir -p build/run
 	python3 "$ROOT/gatehouse/dt/build_adt.py" \
-		-o "$ROOT/build/esp/gatehouse/gatehouse.adt" \
+		-o "$ROOT/build/run/gatehouse.adt" \
 		--machine "$MACHINE" \
 		--cpus "$CPUS" --gsrp syscfg --root "$ROOTIMG" \
 		${ADT_MODEL:+--model "$ADT_MODEL"} \
 		${ADT_CHIP:+--soc-name "$ADT_CHIP"} \
-		${ADT_SERIAL:+--serial "$ADT_SERIAL"} >/dev/null
+		${ADT_SERIAL:+--serial "$ADT_SERIAL"} >/dev/null || {
+		echo "boot_lantern: could not build the device tree" >&2; exit 1
+	}
 	mcopy -o -i "$ROOT/build/esp.img" \
-		"$ROOT/build/esp/gatehouse/gatehouse.adt" \
-		::/gatehouse/gatehouse.adt >/dev/null 2>&1 || true
+		"$ROOT/build/run/gatehouse.adt" \
+		::/gatehouse/gatehouse.adt >/dev/null 2>&1 || {
+		echo "boot_lantern: could not install gatehouse.adt on the ESP" >&2; exit 1
+	}
 fi
 
 # Optional boot configuration: CONFIG=/path/to/config.txt installs that file
 # as \gatehouse\config.txt for this boot (boot args, boot log, logo, serial and
 # debug flags -- see gatehouse/config.txt).  Without CONFIG the ESP keeps
 # whatever config.txt it already carries.
-if [ -n "${CONFIG:-}" ] && [ -f "$CONFIG" ] && [ -f "$ROOT/build/esp.img" ]; then
+if [ -n "${CONFIG:-}" ]; then
+	[ -f "$CONFIG" ] || { echo "boot_lantern: CONFIG not found: $CONFIG" >&2; exit 1; }
 	mcopy -o -i "$ROOT/build/esp.img" "$CONFIG" ::/gatehouse/config.txt \
-		>/dev/null 2>&1 || true
+		>/dev/null 2>&1 || {
+		echo "boot_lantern: could not install config.txt on the ESP" >&2; exit 1
+	}
 fi
 
 mkdir -p build/run
@@ -163,7 +193,7 @@ mkdir -p build/run
 # gatehouse/dt/build_service_dtb.py); the loader patches its RAM window.
 if [ "${SVC}" = 1 ]; then
 	SK=$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image
-	SI=$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz
+	SI=$SVC_INITRAMFS
 	if [ ! -s "$SK" ] || [ ! -s "$SI" ]; then
 		echo "service: $SK or $SI missing; run: make -C service kernel && make -C service" >&2
 		exit 1
@@ -219,11 +249,24 @@ ln -sf "qemu-$TAG.log" build/run/qemu-latest.log
 ln -sf "lantern-$TAG.log" build/run/lantern-latest.log
 ln -sf "serial-$TAG.log" build/run/serial-latest.log
 
-# Exact-name matches only: never match a shell whose command line merely
-# mentions these names, and never touch the x86-64 guest.
-pkill -9 -x lantern-host 2>/dev/null || true
-pkill -9 -x qemu-system-aar 2>/dev/null || true
-sleep 1
+# Stop only a previous instance launched by this tree (recorded in
+# build/run/*.pid), never an unrelated QEMU/Lantern the user is running.
+stop_recorded() { # stop_recorded PIDFILE COMM MATCH
+	local pidfile=$1 comm=$2 match=$3 pid cmdline
+	[ -f "$pidfile" ] || return 0
+	pid=$(cat "$pidfile" 2>/dev/null || true)
+	case "$pid" in ''|*[!0-9]*) rm -f "$pidfile"; return 0 ;; esac
+	[ "$pid" != "$$" ] || return 0
+	if [ -r "/proc/$pid/comm" ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "$comm" ]; then
+		cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+		case "$cmdline" in
+			*"$match"*) kill -9 "$pid" 2>/dev/null || true; sleep 1 ;;
+		esac
+	fi
+	rm -f "$pidfile"
+}
+stop_recorded "$ROOT/build/run/lantern.pid" lantern-host "$ROOT/lantern/host/lantern-host"
+stop_recorded "$ROOT/build/run/qemu.pid" qemu-system-aar "$ROOT/build/esp.img"
 
 SHM_FILE=${RAMFILE:-/tmp/lantern.shm}
 rm -f "$SHM_FILE"

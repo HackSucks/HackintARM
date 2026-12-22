@@ -11,15 +11,23 @@ instead.
 import argparse
 import json
 import sys
+import time
 import urllib.request
 
 API = "https://api.ipsw.me/v4/device/%s?type=ipsw"
 
 
 def firmware(device):
-    with urllib.request.urlopen(API % device, timeout=60) as r:
-        data = json.load(r)
-    return data.get("firmwares", [])
+    last = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(API % device, timeout=60) as r:
+                data = json.load(r)
+            return data.get("firmwares", [])
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(min(2 ** attempt, 10))
+    sys.exit("%s: could not reach ipsw.me: %s" % (device, last))
 
 
 def main():

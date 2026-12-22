@@ -28,9 +28,23 @@ OUT="${OUT:-$ROOT/build/service/reims-aarch64}"
 TARGET=aarch64-unknown-linux-musl
 HDR="${HDR:-$ROOT/third_party/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h}"
 
-[ -f "$SYSROOT/lib/libc.a" ] || { echo "no musl sysroot at $SYSROOT (service/fetch-deps.sh)" >&2; exit 1; }
+die() { echo "build-reims: $*" >&2; exit 1; }
+for cmd in cargo rustc patch; do
+	command -v "$cmd" >/dev/null 2>&1 || die "missing '$cmd'"
+done
+[ -f "$SYSROOT/lib/libc.a" ] && [ -f "$SYSROOT/include/stdio.h" ] || \
+	die "no musl sysroot at $SYSROOT (run service/fetch-deps.sh)"
 
-rustup target add "$TARGET" >/dev/null 2>&1 || true
+TARGET_LIBDIR=$(rustc --print target-libdir --target "$TARGET" 2>/dev/null || true)
+if [ ! -d "$TARGET_LIBDIR" ] || \
+   [ -z "$(find "$TARGET_LIBDIR" -maxdepth 1 -name 'libstd-*' -print -quit 2>/dev/null)" ]; then
+	if command -v rustup >/dev/null 2>&1; then
+		echo "installing Rust target $TARGET"
+		rustup target add "$TARGET" || die "could not add Rust target $TARGET"
+	else
+		die "Rust target $TARGET is not installed; run: rustup target add $TARGET"
+	fi
+fi
 # The C linker is clang with the musl sysroot; lay the archive's debug info out
 # compactly (the .a is only an intermediate).
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=clang
@@ -52,7 +66,17 @@ export RUSTFLAGS="-C link-arg=--target=$TARGET -C link-arg=--sysroot=$SYSROOT -C
 # alone -- and the fetch recreates a missing checkout to patch it again.
 M2V_PATCHES=("$ROOT/service/patches/0002-metal2vulkan-air-attempt-deadline.patch")
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-(cd "$SRC" && cargo fetch --target "$TARGET" >/dev/null)
+for p in "${M2V_PATCHES[@]}"; do
+	[ -f "$p" ] || die "missing patch $p"
+done
+have_m2v=0
+for chk in "$CARGO_HOME_DIR"/git/checkouts/metal2vulkan-*/*; do
+	[ -d "$chk/crates/metal2vulkan-air" ] && have_m2v=1
+done
+if [ "$have_m2v" = 0 ]; then
+	(cd "$SRC" && cargo fetch --locked --target "$TARGET" >/dev/null) || \
+		die "cargo fetch failed (network access is needed on the first build)"
+fi
 applied=0
 for chk in "$CARGO_HOME_DIR"/git/checkouts/metal2vulkan-*/*; do
 	[ -d "$chk/crates/metal2vulkan-air" ] || continue
@@ -80,7 +104,9 @@ if [ "$applied" = 1 ]; then
 fi
 
 echo "building reims-vgpu (Lantern fork) for $TARGET"
-(cd "$SRC" && cargo build -p reims-vgpu-c --no-default-features \
+LOCKED=()
+[ -f "$SRC/Cargo.lock" ] && LOCKED=(--locked)
+(cd "$SRC" && cargo build "${LOCKED[@]}" -p reims-vgpu-c --no-default-features \
     --features "vulkan sdl-no-link" --release --target "$TARGET")
 
 mkdir -p "$OUT/lib" "$OUT/include"

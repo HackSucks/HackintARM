@@ -1,6 +1,6 @@
 [plugin]
 title = 1. Build service and tools
-about = Prepare Python helpers, the Linux service kernel and the reims-vgpu library
+about = Prepare Python helpers, cctools ld64, the Linux service kernel and the reims-vgpu library
 group = Build
 order = 10
 
@@ -9,13 +9,16 @@ Builds everything the boot needs besides the macOS image itself:
 
   * the Python decoder modules the IPSW step uses (`cryptography` and `lzfse`,
     installed into build/bnr/venv only when the system Python lacks them);
+  * cctools-port's ld64 (`aarch64-apple-darwin-ld`) from source, together with
+    the libdispatch/BlocksRuntime closure it needs, into build/cctools;
   * the Linux 6.18 tree and the aarch64 musl sysroot;
   * the QEMU-only lavapipe Vulkan ICD the service dlopens;
   * Lantern's reims-vgpu fork, cross-built for aarch64-musl;
   * the service mini-kernel and its initramfs.
 
 Every step is incremental or idempotent, so re-running the wizard after a
-source change rebuilds only what changed.
+source change rebuilds only what changed.  Partial downloads keep a .part file
+and archive extraction is atomic, so an interrupted run resumes cleanly.
 
 [require python]
 any = python3
@@ -29,9 +32,21 @@ hint = install Go (tools/mkcombined and tools/mkisc are Go programs)
 any = make
 hint = install GNU make
 
+[require bc]
+any = bc
+hint = install bc (the Linux kernel build generates time constants with it)
+
+[require git]
+any = git
+hint = install git (cargo fetches the metal2vulkan git dependency for reims-vgpu)
+
 [require clang]
 any = clang
 hint = install clang and lld (Gatehouse, the service /init and the kexts)
+
+[require clangxx]
+any = clang++
+hint = install clang (clang++ is needed to build cctools ld64 from source)
 
 [require lld]
 any = lld-link
@@ -49,17 +64,45 @@ hint = install llvm (Trestle archives its objects with llvm-ar)
 any = aarch64-linux-gnu-gcc
 hint = install the aarch64-linux-gnu cross toolchain
 
+[require cross-strip]
+any = aarch64-linux-gnu-strip
+hint = install the aarch64-linux-gnu binutils (gcc-aarch64-linux-gnu)
+
+[require rustc]
+any = rustc
+hint = install Rust (rustc and cargo; the aarch64-unknown-linux-musl target is also needed)
+
 [require cargo]
 any = cargo
 hint = install Rust and cargo, with rustup target add aarch64-unknown-linux-musl (reims-vgpu is a Rust library)
 
+[require cmake]
+any = cmake
+hint = install cmake (builds the bundled libdispatch for cctools ld64)
+
 [require curl]
 any = curl
-hint = install curl (the service and IPSW downloads use it)
+hint = install curl (the service, cctools and IPSW downloads use it)
 
 [require tar]
 any = tar
-hint = install tar (the service and kernel sources are tarballs)
+hint = install tar (the service and cctools sources are tarballs)
+
+[require xz]
+any = xz
+hint = install xz-utils (the Linux kernel tarball is .tar.xz)
+
+[require patch]
+any = patch
+hint = install patch (the service kernel and reims-vgpu sources are patched at build time)
+
+[require cpio]
+any = cpio
+hint = install cpio (the service initramfs is a cpio archive)
+
+[require gzip]
+any = gzip
+hint = install gzip (the service initramfs is gzip-compressed)
 
 [require mtools]
 any = mcopy
@@ -72,24 +115,42 @@ hint = install dosfstools (the ESP is a FAT image)
 [step python]
 title = Python IPSW modules
 run:
-    if python3 -c 'import cryptography, lzfse' >/dev/null 2>&1; then
+    check_py() { "$1" -c 'import cryptography, lzfse' >/dev/null 2>&1; }
+    if [ -n "${PYTHON:-}" ] && check_py "$PYTHON"; then
+        bnr_export PYTHON "$PYTHON"
+        bnr_log "using PYTHON=$PYTHON (cryptography and lzfse present)"
+        exit 0
+    fi
+    if check_py python3; then
         bnr_export PYTHON python3
         bnr_log "system Python already has cryptography and lzfse"
         exit 0
     fi
     venv="$BNR_BUILD/venv"
-    if [ ! -x "$venv/bin/python" ]; then
+    if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
         bnr_log "creating $venv"
+        rm -rf "$venv"
         python3 -m venv "$venv" || bnr_die "could not create a venv; install python3-venv"
     fi
-    if ! "$venv/bin/python" -c 'import cryptography, lzfse' >/dev/null 2>&1; then
+    if ! check_py "$venv/bin/python"; then
         bnr_log "installing cryptography and lzfse into $venv"
         "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
-            cryptography lzfse || bnr_die "pip install failed"
+            --retries 5 --timeout 30 cryptography lzfse || bnr_die "pip install failed"
     fi
-    "$venv/bin/python" -c 'import cryptography, lzfse' >/dev/null 2>&1 || \
+    check_py "$venv/bin/python" || \
         bnr_die "the venv still cannot import cryptography and lzfse"
     bnr_export PYTHON "$venv/bin/python"
+
+[step cctools]
+title = cctools ld64 (aarch64 Mach-O linker)
+run:
+    if [ -n "${LD:-}" ] && command -v "$LD" >/dev/null 2>&1; then
+        bnr_log "using existing LD=$LD"
+    else
+        tools/bnr/build-cctools.sh
+        LD="$BNR_ROOT/build/cctools/bin/aarch64-apple-darwin-ld"
+    fi
+    bnr_export LD "$LD"
 
 [step service-deps]
 title = Linux and musl build inputs

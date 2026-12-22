@@ -63,7 +63,9 @@ wrong instruction.
 Apple ships the archive as a zip64 with a ~169 KiB central directory near the
 end, so a member can be pulled with a handful of HTTP Range requests instead of
 downloading 25 GiB. `tools/ipsw_extract.py` does this; it streams large members
-straight to disk and resumes a partial stored member on a re-run.
+straight to disk, validates every Range response, and resumes a partial stored
+member on a re-run. `tools/bnr/prepare.sh` moves each output into place only
+after it is complete, so an interrupted fetch/decrypt/extract resumes cleanly.
 
 | member | size | role |
 |---|---|---|
@@ -113,7 +115,9 @@ symmetric key is HPKE-sealed (`DHKEM(P-256, HKDF-SHA256)` + `HKDF-SHA256` +
 no device, no personalisation:
 
 `tools/aea_decrypt.py --fcs` does this and streams the AEA out of the IPSW while
-decrypting it, so the encrypted copy is never written to disk.
+decrypting it, so the encrypted copy is never written to disk. It checkpoints
+after each completed cluster (in a sidecar `.state` file) and resumes from the
+last verified cluster after an interruption; `--no-resume` starts over.
 
 What comes out is **not** a UDIF `.dmg` but a **raw APFS container** — which is
 exactly the raw block-device image macOS wants (`NXSB`, 4 KiB blocks):

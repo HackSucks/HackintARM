@@ -30,9 +30,10 @@ Check:
 "$PYTHON" -c 'import cryptography, lzfse; print("ok")'
 ```
 
-## 2. Service and GPU build inputs
+## 2. Service, cctools and GPU build inputs
 
 ```bash
+tools/bnr/build-cctools.sh
 service/fetch-deps.sh
 service/fetch-lavapipe.sh
 lantern/build-reims-aarch64.sh
@@ -42,6 +43,7 @@ make -C service
 
 This produces:
 
+- `build/cctools/bin/aarch64-apple-darwin-ld` (built from source)
 - `build/service/linux-6.18.67/` and `build/service/musl-aarch64/`
 - `build/service/lavapipe-root/`
 - `build/service/reims-aarch64/`
@@ -95,8 +97,8 @@ tools/bnr/assemble.sh "$WORK"
 
 - build `tools/mkcombined/mkcombined` and run `mkimage.sh` to write the GPT
   disk with the System/Data/Preboot APFS container and iSC partition;
-- rebuild every `kexts/*/build.sh` against `$WORK/kernel.kc` (requires
-  `aarch64-apple-darwin-ld`, or `LD=...`);
+- rebuild every `kexts/*/build.sh` against `$WORK/kernel.kc` (uses
+  `build/cctools/bin/aarch64-apple-darwin-ld` automatically, or `LD=...`);
 - build Gatehouse and Trestle for `MACHINE`, generate the ADT, stage the
   patched kernel copy and trust cache, and create `build/esp.img`.
 
@@ -146,7 +148,8 @@ Useful harness overrides:
 | `OCC` | `1` | Overcommit the service on XNU's core 0 |
 | `HOST` | `0` | Set `1` to use the standalone `lantern-host` instead of the service |
 | `INPUT` | `usb` | `usb`, `tablet`, `mouse`, `keyboard`, `both`, `none` |
-| `DISPLAY_MODE` | `sdl` | QEMU display backend |
+| `DISPLAY_MODE` | `sdl` | QEMU display backend (`sdl` or `none`) |
+| `MODE` | `1280x720` | virtio-gpu/service scanout mode (`WxH`) |
 | `RAMFILE` | `/tmp/lantern.shm` | Backing file for guest RAM; point at disk for large RAM |
 | `TB_SIZE` | `2048` | TCG translation cache in MiB |
 | `FW_CODE` | auto-detected | EDK2 AAVMF firmware path |

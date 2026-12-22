@@ -147,6 +147,18 @@ class RunTests(Base):
         plan = Plan(project, plugins, state.initial_values(project, plugins))
         self.assertEqual((len(plan.problems), len(plan.warnings)), (2, 1))
 
+    def test_requirement_any_expands_vars(self):
+        tool = self.dir / "bin" / "mytool"
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        self.plugin("a", "[require mine]\nany = definitely-not-on-path, $BNR_ROOT/bin/mytool\n"
+                         "[step s]\nrun = true\n")
+        project = Project(self.dir / ".configrun")
+        plugins = project.chain(["a"])
+        plan = Plan(project, plugins, state.initial_values(project, plugins))
+        self.assertEqual(plan.problems, [])
+
     def test_hidden_option_is_off(self):
         self.plugin("a", "[option m]\ntype = choice\nchoices = d, r\n"
                          "[option s]\ntype = bool\ndefault = yes\nwhen = m == r\n"
@@ -286,6 +298,23 @@ class Extras(Base):
         path.write_text(text)
         r = subprocess.run(["bash", str(path)], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("after", r.stdout)
+
+    def test_script_includes_prelude_helpers(self):
+        import subprocess
+        self.plugin("ex", "[step a]\nrun:\n    bnr_log hello\n"
+                          "    bnr_warn careful\n"
+                          "[step b]\nrun = bnr_die boom\n"
+                          "[step c]\nrun = echo after\n")
+        code, text = self.cli("script", "ex")
+        self.assertEqual(code, 0, text)
+        path = self.dir / "helpers.sh"
+        path.write_text(text)
+        r = subprocess.run(["bash", str(path)], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("==> hello", r.stdout)
+        self.assertIn("warning: careful", r.stderr)
+        self.assertIn("error: boom", r.stderr)
         self.assertNotIn("after", r.stdout)
 
     def test_new_plugin(self):

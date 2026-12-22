@@ -69,10 +69,12 @@ QPID_FILE=build/run/qemu.pid
 cleanup() {
 	kill "$HARNESS" 2>/dev/null || true
 	if [ -f "$QPID_FILE" ]; then
-		kill "$(cat "$QPID_FILE")" 2>/dev/null || true
+		pid=$(cat "$QPID_FILE" 2>/dev/null || true)
+		case "$pid" in
+			''|*[!0-9]*) ;;
+			*) kill -9 "$pid" 2>/dev/null || true ;;
+		esac
 	fi
-	pkill -9 -x qemu-system-aar 2>/dev/null || true
-	pkill -9 -x lantern-host 2>/dev/null || true
 }
 trap cleanup EXIT
 

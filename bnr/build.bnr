@@ -20,6 +20,10 @@ carries every machine. The QEMU machine is the bootable target today; pi5 and
 rk3588 have machine descriptions and service configs, and their board boot
 front-end and physical storage backends are still ahead.
 
+The disk image and ESP are written atomically.  If the disk inputs have not
+changed since a previous successful build, the expensive APFS image is reused
+and only the kexts/Gatehouse/ESP are rebuilt.
+
 [option machine]
 type = choice
 label = Machine
@@ -51,8 +55,11 @@ default = yes
 [step assemble]
 title = Assemble image
 run:
-    size=42949672960
-    [ "$OPT_SIZE" = 48 ] && size=51539607552
+    if [ "$OPT_SIZE" = 48 ]; then
+      size=51539607552
+    else
+      size=42949672960
+    fi
     if [ "$OPT_QUIET_OOBE" = yes ]; then quiet=1; else quiet=0; fi
     OUT="$OPT_OUT" SIZE="$size" DATA_SRC="$OPT_DATA_SRC" QUIET_OOBE="$quiet" \
       MACHINE="$OPT_MACHINE" tools/bnr/assemble.sh "$BNR_IPSW"

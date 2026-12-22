@@ -72,7 +72,7 @@ non-indented, non-empty line.
   Answers are remembered in .bnr/state.json. Secrets are never saved.
 
 [require NAME]
-  any        commands, at least one must exist (default: NAME)
+  any        commands or $VAR paths, at least one must exist (default: NAME)
   file       check that this path exists instead (may use $VARS)
   hint       how to get it
   optional   yes = warn only

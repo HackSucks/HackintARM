@@ -42,21 +42,24 @@ an install hint.
 | EDK2 AAVMF firmware | QEMU UEFI boot | `qemu-efi-aarch64`; `/usr/share/AAVMF/AAVMF_CODE.fd` or `/usr/share/edk2/aarch64/QEMU_EFI.fd` |
 | `python3` + `venv` | IPSW and build helpers | `python3`, `python3-venv`, `python3-pip`; `cryptography` and `lzfse` are installed automatically into `build/bnr/venv` if missing |
 | `go` | `tools/mkcombined`, `tools/mkisc` | `go` |
-| `make`, `clang`, `lld`, `llvm-objcopy`, `llvm-ar` | Gatehouse, Trestle, service, kexts | `make`, `clang`, `lld`, `llvm` |
+| `make`, `bc`, `git`, `clang`, `lld`, `llvm-objcopy`, `llvm-ar` | Gatehouse, Trestle, service, kexts | `make`, `bc`, `git`, `clang`, `lld`, `llvm` |
 | `aarch64-linux-gnu-gcc` and binutils | Service kernel and musl sysroot | `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross` |
 | `rustc`, `cargo` with `aarch64-unknown-linux-musl` | reims-vgpu | Install with rustup, then `rustup target add aarch64-unknown-linux-musl` |
-| `aarch64-apple-darwin-ld` | Injected kexts | cctools-port ld64; put it on `PATH` or set `LD=/path/to/ld64` |
+| `aarch64-apple-darwin-ld` | Injected kexts | Built automatically from cctools-port source into `build/cctools` by `deps`; override with `LD=/path/to/ld64` if you already have one |
+| `cmake` | Building bundled libdispatch for cctools ld64 | `cmake` (plus `libbsd-dev` on Debian/Ubuntu) |
 | `mcopy`, `mkfs.vfat` | Building the FAT32 ESP | `mtools`, `dosfstools` |
-| `curl`, `tar`, `unzip`, `cpio`, `gzip`, `xz` | Downloads and archives | Base Linux tools |
+| `curl`, `tar`, `unzip`, `cpio`, `gzip`, `xz`, `patch` | Downloads, archives and patches | Base Linux tools |
 | `Vulkan` runtime | Guest lavapipe / host display | `libvulkan1`, `vulkan-tools` (optional diagnostics) |
 
-!!! warning "cctools ld64 is required for kexts"
+!!! note "cctools ld64 is built for you"
 
     `ld64.lld` does not reliably implement `-kext` or the arm64e pointer-auth
-    relocations used by the injected kexts. Install cctools-port and make
-    `aarch64-apple-darwin-ld` available on `PATH`, or pass `LD=` when running
-    `tools/bnr/assemble.sh` or a kext `build.sh` directly. The build fails early
-    with a clear message if the linker is missing.
+    relocations used by the injected kexts. The `deps` stage builds
+    cctools-port and its bundled libdispatch from source into `build/cctools`
+    and the kext/ESP scripts use that linker automatically. You can still put
+    another `aarch64-apple-darwin-ld` on `PATH` or set `LD=/path/to/ld64` to
+    override it. The build fails early with a clear message if the linker is
+    missing.
 
 ### Debian / Ubuntu setup
 
@@ -66,7 +69,7 @@ Tested host family: Debian/Ubuntu 24.04.
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   qemu-system-arm qemu-efi-aarch64 \
-  clang lld llvm make \
+  clang lld llvm make cmake libbsd-dev patch bc git \
   python3 python3-venv python3-pip \
   gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
   go rustc cargo \

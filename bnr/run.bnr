@@ -7,12 +7,19 @@ needs = build
 
 [doc]
 QEMU boots build/esp.img through EDK2 into Gatehouse with the co-located
-lantern-service owning the GPU and scanout; set HOST=1 to start the standalone
-Lantern host on this session's display instead. The first login under TCG is
-slow (tens of minutes); a spinner or black frame is not a hang.
+lantern-service owning the GPU and scanout.  The display mode defaults to
+1280x720 for speed under TCG; set display=none for a headless boot (the
+service still scans out, inspect it with QMP screendump).  Extra QEMU
+arguments are passed through word-split, for example an HDA audio device for
+the startup chime:
+
+  -audiodev pa,id=snd -device intel-hda -device hda-duplex,audiodev=snd
+
+The first login under TCG is slow (tens of minutes); a spinner or black frame
+is not a hang.
 
 Bare metal does not have an automated launcher yet: write the image to the
-device in step 3, then power the board.
+device in step 4, then power the board.
 
 [option target]
 type = choice
@@ -31,6 +38,8 @@ when = target == qemu
 type = path
 label = Image
 default = build/bnr/combined.img
+help = Root disk image; this should match the build stage's out option.
+when = target == qemu
 
 [option cpus]
 type = int
@@ -47,9 +56,31 @@ choices = 4G, 6G, 8G
 default = 6G
 when = target == qemu
 
+[option mode]
+type = text
+label = Display mode
+default = 1280x720
+help = WxH for the virtio-gpu scanout and the service; 1280x720 is fastest under TCG.
+when = target == qemu
+
+[option display]
+type = choice
+label = Display backend
+choices = sdl | SDL window, none | Headless (no window)
+default = sdl
+when = target == qemu
+
+[option qemu_extra]
+type = text
+label = Extra QEMU arguments
+default =
+help = Optional word-split arguments, e.g. -audiodev pa,id=snd -device intel-hda -device hda-duplex,audiodev=snd
+when = target == qemu
+
 [require qemu]
 any = qemu-system-aarch64
 hint = install QEMU (on Debian/Ubuntu: qemu-system-arm)
+when = target == qemu
 
 [step qemu]
 title = Boot under QEMU
@@ -57,13 +88,15 @@ when = target == qemu
 interactive = yes
 run:
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
+    [ -f "$OPT_IMAGE" ] || bnr_die "root image missing: $OPT_IMAGE; run build or set run.image"
     FW="${FW_CODE:-/usr/share/edk2/aarch64/QEMU_EFI.fd}"
     for f in "$FW" /usr/share/AAVMF/AAVMF_CODE.fd \
              /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; do
         if [ -f "$f" ]; then FW="$f"; break; fi
     done
-    [ -f "$FW" ] || bnr_die "EDK2 AAVMF firmware not found; install qemu-efi-aarch64"
-    ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
+    [ -f "$FW" ] || bnr_die "EDK2 AAVMF firmware not found; install qemu-efi-aarch64 or set FW_CODE="
+    MODE="$OPT_MODE" DISPLAY_MODE="$OPT_DISPLAY" QEMU_EXTRA="$OPT_QEMU_EXTRA" \
+      ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
       MACHINE="$OPT_MACHINE" FW_CODE="$FW" \
       TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 

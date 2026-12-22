@@ -11,8 +11,8 @@
 #   KC   kernel collection to sample symbols from
 #        (default kernel/kernelcache.release.vma2.kc)
 #   CC   C compiler (default clang)
-#   LD   Mach-O linker (default aarch64-apple-darwin-ld; ld64.lld also works
-#        when it accepts -kext)
+#   LD   Mach-O linker (default: build/cctools/bin/aarch64-apple-darwin-ld
+#        when built, else aarch64-apple-darwin-ld on PATH)
 #   OUT  output kext (default kexts/HackintARMFixup.kext)
 set -euo pipefail
 
@@ -20,15 +20,25 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 KC="${KC:-$ROOT/kernel/kernelcache.release.vma2.kc}"
 CC="${CC:-clang}"
-LD="${LD:-aarch64-apple-darwin-ld}"
+if [[ -z "${LD:-}" ]]; then
+	if [[ -x "$ROOT/build/cctools/bin/aarch64-apple-darwin-ld" ]]; then
+		LD="$ROOT/build/cctools/bin/aarch64-apple-darwin-ld"
+	else
+		LD=aarch64-apple-darwin-ld
+	fi
+fi
 OUT="${OUT:-$ROOT/kexts/HackintARMFixup.kext}"
 
 if [[ ! -f "$KC" ]]; then
 	echo "error: kernel collection not found: $KC" >&2
 	exit 1
 fi
+if ! command -v "$CC" >/dev/null 2>&1; then
+	echo "error: $CC not found; install clang or set CC=" >&2
+	exit 1
+fi
 if ! command -v "$LD" >/dev/null 2>&1; then
-	echo "error: $LD not found; build cctools-port and put it on PATH, or set LD=" >&2
+	echo "error: $LD not found; run tools/bnr/build-cctools.sh (or ./buildnrun run deps), or set LD=" >&2
 	exit 1
 fi
 
@@ -94,7 +104,9 @@ SEGADDR="${SEG1ADDR:-0xfffffe000bdac000}"
 "$CC" -target arm64e-apple-macos27 -ffreestanding -fno-stack-protector \
 	-fno-builtin -fno-common -O2 "${DEFS[@]}" \
 	-c "$HERE/HackintARMFixup.c" -o "$TMP/HackintARMFixup.o"
+mkdir -p "$(dirname "$OUT")"
 "$LD" -kext -arch arm64e -platform_version macos 27.0 27.0 \
-	-seg1addr "$SEGADDR" -o "$OUT" "$TMP/HackintARMFixup.o"
+	-seg1addr "$SEGADDR" -o "$TMP/HackintARMFixup.kext" "$TMP/HackintARMFixup.o"
+mv -f "$TMP/HackintARMFixup.kext" "$OUT"
 
 echo "built $OUT (IOLog=$IOLOG_ADDR, link base=$SEGADDR)"

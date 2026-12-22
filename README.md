@@ -59,11 +59,12 @@ macOS loads.
 ## Getting started
 
 You'll need a Linux PC with QEMU and EDK2 AAVMF firmware, Go, Rust (with the
-`aarch64-unknown-linux-musl` target), clang/lld, the
-`aarch64-linux-gnu-` cross toolchain, mtools and dosfstools, cctools-port's
-`aarch64-apple-darwin-ld` (for the injected kexts), Python 3 with venv, and a
-Vulkan driver, plus 8 GiB of RAM or more. You also supply your own macOS
-restore image (IPSW) from Apple; this repo contains no Apple software.
+`aarch64-unknown-linux-musl` target), clang/lld, cmake, the
+`aarch64-linux-gnu-` cross toolchain, mtools and dosfstools, Python 3 with venv,
+and a Vulkan driver, plus 8 GiB of RAM or more. The wizard builds cctools-port's
+`aarch64-apple-darwin-ld` (needed for the injected kexts) from source into
+`build/cctools`; you do not need to install it separately. You also supply your
+own macOS restore image (IPSW) from Apple; this repo contains no Apple software.
 
 Then run the wizard:
 

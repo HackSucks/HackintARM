@@ -3,7 +3,9 @@
 #
 # prepare.sh WORK -- fetch the members a bootable VMApple image needs out of an
 # IPSW, decrypt the AEA root/SystemOS, and extract the dyld cache and
-# libLaunchServicesSupport.  Idempotent: existing outputs are kept.
+# libLaunchServicesSupport.  Idempotent and resumable: completed outputs are
+# kept, stored members and AEA decryption resume from the last completed chunk
+# or cluster, and every output is moved into place only after it is complete.
 #
 # Inputs (exported by the bnr prepare step, or read from WORK):
 #   IPSW_URL   https URL of the IPSW
@@ -22,9 +24,10 @@ export GOTMPDIR=${GOTMPDIR:-$WORK/.gotmp}
 export GOCACHE=${GOCACHE:-$WORK/.gocache}
 mkdir -p "$GOTMPDIR" "$GOCACHE"
 
+die() { echo "prepare: $*" >&2; exit 1; }
+
 if [ ! -f "$WORK/members.env" ]; then
-	echo "prepare: $WORK/members.env missing (run the manifest step first)" >&2
-	exit 1
+	die "$WORK/members.env missing (run the manifest step first)"
 fi
 # shellcheck disable=SC1090
 . "$WORK/members.env"
@@ -37,8 +40,14 @@ if [ -z "$IPSW_URL" ] && [ -z "$IPSW_FILE" ]; then
 	[ -f "$WORK/ipsw.path" ] && IPSW_FILE=$(cat "$WORK/ipsw.path")
 fi
 if [ -z "$IPSW_URL" ] && [ -z "$IPSW_FILE" ]; then
-	echo "prepare: no IPSW URL or file" >&2
-	exit 1
+	die "no IPSW URL or file (run the resolve step first)"
+fi
+if [ -n "$IPSW_URL" ] && [ -n "$IPSW_FILE" ]; then
+	die "both IPSW_URL and IPSW_FILE are set; remove the stale ipsw.url/ipsw.path file and re-run"
+fi
+if [ -n "$IPSW_FILE" ]; then
+	[ -f "$IPSW_FILE" ] || die "local IPSW file not found: $IPSW_FILE"
+	command -v unzip >/dev/null 2>&1 || die "unzip is required for a local IPSW"
 fi
 
 fetch() { # fetch MEMBER OUT
@@ -50,10 +59,13 @@ fetch() { # fetch MEMBER OUT
 	mkdir -p "$(dirname "$out")"
 	echo "fetch $name"
 	if [ -n "$IPSW_FILE" ]; then
+		rm -f "$out.part"
 		unzip -p "$IPSW_FILE" "$name" >"$out.part"
 	else
+		# ipsw_extract resumes a partial stored member from $out.part.
 		"$PYTHON" tools/ipsw_extract.py --url "$IPSW_URL" --extract "$name" --out "$out.part"
 	fi
+	[ -s "$out.part" ] || die "empty extraction for $name"
 	mv "$out.part" "$out"
 }
 
@@ -67,36 +79,55 @@ decrypt() { # decrypt MEMBER OUT
 	echo "decrypt $name"
 	local aea="$WORK/$(basename "$name").aea"
 	if [ -n "$IPSW_FILE" ]; then
-		unzip -p "$IPSW_FILE" "$name" >"$aea"
+		if [ ! -s "$aea" ]; then
+			echo "extract $(basename "$aea") from local IPSW"
+			rm -f "$aea.part"
+			unzip -p "$IPSW_FILE" "$name" >"$aea.part"
+			mv "$aea.part" "$aea"
+		else
+			echo "have $(basename "$aea")"
+		fi
 		"$PYTHON" tools/aea_decrypt.py --in "$aea" --fcs --out "$out.part"
+		rm -f "$aea"
 	else
 		"$PYTHON" tools/aea_decrypt.py --url "$IPSW_URL" --member "$name" --fcs --out "$out.part"
 	fi
-	rm -f "$aea"
+	[ -s "$out.part" ] || die "decryption produced no output for $name"
 	mv "$out.part" "$out"
+	rm -f "$out.part.state" "$out.part.state.tmp"
+}
+
+build_go() { # build_go DIR OUT PKG
+	local dir=$1 out=$2 pkg=$3 tmp="$WORK/tools/$2.part"
+	rm -f "$tmp"
+	(cd "$dir" && go build -o "$tmp" "$pkg")
+	mv "$tmp" "$WORK/tools/$out"
 }
 
 echo "== build helpers =="
-(cd tools/mkcombined && go build -o "$WORK/tools/apfscat" ./cmd/apfscat)
-(cd tools/mkcombined && go build -o "$WORK/tools/apfsextract" ./cmd/apfsextract)
-(cd tools/mkisc && go build -o "$WORK/tools/mkisc" .)
+build_go tools/mkcombined apfscat ./cmd/apfscat
+build_go tools/mkcombined apfsextract ./cmd/apfsextract
+build_go tools/mkisc mkisc .
 
 echo "== kernel and trust cache =="
-[ -n "${KERNELCACHE:-}" ] || { echo "prepare: members.env has no KERNELCACHE" >&2; exit 1; }
-[ -n "${STATIC_TRUSTCACHE:-}" ] || { echo "prepare: members.env has no STATIC_TRUSTCACHE" >&2; exit 1; }
-[ -n "${OS:-}" ] || { echo "prepare: members.env has no OS root image" >&2; exit 1; }
-[ -n "${SYSTEMOS:-}" ] || { echo "prepare: members.env has no Cryptex1,SystemOS" >&2; exit 1; }
+[ -n "${KERNELCACHE:-}" ] || die "members.env has no KERNELCACHE"
+[ -n "${STATIC_TRUSTCACHE:-}" ] || die "members.env has no STATIC_TRUSTCACHE"
+[ -n "${OS:-}" ] || die "members.env has no OS root image"
+[ -n "${SYSTEMOS:-}" ] || die "members.env has no Cryptex1,SystemOS"
 fetch "$KERNELCACHE" "$WORK/kernelcache.release.vma2"
 fetch "$STATIC_TRUSTCACHE" "$WORK/trustcache.release.vma2"
 if [ ! -s "$WORK/kernel.kc" ] && [ -s "$WORK/kernelcache.release.vma2" ]; then
-	"$PYTHON" tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
-		--decompress "$WORK/kernel.kc" ||
-		echo "prepare: kernel decompression failed" >&2
+	rm -f "$WORK/kernel.kc.part"
+	if ! "$PYTHON" tools/im4p_extract.py "$WORK/kernelcache.release.vma2" \
+		--decompress "$WORK/kernel.kc.part"; then
+		rm -f "$WORK/kernel.kc.part"
+		die "kernel decompression failed (install the lzfse Python module)"
+	fi
+	[ -s "$WORK/kernel.kc.part" ] || die "kernel decompression produced an empty file"
+	mv "$WORK/kernel.kc.part" "$WORK/kernel.kc"
 fi
 [ -s "$WORK/kernel.kc" ] || {
-	echo "prepare: $WORK/kernel.kc missing; install the lzfse Python module" >&2
-	echo "prepare: (the build service creates build/bnr/venv automatically)" >&2
-	exit 1
+	die "$WORK/kernel.kc missing; install the lzfse Python module (the deps stage creates build/bnr/venv automatically)"
 }
 
 echo "== root volume (AEA) =="
@@ -121,12 +152,18 @@ fi
 echo "== dyld shared cache and libLaunchServicesSupport =="
 if [ -s "$WORK/systemos.dmg" ]; then
 	if [ ! -d "$WORK/dyld" ] || [ -z "$(ls -A "$WORK/dyld" 2>/dev/null)" ]; then
+		rm -rf "$WORK/dyld.part"
 		"$WORK/tools/apfsextract" "$WORK/systemos.dmg" 0 \
-			System/Library/dyld "$WORK/dyld"
+			System/Library/dyld "$WORK/dyld.part"
+		rm -rf "$WORK/dyld"
+		mv "$WORK/dyld.part" "$WORK/dyld"
 	fi
 	if [ ! -s "$WORK/lss.dylib" ]; then
+		rm -f "$WORK/lss.dylib.part"
 		"$WORK/tools/apfscat" "$WORK/systemos.dmg" 0 cat \
-			usr/lib/libLaunchServicesSupport.dylib >"$WORK/lss.dylib"
+			usr/lib/libLaunchServicesSupport.dylib >"$WORK/lss.dylib.part"
+		[ -s "$WORK/lss.dylib.part" ] || die "could not extract libLaunchServicesSupport.dylib"
+		mv "$WORK/lss.dylib.part" "$WORK/lss.dylib"
 	fi
 fi
 
@@ -145,17 +182,29 @@ if [ -s "$WORK/trustcache.release.vma2" ]; then
 	[ -s "$WORK/appos.trustcache" ] && merge_args+=(--merge "$WORK/appos.trustcache")
 	lss_args=()
 	[ -s "$WORK/lss.dylib" ] && lss_args+=("$WORK/lss.dylib")
+	rm -f "$WORK/trustcache.done.part"
 	if [ "${#merge_args[@]}" -gt 0 ] || [ "${#lss_args[@]}" -gt 0 ]; then
 		"$PYTHON" tools/trustcache_add.py --in "$WORK/trustcache.release.vma2" \
-			--out "$WORK/trustcache.done" \
+			--out "$WORK/trustcache.done.part" \
 			"${merge_args[@]}" "${lss_args[@]}"
 	else
-		cp "$WORK/trustcache.release.vma2" "$WORK/trustcache.done"
+		cp "$WORK/trustcache.release.vma2" "$WORK/trustcache.done.part"
 	fi
+	[ -s "$WORK/trustcache.done.part" ] || die "trust cache merge produced an empty file"
+	mv "$WORK/trustcache.done.part" "$WORK/trustcache.done"
 fi
 
 echo "== iSC container =="
-[ -s "$WORK/isc.img" ] || "$WORK/tools/mkisc" -out "$WORK/isc.img" -size 1536 -container
+if [ ! -s "$WORK/isc.img" ]; then
+	rm -f "$WORK/isc.img.part"
+	"$WORK/tools/mkisc" -out "$WORK/isc.img.part" -size 1536 -container
+	[ -s "$WORK/isc.img.part" ] || die "mkisc produced an empty container"
+	mv "$WORK/isc.img.part" "$WORK/isc.img"
+fi
+
+for f in root.dmg systemos.dmg kernel.kc trustcache.done isc.img; do
+	[ -s "$WORK/$f" ] || die "missing required output $WORK/$f"
+done
 
 echo "prepare: done ($WORK)"
 ls -lh "$WORK"/*.dmg "$WORK"/*.dylib "$WORK"/*.img "$WORK"/trustcache.done 2>/dev/null || true

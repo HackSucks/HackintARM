@@ -9,8 +9,8 @@ desktop inside QEMU.
     `buildnrun` is the project's build-and-run wizard. On the QEMU reference
     target it performs **all** of these steps:
 
-    1. prepares Python decoders, the Linux service kernel, musl, lavapipe and
-       reims-vgpu;
+    1. prepares Python decoders, cctools ld64, the Linux service kernel, musl,
+       lavapipe and reims-vgpu;
     2. fetches the required members from Apple's VirtualMac2,1 restore image
        (IPSW), decrypts them and extracts the system pieces;
     3. assembles a bootable APFS disk image, rebuilds Gatehouse/Trestle for the
@@ -33,9 +33,9 @@ Checklist:
 - [ ] At least **60–80 GiB of free disk** (100 GiB comfortable)
 - [ ] A working internet connection for the first build
 - [ ] QEMU `qemu-system-aarch64`, EDK2 AAVMF firmware, Go, Rust with the musl
-      target, clang/lld/llvm, the `aarch64-linux-gnu-` cross toolchain, mtools,
-      dosfstools, Python 3 with venv and cctools-port's
-      `aarch64-apple-darwin-ld`
+      target, clang/lld/llvm, cmake, the `aarch64-linux-gnu-` cross toolchain,
+      mtools, dosfstools and Python 3 with venv (`deps` builds cctools ld64 from
+      source; no system cctools-port is required)
 - [ ] No Apple binaries are included in the repo; the wizard fetches an IPSW
       from Apple for you
 
@@ -70,20 +70,17 @@ Check that all required commands are present:
 ```
 
 If anything is missing, the check prints the requirement and a hint. Install
-the packages listed in [Hardware Requirements](../getting-started/hardware-requirements.md#debian-ubuntu-setup),
-make sure Rust has the `aarch64-unknown-linux-musl` target, and make sure
-`aarch64-apple-darwin-ld` is on `PATH`:
+the packages listed in [Hardware Requirements](../getting-started/hardware-requirements.md#debian-ubuntu-setup)
+and make sure Rust has the `aarch64-unknown-linux-musl` target:
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
-command -v aarch64-apple-darwin-ld
 ```
 
-If the linker lives somewhere else, note the path for later:
-
-```bash
-export LD=/path/to/cctools/bin/aarch64-apple-darwin-ld
-```
+The `deps` stage builds cctools-port's `aarch64-apple-darwin-ld` and its
+libdispatch dependency from source into `build/cctools`. You do not need to
+install cctools-port separately; to use a linker of your own, set `LD=` for the
+build step.
 
 !!! note "Python modules are installed for you"
 
@@ -113,7 +110,7 @@ The wizard shows five plugins, in order:
 
 | Plugin | Title | What it does |
 |---|---|---|
-| `deps` | **1. Build service and tools** | Python helpers, Linux service, lavapipe, reims-vgpu |
+| `deps` | **1. Build service and tools** | Python helpers, cctools ld64, Linux service, lavapipe, reims-vgpu |
 | `prepare` | **2. Fetch IPSW** | Resolve, fetch, decrypt and extract macOS |
 | `build` | **3. Build image** | Assemble the APFS disk, kexts, Gatehouse and ESP |
 | `flash` | **4. Write to disk** | Copy the image to a file or physical device |
@@ -153,6 +150,7 @@ The first stage prepares everything that lives *outside* the macOS image:
 ```text
 1. Build service and tools
   ✓ Python IPSW modules
+  ✓ cctools ld64 (aarch64 Mach-O linker)
   ✓ Linux and musl build inputs
   ✓ Vulkan software ICD
   ✓ reims-vgpu (aarch64-musl)
@@ -165,15 +163,16 @@ The first stage prepares everything that lives *outside* the macOS image:
 | Step | What happens | Outputs |
 |---|---|---|
 | **Python IPSW modules** | Checks `cryptography` and `lzfse`; creates `build/bnr/venv` and installs them if needed | `build/bnr/venv/` |
+| **cctools ld64** | Builds cctools-port's `aarch64-apple-darwin-ld` (and its bundled libdispatch) from source; incremental and cached by source revision | `build/cctools/bin/aarch64-apple-darwin-ld` |
 | **Linux and musl build inputs** | Downloads Linux 6.18.67 and musl 1.2.5 and builds an aarch64 musl sysroot | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
 | **Vulkan software ICD** | Downloads Alpine's aarch64 `mesa-vulkan-swrast` and `vulkan-loader` closure | `build/service/lavapipe-root/` |
 | **reims-vgpu** | Cross-builds Lantern's vendored reims-vgpu fork for aarch64 musl | `build/service/reims-aarch64/lib/libreims_vgpu_c.a`, `build/service/reims-aarch64/include/reims_vgpu.h` |
 | **Service kernel** | Builds the tiny Linux `Image` from `tinyconfig` + `machines/qemu-virt/kernel.fragment` | `build/service/linux-6.18.67/arch/arm64/boot/Image` |
 | **Service initramfs** | Compiles the service `/init`, packs lavapipe + musl loader and creates the initramfs | `build/service/out/qemu-virt/initramfs.cpio.gz`, `service.img` |
 
-This stage downloads roughly a few hundred MiB and builds a Rust library and a
-small Linux kernel. It is incremental: re-running it after a source change
-skips completed work.
+This stage downloads roughly a few hundred MiB and builds a Rust library, the
+cctools linker and a small Linux kernel. It is incremental and resumable:
+re-running it after a source change or interruption skips completed work.
 
 !!! note "lavapipe is QEMU-only"
 
@@ -356,6 +355,9 @@ options produce the full working reference target.
 | `image` | `build/bnr/combined.img` | Root disk image to attach |
 | `cpus` | `6` | vCPUs, 1–8 |
 | `mem` | `6G` | Guest RAM: `4G`, `6G` or `8G` |
+| `mode` | `1280x720` | virtio-gpu/service display mode (`WxH`) |
+| `display` | `sdl` | `sdl` window or `none` for a headless boot |
+| `qemu_extra` | *(empty)* | Extra word-split QEMU arguments (e.g. HDA audio for the startup chime) |
 
 ### What the run step launches
 
@@ -449,7 +451,9 @@ If any of these are missing, see [Troubleshooting](../reference/troubleshooting.
 - **Rebuild the service/GPU stack** after source changes: re-run the wizard; the
   `deps` steps are incremental.
 - **Rebuild the disk or ESP** after changing Gatehouse/Trestle/kext code or
-  `config.txt` defaults: re-run **Build**.
+  `config.txt` defaults: re-run **Build**. If the APFS disk inputs have not
+  changed, the expensive disk image is reused and only the kexts/ESP are
+  rebuilt; both outputs are replaced atomically.
 - **Change boot settings without rebuilding:** edit
   `gatehouse/config.txt` (or `\gatehouse\config.txt` on the ESP) as described in
   the [config.txt Reference](../configuration/config-reference.md). For

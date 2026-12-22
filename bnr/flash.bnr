@@ -41,9 +41,14 @@ run:
         /dev/*) ;;
         *) bnr_die "a physical block device must be under /dev" ;;
       esac
+      [ -b "$OPT_PATH" ] || bnr_die "not a block device: $OPT_PATH"
       bnr_log "writing $OPT_IMAGE to $OPT_PATH"
       dd if="$OPT_IMAGE" of="$OPT_PATH" bs=4M conv=fsync status=progress
     else
+      src=$(readlink -f "$OPT_IMAGE" 2>/dev/null || printf '%s' "$OPT_IMAGE")
+      dst=$(readlink -f "$OPT_PATH" 2>/dev/null || printf '%s' "$OPT_PATH")
+      [ "$src" != "$dst" ] || bnr_die "source and destination are the same file: $OPT_PATH"
+      mkdir -p "$(dirname "$OPT_PATH")"
       bnr_log "copying $OPT_IMAGE to $OPT_PATH"
       cp --sparse=always "$OPT_IMAGE" "$OPT_PATH"
     fi

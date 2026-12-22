@@ -87,6 +87,7 @@ the OOBE/setup flow is the stock macOS 27 Setup Assistant.
 | `build/bnr/combined.img` | The macOS disk (System/Data/Preboot + iSC) |
 | `build/esp.img` | The UEFI ESP with Gatehouse, kernel, ADT, config, trust cache and kexts |
 | `build/service/` | Linux kernel, musl, lavapipe, reims-vgpu and service initramfs |
+| `build/cctools/` | cctools-port ld64 and its bundled libdispatch, built from source |
 | `build/run/` | Serial, QEMU and Lantern logs |
 | `build/bnr/venv/` | Private Python venv with `cryptography` and `lzfse` if needed |
 

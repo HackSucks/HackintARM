@@ -33,12 +33,14 @@ Install the package named in the hint or use the list in
 
 ### `assemble: '...' not found; the injected kexts need cctools-port's ld64`
 
-`buildnrun` needs cctools' `aarch64-apple-darwin-ld` to build the kexts.
-`ld64.lld` is not a reliable replacement.
+`buildnrun` builds cctools' `aarch64-apple-darwin-ld` from source in the
+`deps` stage (`tools/bnr/build-cctools.sh`). `ld64.lld` is not a reliable
+replacement.
 
-- Put `aarch64-apple-darwin-ld` on `PATH`, or
-- set `LD=/path/to/aarch64-apple-darwin-ld` in the environment before running
-  `buildnrun` or `tools/bnr/assemble.sh`.
+- Re-run `./buildnrun run deps -y` to build it into `build/cctools`, or
+- put `aarch64-apple-darwin-ld` on `PATH`, or
+- set `LD=/path/to/aarch64-apple-darwin-ld` before running `buildnrun` or
+  `tools/bnr/assemble.sh`.
 
 The check happens before the large disk image write, so you can fix it and
 re-run without losing the image step.
@@ -70,8 +72,10 @@ root image alone is ~13.4 GiB. If a download/decrypt was interrupted:
 
 1. Free space (safe candidates: old test images, old root images in another
    work directory, build caches).
-2. Delete only partial files (`*.part`).
-3. Re-run the wizard. Completed IPSW members are kept and the fetch resumes.
+2. Delete only partial files (`*.part` and AEA checkpoint files `*.part.state`).
+3. Re-run the wizard. Completed IPSW members are kept, stored members resume
+   from their `.part` file, and AEA decryption resumes from its last completed
+   cluster checkpoint (a `.state` sidecar beside the partial output).
 
 !!! danger "Do not delete your only working images"
 
