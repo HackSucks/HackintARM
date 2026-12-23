@@ -18,6 +18,8 @@ keep a serial console attached.
 
 - Raspberry Pi 5 with a BCM2712 SoC (2/4/8/16 GB models use the same
   `machines/pi5` description; RAM size is read from firmware at boot).
+- A 64-bit Linux installation on the Pi 5 itself (for example Raspberry Pi OS)
+  to run the build.  The board build is not supported from a separate Linux PC.
 - A Pi 5 UEFI firmware setup that can start `\EFI\BOOT\BOOTAA64.EFI` from a
   FAT32 EFI System Partition.  The ESP may live on microSD, USB or NVMe as
   long as the firmware can see it.
@@ -32,7 +34,8 @@ keep a serial console attached.
 
 ## Build the Pi 5 images
 
-From the repository root on a Linux host:
+Build on the Raspberry Pi 5 itself, under a 64-bit Linux distribution such as
+Raspberry Pi OS.  From the repository root:
 
 ```bash
 ./buildnrun -s build.machine=pi5
