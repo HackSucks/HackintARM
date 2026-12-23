@@ -377,3 +377,5 @@ For an interrupt-driven device, verify both MSI-X and the INTx fallback.
 - [ ] `make -C trestle test`, `make -C trestle adt-diff` and `ci/build.sh` pass.
 - [ ] A QEMU boot with the new device reaches `launchd` without a data abort.
 - [ ] The test covers a descriptor chain and both interrupt paths.
+
+Board-specific backends: [boards-rpi.md](boards-rpi.md) (Raspberry Pi 5: microSD and NVMe).

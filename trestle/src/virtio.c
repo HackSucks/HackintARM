@@ -520,6 +520,8 @@ static void virtio_notify_queue(trestle_virtio_dev *v, u32 qidx)
 
     if (qidx >= v->max_queues || qidx >= TRESTLE_VIRTIO_MAX_QUEUES)
         return;
+    if (v->deferred_mask & (1u << qidx))
+        return;                     // the class pulls from this queue
     q = &v->queues[qidx];
     if (!q->enable || !q->size || !q->desc || !q->avail || !q->used)
         return;
@@ -563,6 +565,84 @@ static void virtio_notify_queue(trestle_virtio_dev *v, u32 qidx)
         v->isr |= 1u;
         trestle_pci_raise(&v->pci, q->msix_vector);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device-initiated queues (see virtio.h).
+// ---------------------------------------------------------------------------
+void trestle_virtio_set_deferred(trestle_virtio_dev *vdev, u32 queue_mask)
+{
+    if (vdev)
+        vdev->deferred_mask = queue_mask;
+}
+
+static trestle_virtio_queue *virtio_running_queue(trestle_virtio_dev *v,
+                                                  u32 qidx)
+{
+    trestle_virtio_queue *q;
+
+    if (!v || qidx >= v->max_queues || qidx >= TRESTLE_VIRTIO_MAX_QUEUES)
+        return 0;
+    q = &v->queues[qidx];
+    if (!q->enable || !q->size || !q->desc || !q->avail || !q->used)
+        return 0;
+    return q;
+}
+
+void trestle_virtio_queue_complete(trestle_virtio_dev *vdev, u32 qidx,
+                                   u16 head, u32 used_len)
+{
+    trestle_virtio_queue *q = virtio_running_queue(vdev, qidx);
+    u8 used[8];
+
+    if (!q)
+        return;
+    vwr32(used + 0, head);
+    vwr32(used + 4, used_len);
+    trestle_dma_write(q->used + 4ull + (u64)(q->last_used % q->size) * 8ull,
+                      used, 8);
+    q->last_used++;
+    trestle_dma_write(q->used + 2, &q->last_used, 2);
+}
+
+int trestle_virtio_queue_take(trestle_virtio_dev *vdev, u32 qidx, u16 *head,
+                              trestle_virtio_buf *bufs, u32 *nbufs)
+{
+    trestle_virtio_queue *q = virtio_running_queue(vdev, qidx);
+    u8 b2[2];
+    u16 avail_idx, h;
+
+    if (!q || !head || !bufs || !nbufs)
+        return -1;
+    trestle_dma_read(q->avail + 2, b2, 2);
+    avail_idx = vrd16(b2);
+    if (q->last_avail == avail_idx)
+        return -1;
+    trestle_dma_read(q->avail + 4ull + (u64)(q->last_avail % q->size) * 2ull,
+                     b2, 2);
+    h = vrd16(b2);
+    q->last_avail++;
+    *head = h;
+    *nbufs = 0;
+    if (virtio_walk_chain(vdev, q, q->desc, q->size, h, 0, bufs, nbufs) != 0) {
+        trestle_virtio_queue_complete(vdev, qidx, h, 0);
+        return -2;
+    }
+    return 0;
+}
+
+void trestle_virtio_queue_kick(trestle_virtio_dev *vdev, u32 qidx)
+{
+    trestle_virtio_queue *q = virtio_running_queue(vdev, qidx);
+    u8 b2[2];
+
+    if (!q)
+        return;
+    trestle_dma_read(q->avail + 0, b2, 2);
+    if (vrd16(b2) & 1u)
+        return;                     // VRING_AVAIL_F_NO_INTERRUPT
+    vdev->isr |= 1u;
+    trestle_pci_raise(&vdev->pci, q->msix_vector);
 }
 
 // ---------------------------------------------------------------------------

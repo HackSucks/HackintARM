@@ -11,6 +11,7 @@
  * beyond the device tree we *hand* to the kernel.
  */
 #include "gh.h"
+#include "board/board_rpi.h"
 #include "config.h"
 #include "shadow.h"
 #include "version.h"
@@ -2251,6 +2252,7 @@ unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 	gh_uart_init();
 	banner();
 	dump_config_tables();
+	gh_board_rpi_early(st);
 
 	load_and_jump();
 

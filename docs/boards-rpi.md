@@ -1,0 +1,396 @@
+# Raspberry Pi boards
+
+The storage backends and board detection for the Raspberry Pi 5 family live in
+`gatehouse/src/board/`. They implement the contract in
+[backends.md](backends.md): physical hardware is presented to macOS as
+virtio-blk functions, and nothing below Gatehouse's root complex knows about
+PCI.
+
+> **Status: written against Raspberry Pi's published sources and tested against
+> register-level simulators. Never run on a board.** Section
+> [What is and is not verified](#what-is-and-is-not-verified) lists exactly
+> what that means. Treat the first boot as bring-up, not as a regression.
+
+## Which boards
+
+| Board | SoC | Status |
+|---|---|---|
+| Pi 5, 2 / 4 / 8 / 16 GB | BCM2712 (C0, C1, D0), 4x Cortex-A76 | supported: `machines/pi5` |
+| CM5, CM5 Lite, Pi 500 | BCM2712 | same SoC; storage wiring differs, not covered |
+| Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | **not supported** |
+
+**Pi 4 (BCM2711, Cortex-A72).** Not covered by this drop, and no longer ruled
+out by the 16 KiB-granule floor now that the project supports a 4 KiB granule.
+What carries over: the SD driver has an unverified BCM2711 `emmc2` table entry
+(`sdhci_cfg_bcm2711_emmc2`), and `xhci_poll`, `usb_hid` and virtio-input are
+controller-agnostic. What does not: it needs its own `machines/pi4` (GIC-400,
+BCM2711 map), the Pi 4's USB is a VL805 xHCI behind PCIe (a standard PCI
+function, not RP1), its PCIe root complex is a different BCM2711 programming
+model from the BCM2712 one in `brcm_pcie.c`, and there is no NVMe path (no
+storage on its PCIe). Verify `ID_AA64MMFR0_EL1.TGran4` on the board.
+
+**One machine file for the whole family.** Raspberry Pi's device trees for C0/C1
+and D0 differ in GPIO naming, pinctrl and the VideoCore compatible
+(`bcm2712d0-pinctrl`, `bcm2712d0-aon-pinctrl`, `bcm2712d0-vc6`). The nodes the
+backends depend on (`sdio1`, `pcie1`, the GIC, the UART) are identical, and RAM
+size is read from the firmware memory map at boot. So 2/4/8/16 GB and both
+steppings use `machines/pi5`. `rpi_detect.c` still identifies the stepping, from
+those `bcm2712d0` compatible strings and not from RAM size, and logs it, so a
+stepping-specific workaround has somewhere to hook in. BCM2712 C0 and C1 cannot
+be told apart from the device tree and are reported as `C0/C1`.
+
+## Files
+
+| File | Role |
+|---|---|
+| `rpi_hw.h` | MMIO, microsecond clock, `dc civac` DMA sync, with a host-test switch |
+| `rpi_detect.{h,c}` | revision code and firmware-DT decoding: SoC, stepping, RAM class |
+| `sdhci_brcm.{h,c}` | microSD as a `trestle_block_ops` (polled PIO) |
+| `brcm_pcie.{h,c}` | adopt a trained BCM2712 PCIe link, program windows, map the NVMe BAR |
+| `nvme_poll.{h,c}` | NVMe as a `trestle_block_ops` (polled, one I/O queue) |
+| `xhci_poll.{h,c}` | polled xHCI host driver: root-port enumeration, control and interrupt-IN transfers |
+| `usb_hid.{h,c}` | HID boot-protocol keyboard and mouse reports -> Linux input events |
+| `usb_msc.{h,c}` | USB mass storage (Bulk-Only Transport + SCSI) as a `trestle_block_ops` |
+| `board_rpi.{h,c}` | detection at boot, registration into virtual slots, the input poll |
+
+Outside `src/board/`: `trestle/src/virtio_input.c` (a virtio-input device class,
+plus a device-initiated-queue API in `virtio.c`) and the hooks below.
+
+Hooks outside `src/board/`: two lines in `gatehouse/src/main.c`
+(`gh_board_rpi_early`), one in `gatehouse/src/pci.c`
+(`gh_board_rpi_register_devices`), `gh_pci_poll()` (see
+[USB input](#usb-keyboard-and-mouse)), and a Makefile rule. The board files are
+compiled with `-mgeneral-regs-only -fno-vectorize -fno-slp-vectorize`
+because they run in the EL2 trap path with the MMU off, where the optimiser's
+auto-vectorised `q`-register accesses are not safe; the rule is in the Makefile
+and the host-test build does not need it.
+
+## What registers where
+
+| Virtual slot | Backed by | Needs |
+|---|---|---|
+| 1 | NVMe on the external PCIe x1 connector (`pcie1`, 0x10_00110000) | link trained by firmware |
+| 2 | microSD (`sdio1`, 0x10_00FFF000, cfg 0x10_00FFF400) | a card |
+| 3 | USB keyboards, virtio-input (RP1 xHCI) | RP1's PCIe link trained by firmware |
+| 4 | USB mice, virtio-input (RP1 xHCI) | same |
+| 5 | a USB drive, virtio-blk (RP1 xHCI) | a drive present at boot; see [USB mass storage](#usb-mass-storage-and-hot-plug) |
+
+Either, both or neither may be present; each fails independently and logs why.
+Which one macOS boots from is a property of the volume.
+
+Both init paths run from `gh_pci_init()`, before the jump, still under UEFI (MMU
+and caches on). The read/write callbacks run later in the EL2 trap path (MMU
+and caches off). Everything is written to be correct in both, which is why all
+DMA buffers are cleaned and invalidated by VA around every device access.
+
+## The addresses
+
+Raspberry Pi's device tree prints peripheral addresses as 32-bit *child*
+addresses of `soc@107c000000`, whose `ranges` map them to `0x10_xxxxxxxx`.
+The CPU sees the latter. The earlier `machines/pi5/machine.toml` carried the
+child addresses (GIC at `0x7FFF9000`); it now carries physical ones
+(`0x10_7FFF9000`). If you change a number, keep this in mind: copying from
+`bcm2712.dtsi` verbatim is wrong.
+
+| What | Physical address | Source |
+|---|---|---|
+| GIC-400 distributor / CPU interface | 0x10_7FFF9000 / 0x10_7FFFA000 | `gicv2@7fff9000` |
+| Console (PL011, "uart10") | 0x10_7D001000 | `serial@7d001000` |
+| SDHCI (microSD) | 0x10_00FFF000, cfg +0x400 | `mmc@fff000`, `sdio1` |
+| PCIe1 controller | 0x10_00110000 | `pcie@110000` |
+| PCIe1 outbound memory (CPU -> PCI 0) | 0x1B_00000000 | `ranges` of `pcie1` |
+| PCIe1 inbound (PCI 0x10_0000_0000 -> CPU 0, 64 GiB) | | `dma-ranges` of `pcie1` |
+
+The guest-visible *virtual* windows in `machine.toml` (ECAM, BAR apertures,
+Lantern, AES, RTC) are placed in gaps no node of Raspberry Pi's trees uses.
+They are guest-only (stage 2 traps them; EL2 never touches them), so a wrong
+choice shadows hardware the guest cannot use anyway, but they are marked
+`VERIFY` and should be checked with a bench scan.
+
+## Backends
+
+### SD (`sdhci_brcm`)
+
+Standard SDHCI 3.0 register file plus the brcmstb `SDIO_CFG` wrapper
+(pin select = SD, card-detect override when no card-detect is seen). Base clock
+200 MHz. Identification (CMD0/8/55+41/2/3/9/7), 4-bit bus, then 25 MHz, or
+50 MHz High Speed if CMD6 reports it. Polled PIO through the buffer data port:
+no DMA, so no cache or bounce-buffer question on this path at all, and no
+interrupts to route. Throughput is the cost.
+
+- **Rails are the platform's.** The driver never touches the `SD_PWR_ON` /
+  `SD_IOVDD_SEL` regulators. If firmware left the card in 1.8 V (UHS)
+  signalling, that is detected before the controller reset and preserved, since
+  a card stays at 1.8 V until power-cycled. Speeds above 50 MHz, DDR and tuning
+  are not implemented.
+- A write does not return until the card is back in Transfer state.
+  `flush` confirms idle (SD has no flush command).
+
+### PCIe (`brcm_pcie`)
+
+**Adopts, does not cold-start.** It checks the controller is a root port with
+the link up, then always programs its own windows (one outbound, one inbound
+`BAR1`, with the BCM7712 UBUS remap), sets up the root port as a bridge on
+buses 0 -> 1, finds an NVMe (class 01:08:02) at 01:00.0, sizes and assigns
+BAR0, and enables memory decode and bus mastering with INTx masked.
+
+The cold sequence (rescal/bridge reset, PHY MDIO programming, PERST timing,
+link training) is deliberately **not** here: it is PHY-specific, cannot be
+validated without the board, and a partly right version hangs the machine.
+Firmware must train the link: `dtparam=pciex1` in `config.txt` for Raspberry
+Pi's firmware, or a UEFI that brings it up for NVMe boot. If it did not,
+`brcm_pcie_adopt_nvme()` returns `BRCM_E_NOLINK` before touching any endpoint
+register, and the log says so.
+
+DMA addressing: the endpoint must DMA to `cpu_phys + 0x10_0000_0000` with the
+inbound window programmed here; `brcm_pcie_dma_offset()` returns that and
+`nvme_poll_init()` takes it.
+
+### NVMe (`nvme_poll`)
+
+Disable, set up admin queues, enable (CC: 64 B SQE, 16 B CQE, 4 KiB pages),
+Identify, create one I/O CQ and SQ (16 entries, interrupts off), Identify
+namespace 1. Polled completion, phase tag, one command in flight. A transfer is
+at most two 4 KiB pages (PRP1+PRP2, no PRP list) through a page-aligned
+bounce area inside the object. 512 B and 4 KiB logical blocks are supported;
+`num_blocks` is always in 512 B units and sub-block writes on a 4 KiB namespace
+are read-modify-write. Flush is issued only if the controller reports a
+volatile write cache. The controller is reset first, which also stops anything
+firmware's own NVMe driver left running.
+
+### USB keyboard and mouse
+
+On a Pi 5 the USB-A ports are not on the SoC: they hang off the RP1
+southbridge, a PCIe endpoint (`1de4:0001`) on the `pcie2` link. RP1 is a
+multi-function ASIC, not a standard xHCI function, so macOS's own xHCI driver
+cannot be pointed at it, and with no IOMMU a guest would program raw physical
+DMA addresses. So the USB is driven from EL2 and the guest sees virtio-input,
+which the macOS kernel collection already has front ends for
+(`AppleVirtIOInputKeyboard`, `AppleVirtIOInputMouse`):
+
+```
+RP1 xHCI (DWC3) -> xhci_poll -> usb_hid -> trestle virtio-input -> macOS
+```
+
+- **`brcm_pcie_adopt()`** on `pcie2` finds RP1 and assigns its BARs (64-bit
+  BARs included). BAR1 is the 4 MiB peripheral block; the two DWC3 xHCI cores
+  are at BAR1 + 0x200000 and + 0x300000 (`rp1.dtsi`).
+- **`xhci_poll`** resets each controller, sets up the command, event and
+  transfer rings, enumerates root-port devices (USB 2 port reset, USB 3 warm
+  reset if it did not train), reads descriptors, and starts an interrupt-IN
+  endpoint for each *boot-protocol* HID interface. It handles 32- and 64-byte
+  contexts, EP0 resizing for full-speed devices, and recovery from the stalled
+  `SET_IDLE` many keyboards produce. For the DWC3 core it checks `GSNPSID` and
+  forces host mode in `GCTL` if firmware did not.
+- **`usb_hid`** decodes 8-byte keyboard and 3/4-byte mouse reports into Linux
+  `KEY_*`/`BTN_*`/`REL_*` events (releases, then modifiers, then presses; a
+  rollover-error report is ignored).
+- **virtio-input** is a new Trestle class. Its event queue is
+  device-initiated: the guest parks empty 8-byte buffers and the device fills
+  one per event. That needed three small additions to the virtio transport
+  (`trestle_virtio_queue_take/complete/kick`) so the class, not the notify
+  path, owns that queue. A keyboard and a mouse are two devices.
+
+**When the USB is serviced.** Nothing arms a timer and nothing takes an
+interrupt: XNU runs with `HCR_EL2.IMO/FMO` clear, so EL2 does not see its
+interrupts. `gh_pci_poll()` is called where EL2 already gets control: the idle
+WFI trap (next to the Lantern and AES polls) and after every virtual-PCI MMIO
+access. It does a try-lock, so a core already in the root complex is never
+waited on, and is rate-limited to 500 Hz. It logs only when the topology
+changes (a device appearing or going away). The consequence: input
+is delivered promptly while the guest idles or touches virtio, and is delayed
+if it runs flat out without either. If that shows up, the next step is a real
+interrupt (RP1 MSI-X -> MIP -> a group the guest does not own).
+
+**Limits of the USB input path:**
+- **No hubs.** A keyboard with a built-in hub, or a hub on a port, is logged
+  and ignored (a composite dongle that is one device works).
+- **Boot protocol only**: no report descriptors, so no wheel on mice that
+  only report it in report mode, no media keys, no absolute devices.
+- No LED output (CapsLock / NumLock lights), no key-repeat (the guest does it).
+- An interrupt endpoint that errors is dropped rather than recovered; unplug
+  and replug brings it back.
+
+### USB mass storage and hot-plug
+
+**Hot-plug.** `xhci_poll()` services the root ports as well as the event ring.
+A connect is debounced (the line must be quiet for 100 ms), then the device is
+reset and enumerated; a disconnect disables its slot and tells the consumer
+that its endpoints are gone, so a key or mouse button the device was holding
+down is released in the guest. A quick unplug-and-replug between two polls is
+treated as both. A device that fails to enumerate is not retried until it is
+unplugged. Memory is never freed: each per-device page is allocated the first
+time its slot is used and reused after, so any number of plug cycles fit in
+the fixed pool (the tests run twelve and check the pool does not grow).
+**An enumeration runs inside the poll** and takes tens of milliseconds, with
+the PCI lock held. That is a visible hiccup for one core, once, per plug.
+
+**Mass storage.** A Bulk-Only interface (class 8, subclass 6, protocol 0x50)
+is bound to a pair of bulk endpoints, and `usb_msc` speaks SCSI over it:
+INQUIRY, TEST UNIT READY with REQUEST SENSE until the unit is ready (it waits
+up to about six seconds for spin-up and clears a unit attention),
+READ CAPACITY (10, or 16 above 2 TiB), READ/WRITE (10 or 16), and SYNCHRONIZE
+CACHE. 512 B and 4 KiB logical blocks are supported; Trestle always sees 512 B
+sectors, with read-modify-write for partial 4 KiB blocks. Each command moves up
+to 32 KiB through a bounce area; a transfer is one TD of page-sized TRBs so it
+never crosses a 64 KiB boundary. Errors follow the Bulk-Only recovery rules: a
+stalled endpoint is cleared (ClearFeature, Reset Endpoint, Set TR Dequeue
+Pointer) and the status read again; a phase error or a bad status block runs a
+Bulk-Only Mass Storage Reset. A drive without a write cache that rejects
+SYNCHRONIZE CACHE is treated as having nothing to flush.
+
+**What the guest sees.** The drive is registered as a virtio-blk function (slot
+5) **if one is plugged in when the machine boots**, because the guest reads the
+capacity once. Then:
+- **Unplug**: every I/O fails (the guest sees an I/O error), nothing hangs.
+- **Replug the same drive** (or one of the same size, on either controller):
+  it is re-attached and I/O works again.
+- **A different size**, or **a drive first plugged in after boot**: it is
+  logged and not exposed. Adding a disk to a running guest needs a virtio
+  configuration change the guest's driver is not known to follow; plug the
+  drive in before power-on if you want it in macOS.
+
+**Limits.** One mass-storage device (the first found; a second is ignored).
+LUN 0 only. **Bulk-Only, not UAS:** UAS drives fall back to Bulk-Only, which
+the USB spec requires them to offer, but throughput is whatever BOT gives on
+one command in flight, a fraction of what the port can do. Devices that need
+Linux's `usb-storage` quirks are not handled. A drive that stops answering
+(a bulk transfer outstanding for five seconds) is marked dead until replugged.
+
+## Bring-up checklist
+
+Read the serial log (the 3-pin debug connector, 115200). In order:
+
+1. `board: Raspberry Pi, SoC BCM2712, stepping ...` and the revision. If absent,
+   the firmware did not pass a device tree in the EFI configuration table.
+2. A data abort *before* any `board:` storage line means UEFI does not map
+   `0x10_00FFF000` / `0x10_00110000` / `0x1B_00000000` as Device memory. The
+   init code runs under UEFI's MMU. Map them in the platform, or move init
+   later.
+3. `microSD ... code -4` is `SDHCI_E_NOCARD`; `-1` is a timeout. Compare against
+   the codes in `sdhci_brcm.h`.
+4. `NVMe ... code -2` is `BRCM_E_NOLINK` (firmware did not train the link),
+   `-3` no device, `-4` not NVMe, `-5` BAR.
+5. `board: RP1 BAR1 (cpu)`, `usb: DWC3 GSNPSID` (0x5533xxxx for DWC3), and
+   per device `usb: device on port`, `usb: HID device vid:pid` or
+   `usb: mass-storage device vid:pid`, then `board: USB disk` with its sector
+   count. A missing line
+   there tells you which step failed: `usb: device setup failed` carries the
+   xHCI completion code (4 = transaction error, 6 = stall, 17 = parameter).
+6. Then the guest: `virtio-blk slot 1/2 <- ...`, `virtio-input slot 3/4 <- ...`,
+   `virtio-blk slot 5 <- USB disk` and the usual `hello, launchd`. After boot,
+   `board: USB disk removed` / `re-attached` and `usb: device removed from port`
+   mark hot-plug events.
+
+If any of the "unverified" items below turns out wrong on silicon, the failure
+should be loud and local (a code in the log), not a hang. The one exception is
+step 2.
+
+## What is and is not verified
+
+Verified here, by `make -C gatehouse/tests/board` (all pass):
+
+- Revision-code and firmware-DT decoding, including a D0 tree on an 8 GB board
+  (stepping is not inferred from RAM), a Pi 4 tree recognised but reported as
+  not supported by this drop, and
+  malformed trees rejected.
+- The SD driver against a register-level SDHCI + SD card model: SDHC and SDSC,
+  CSD v1/v2 capacity, High Speed and 25 MHz fallback, a card left at 1.8 V,
+  absent card, error recovery, multi-chunk transfers, bounds.
+- The PCIe adoption and NVMe driver against a model of the BCM2712 controller,
+  an NVMe endpoint and an NVMe controller that is strict about queue alignment,
+  PRP rules, inbound-window addressing, BAR decode and phase tags: 512 B and 4 KiB
+  namespaces, queue wrap, controller left enabled by firmware, link down, wrong
+  class, I/O errors, flush with and without a write cache. Six deliberate
+  mutations of the driver (drop the DMA offset, wrong initial phase, skip the
+  outbound window, drop bus mastering, skip read-modify-write, wrong inbound size
+  encoding) each fail the suite.
+- Everything compiles for `aarch64-windows` with Gatehouse's flags and `-Werror`
+  through the real Makefile rules, with no SIMD in the board objects, and
+  `machines/pi5` loads, generates `gh_machine.h` and the Trestle tables, and
+  builds an ADT.
+
+- The xHCI driver against a register-level xHCI controller with USB devices
+  behind it (LS keyboard, FS mouse needing an EP0 resize, SS composite dongle
+  needing a warm reset, a hub and a mass-storage device that must be ignored),
+  with 32- and 64-byte contexts, a stalled `SET_IDLE`, the interrupt ring and
+  the 256-entry event ring wrapped several times, and `ERDP` tracking. The
+  model is strict about cycle bits, Link TRB toggling, context layout, halted
+  endpoints and the "write 1 to PED disables the port" trap. Ten deliberate
+  mutations of the driver (no `TC` on the Link TRB, no cycle toggle, wrong
+  context stride, no stall recovery, writing `PED`, no `ERDP` update, a missing
+  DMA offset, skipping `SET_PROTOCOL`, skipping the EP0 resize, wrong
+  full-speed interval) each fail the suite.
+- Hot-plug against the simulator: a connect is not enumerated until it has
+  settled for 100 ms; unplug releases the slot and reports the endpoints gone;
+  twelve plug/unplug cycles leave the memory pool exactly where the first
+  left it; an unplug-and-replug between polls, a bouncing connector, a device
+  that fails to configure (no retry storm, a good device afterwards works) and
+  a hub that is ignored and then removed.
+- Mass storage against a Bulk-Only SCSI disk model: a unit that reports unit
+  attention then not-ready before it comes ready; 512 B and 4 KiB blocks; a
+  more-than-2 TiB drive (READ CAPACITY 16, 16-byte CDBs) alongside ordinary
+  10-byte ones; transfers of one, 63, 64, 65 and 200 sectors and at the very end
+  of the disk; a failed write, a bulk-IN stall mid-data, a CSW phase error
+  (Reset Recovery), a missing SYNCHRONIZE CACHE, a unit that never gets
+  ready; I/O failing cleanly after unplug and working after replug with the
+  data intact. The model also enforces what a real xHC does: TRBs that cross 64
+  KiB, an IN TD without ISP, a Reset Endpoint on an endpoint that is not halted,
+  and a device that has no data stalling bulk-IN instead of inventing a short
+  packet. Twelve deliberate mutations of the new code (no chain bit on a
+  multi-page TD, no ISP, an unneeded Reset Endpoint, no halt recovery, no
+  16-byte CDBs, a 4 KiB partial write that skips the read, an unscaled 4 KiB
+  capacity, no debounce, no teardown on unplug, endpoint entries never freed,
+  no replug handling, pages never reused) each fail the suite.
+- RP1 adoption (multi-BAR sizing and assignment, 64-bit BARs, an I/O BAR
+  skipped, an oversize BAR refused) feeding that xHCI driver at BAR1 + 0x200000.
+- The HID decoder (ordering, rollover, all the table's letter keys distinct),
+  descriptor parsing (composite devices, hubs, truncation) and interval math.
+- Trestle's virtio-input: config pages the way Linux's and macOS's front ends
+  read them, event delivery into parked buffers, a deferred queue that a
+  notify does *not* drain, no-interrupt suppression, overflow, reset.
+
+**Not verified, and the simulators are my own models, so passing them proves
+the logic and the sequencing, not the silicon:**
+
+- Any hardware behaviour. Register values for BCM2712's SDHCI wrapper and PCIe
+  window registers are from Linux's `sdhci-brcmstb.c` and `pcie-brcmstb.c`
+  (rpi-6.12.y), not from a datasheet (there is no public BCM2712 datasheet; Linux is the reference).
+- Whether UEFI maps the peripherals the init path touches (checklist step 2),
+  and whether PCIe DMA on this SoC needs the cache maintenance used (assumed
+  non-coherent, so every buffer is cleaned/invalidated).
+- That the unrouted pcie0 ranges and the peripheral-slice gap chosen for virtual
+  windows are free.
+- `make -C trestle adt-diff` was not run to completion (the test binary
+  segfaults in this sandbox on the stock QEMU machines too).
+- Whole-image link and boot: only the objects were built, not the PE.
+- **RP1 on real hardware.** The xHCI offsets, the DWC3 host-mode assumption and
+  the state UEFI leaves RP1 in are from `rp1.dtsi` and the Linux `dwc3` driver,
+  not from a board. The community UEFI lists RP1 USB as working, which makes
+  the link and the controller likely to be up, not certain to be adoptable.
+- **That macOS accepts these virtio-input devices.** The front ends are named in
+  the repo's kernel-collection notes; the events here follow the virtio spec and
+  QEMU's evdev conventions, but no guest has seen them.
+- **That a poll trigger arrives often enough.** See "When the USB is serviced".
+  Mass-storage I/O is not affected (it runs inside the guest's own virtio
+  request), but hot-plug detection and keyboard latency are.
+- **Real drives.** Bulk-Only quirks (drives that need a delay after reset, that
+  answer INQUIRY oddly, that stall on SYNCHRONIZE CACHE, bridges that claim a
+  block size they do not use) are exactly what a simulator cannot show.
+  Throughput is unmeasured.
+- BCM2712 D0 PCIe "chicken bits" (`AXI_INTF_CTRL`, QoS timing) that Linux sets
+  for sustained DMA are not set; a polled, single-queue device does not need
+  them, but it is the first suspect if D0 shows DMA stalls under load.
+
+## Next steps, in the order I would take them
+
+1. Boot once with the SD backend only. It has the fewest dependencies. Input
+   can wait: XNU's serial console works without it.
+2. PCIe cold bring-up, ported from `brcm_pcie_setup()` in Linux, so NVMe does
+   not depend on firmware having trained the link.
+3. SD: SDMA/ADMA2 (needs the same DMA offset story as NVMe), then UHS-I.
+4. NVMe: a PRP list for larger transfers and several in-flight commands.
+5. USB: hubs, UAS (the fast mass-storage protocol), an interrupt-driven path to
+   replace the poll triggers, and a way to add a disk after boot.
+6. A second SD/eMMC-style controller (`sdio2`, the Wi-Fi SDIO) only if wanted;
+   it is not storage.

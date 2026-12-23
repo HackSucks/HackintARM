@@ -23,7 +23,7 @@ CFLAGS  := $(TARGETFLAGS) -ffreestanding -fno-stack-protector -fno-builtin \
 SRCS := src/main.c src/boot.c src/adt.c src/machines.c src/platform.c \
         src/platform_nodes.c src/nvram.c src/rtc.c src/pmgr.c src/panic.c \
         src/aprr.c src/pcie.c src/pauth.c src/pci.c src/virtio.c \
-        src/virtio_blk.c
+        src/virtio_blk.c src/virtio_input.c
 OBJS := $(SRCS:.c=.o)
 HDRS := $(wildcard include/*.h)
 
@@ -69,7 +69,7 @@ src/machines.o: $(MACHINES_INC)
 MODEL_SRCS := src/boot.c src/adt.c src/machines.c src/platform.c \
               src/platform_nodes.c src/nvram.c src/rtc.c src/pmgr.c \
               src/panic.c src/aprr.c src/pcie.c src/pauth.c src/pci.c \
-              src/virtio.c src/virtio_blk.c
+              src/virtio.c src/virtio_blk.c src/virtio_input.c
 
 .PHONY: all clean test coff adt-diff
 all: $(LIB)
@@ -107,11 +107,13 @@ $(COFF_LIB): $(SRCS) $(HDRS) $(MACHINES_INC)
 # descriptions are freestanding but link against the host libc without pulling
 # in a machine dependency: only src/main.c reads the machine's clock, and the
 # tests supply their own.
-test: tests/nvram_test tests/adt_test tests/pauth_test tests/pcie_test
+test: tests/nvram_test tests/adt_test tests/pauth_test tests/pcie_test \
+      tests/input_test
 	./tests/nvram_test
 	./tests/adt_test
 	./tests/pauth_test
 	./tests/pcie_test
+	./tests/input_test
 
 # Cross-check Trestle's bring-up tree against the one
 # gatehouse/dt/build_adt.py generates for the same machine -- the tree Gatehouse
@@ -143,6 +145,11 @@ tests/pcie_test: tests/pcie_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_ALL)
 	      -DMACHINES_INC='"machines_all.inc"' \
 	      tests/pcie_test.c $(MODEL_SRCS) -o $@
 
+tests/input_test: tests/input_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_ALL)
+	$(CC) -O2 -g -Wall -Wextra -Iinclude -Ibuild \
+	      -DMACHINES_INC='"machines_all.inc"' \
+	      tests/input_test.c $(MODEL_SRCS) -o $@
+
 # Builds the whole tree for the bring-up machine, checks the properties the
 # boot path depends on, exercises the device models' MMIO, and (given a path)
 # writes the serialised tree out so tools/adt_diff.py can compare it with
@@ -153,6 +160,6 @@ tests/adt_test: tests/adt_test.c $(MODEL_SRCS) $(HDRS) $(MACHINES_ALL)
 	      tests/adt_test.c $(MODEL_SRCS) -o $@
 
 clean:
-	rm -f $(OBJS) $(LIB) tests/nvram_test tests/adt_test tests/pauth_test tests/pcie_test
+	rm -f $(OBJS) $(LIB) tests/nvram_test tests/adt_test tests/pauth_test tests/pcie_test tests/input_test
 	rm -f $(MACHINES_INC) $(MACHINES_ALL) $(MACHINE_STAMP)
 	rm -rf build/coff $(COFF_LIB)

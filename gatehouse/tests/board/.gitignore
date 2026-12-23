@@ -1,0 +1,7 @@
+test_detect
+test_sd
+test_nvme
+test_hid
+test_xhci
+test_rp1
+test_msc

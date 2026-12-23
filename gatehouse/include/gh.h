@@ -89,6 +89,7 @@ void gh_pci_init(void);
 int  gh_pci_owns(u64 ipa);
 int  gh_pci_mmio(u64 ipa, u32 size, int is_write, u64 *value);
 int  gh_pci_ecam_hit(u64 lo, u64 hi);
+void gh_pci_poll(void);
 
 /* pac.c - first-fetch PAC patch-out and the rare HVC emulation path. */
 int  gh_pac_rewrite_page(u64 pa, u64 va, int is_user);

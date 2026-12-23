@@ -53,15 +53,26 @@ ifdef AES_TRACE
 CFLAGS += -DGH_AES_TRACE=1
 endif
 
+# Board backends (Raspberry Pi: SD, NVMe over PCIe, board detection).  They run
+# in the EL2 trap path with the MMU off, so they are built without SIMD (see
+# the %.o rule for src/board below and docs/boards-rpi.md).
+BOARD_SRCS := src/board/rpi_detect.c src/board/sdhci_brcm.c \
+              src/board/brcm_pcie.c src/board/nvme_poll.c \
+              src/board/xhci_poll.c src/board/usb_hid.c \
+              src/board/usb_msc.c \
+              src/board/board_rpi.c
+
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
-        src/pci.c src/shadow.c src/shadow_core.c src/picker.c src/audio.c
+        src/pci.c src/shadow.c src/shadow_core.c src/picker.c src/audio.c \
+        $(BOARD_SRCS)
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o
 OBJS := $(SRCS:.c=.o) src/jump.o src/el2.o $(PAUTH_OBJ)
-HDRS := $(wildcard include/*.h) $(wildcard src/*.h) $(TRESTLE_INCLUDES)
+HDRS := $(wildcard include/*.h) $(wildcard src/*.h) $(wildcard src/board/*.h) \
+        $(TRESTLE_INCLUDES)
 
 # The machine the loader is built for.  Gatehouse is built for one machine at a
 # time (buildnrun/CI and ci/build.sh pass MACHINE=<id>); its front-end
@@ -120,6 +131,13 @@ trestle-coff:
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# EL2 code that touches Device memory must not contain SIMD loads/stores: the
+# optimiser otherwise vectorises byte loops into q-register accesses.
+# (-mstrict-align is already in CFLAGS.)  More specific than %.o, so it wins.
+src/board/%.o: src/board/%.c $(HDRS)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize \
+	    -c $< -o $@
 
 src/jump.o: src/jump.S
 	$(CC) $(TARGETFLAGS) -c $< -o $@

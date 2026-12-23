@@ -96,6 +96,7 @@ typedef struct trestle_virtio_dev {
     u32 max_queue_size;
     trestle_virtio_queue queues[TRESTLE_VIRTIO_MAX_QUEUES];
     u8  isr;
+    u32 deferred_mask;      // queues the class drives itself, see below
 } trestle_virtio_dev;
 
 // Initialise a virtio device (fills the PCI config template and caps) and
@@ -115,6 +116,24 @@ void trestle_virtio_set_config(trestle_virtio_dev *vdev,
 void trestle_virtio_set_class(trestle_virtio_dev *vdev, u8 class_code,
                               u8 subclass, u8 prog_if);
 void trestle_virtio_set_queues(trestle_virtio_dev *vdev, u32 queues);
+
+// Device-initiated queues.  Most classes answer a descriptor chain when the
+// driver notifies (handle()).  A device->driver queue, such as virtio-input's
+// event queue, is the other way round: the driver parks empty buffers and the
+// device fills one whenever it has something to say.  The transport ignores
+// notifications on the queues in `queue_mask`; the class takes parked chains
+// with trestle_virtio_queue_take(), completes them, and raises one interrupt
+// with trestle_virtio_queue_kick().  Call between init and add.
+void trestle_virtio_set_deferred(trestle_virtio_dev *vdev, u32 queue_mask);
+// 0 and *head/bufs/*nbufs filled; -1 if no chain is parked (or the queue is not
+// running); -2 if a chain was malformed (it is consumed and completed empty).
+int trestle_virtio_queue_take(trestle_virtio_dev *vdev, u32 qidx, u16 *head,
+                              trestle_virtio_buf *bufs, u32 *nbufs);
+void trestle_virtio_queue_complete(trestle_virtio_dev *vdev, u32 qidx,
+                                   u16 head, u32 used_len);
+// Raise the queue's interrupt (MSI-X vector, else INTx) unless the driver set
+// VRING_AVAIL_F_NO_INTERRUPT.  Call once after a batch of completions.
+void trestle_virtio_queue_kick(trestle_virtio_dev *vdev, u32 qidx);
 
 // Guest-DMA helpers.  Guest physical addresses are identity-mapped under
 // Trestle; on aarch64 EL2 runs with its MMU off, so each access does the

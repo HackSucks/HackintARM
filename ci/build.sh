@@ -63,6 +63,9 @@ python3 machines/gen_trestle.py --machine "$MACHINE" --check \
 	-o trestle/build/machines_gen.inc
 make -C trestle adt-diff
 
+step "Raspberry Pi board backends (host tests against register-level simulators)"
+make -C gatehouse/tests/board
+
 step "Gatehouse (a freestanding PE32+ UEFI application)"
 make -C gatehouse -j"$JOBS"
 # gh_machine.h is generated from the selected machine; fail if it is stale.

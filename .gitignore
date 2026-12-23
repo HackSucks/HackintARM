@@ -15,6 +15,7 @@ trestle/tests/nvram_test
 trestle/tests/adt_test
 trestle/tests/pauth_test
 trestle/tests/pcie_test
+trestle/tests/input_test
 trestle/build/
 
 # Python

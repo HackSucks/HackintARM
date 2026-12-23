@@ -15,6 +15,7 @@
 #include "pci.h"
 #include "pcie.h"
 #include "virtio_blk.h"
+#include "board/board_rpi.h"
 
 static trestle_pcie g_rc;
 static int          g_pci_ready;
@@ -47,6 +48,21 @@ static void gh_pci_lock(void)
 		if (v == 0)
 			return;
 	}
+}
+
+static int gh_pci_trylock(void)
+{
+	u32 v;
+
+	__asm__ volatile("ldaxr %w0, [%1]"
+	    : "=&r"(v) : "r"(&g_pci_lock) : "memory");
+	if (v != 0) {
+		__asm__ volatile("clrex" ::: "memory");
+		return 0;
+	}
+	__asm__ volatile("stxr %w0, %w2, [%1]"
+	    : "=&r"(v) : "r"(&g_pci_lock), "r"(1u) : "memory");
+	return v == 0;
 }
 
 static void gh_pci_unlock(void)
@@ -150,6 +166,10 @@ void gh_pci_init(void)
 	    trestle_virtio_blk_add(&g_blk, &g_rc.host, 16) == TRESTLE_OK) {
 		gh_log("pci virtio-blk  : slot 16\n");
 	}
+
+	/* Physical devices on a Raspberry Pi: NVMe and microSD behind virtio-blk
+	 * functions, USB keyboards and mice behind virtio-input.  No-op on every other machine (see src/board/board_rpi.c). */
+	(void)gh_board_rpi_register_devices(&g_rc.host);
 }
 
 int gh_pci_ecam_hit(u64 lo, u64 hi)
@@ -193,8 +213,24 @@ int gh_pci_mmio(u64 ipa, u32 size, int is_write, u64 *value)
 		handled = trestle_pci_host_mmio(&g_rc.host, ipa, size,
 		    is_write, is_write ? value : &v);
 	}
+	/* A guest that just parked input buffers or finished a virtio request is
+	 * the moment queued events can go out; the poll is rate-limited inside. */
+	gh_board_rpi_poll();
 	gh_pci_unlock();
 	if (!is_write)
 		*value = v;
 	return handled;
+}
+
+/*
+ * Called wherever EL2 gets control without a PCI access (the idle WFI trap,
+ * next to the Lantern and AES polls).  Skipped if another core is inside the
+ * root complex: that core's own access polls on its way out.
+ */
+void gh_pci_poll(void)
+{
+	if (!g_pci_ready || !gh_pci_trylock())
+		return;
+	gh_board_rpi_poll();
+	gh_pci_unlock();
 }

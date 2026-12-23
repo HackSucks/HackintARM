@@ -1430,6 +1430,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			}
 			gh_lantern_deliver_irqs();
 			gh_aes_deliver_irq();
+			gh_pci_poll();
 			/*
 			 * Idle-time borrowing: XNU has nothing to run, so lend
 			 * the core to the service.  This is what lets the
@@ -1457,6 +1458,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 		gh_lantern_deliver_irqs();
 		gh_aes_deliver_irq();
+		gh_pci_poll();
 		return elr + 4;
 	}
 

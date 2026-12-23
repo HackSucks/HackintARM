@@ -1,11 +1,20 @@
 # machines/pi5/machine.toml - Raspberry Pi 5 (BCM2712).
 #
-# STATUS: planned.  These are the SoC facts a port starts from (Cortex-A76,
-# a GIC-400, the BCM2712 peripheral window); the exact UART and PCIe windows
-# are checked against the board on the bench before it boots.  The point of the
-# file today is that it describes a *GICv2* machine, which the platform layer
-# and both ADT builders now support: XNU's AppleARMGICv2 binds to it where the
-# GICv3 machines get AppleARMGICv3.
+# STATUS: bring-up.  Every address below is taken from Raspberry Pi's own
+# device trees (linux rpi-6.12.y: bcm2712.dtsi, bcm2712-rpi-5-b.dts) and is a
+# CPU physical address, NOT the 32-bit child address those files print: the
+# peripheral bus is mapped at 0x10_0000_0000 (soc@107c000000 ranges), so the
+# GIC the DT calls 0x7fff9000 is at 0x10_7fff9000 as the A76 sees it.  Nothing
+# here has run on a board yet; the items marked VERIFY are choices the bench
+# has to confirm.
+#
+# One file covers the whole Pi 5 family.  BCM2712 C0/C1 and D0 (and so the
+# 2/4/8/16 GB boards) have the same peripheral map for everything this file
+# describes; RAM size is read from the firmware memory map at boot (see [ram]),
+# and the stepping is detected at runtime for logging (gatehouse/src/board/
+# rpi_detect.c).  The Pi 4 (BCM2711, Cortex-A72) has no machine file: its
+# GIC-400, PCIe root complex, VL805 USB and storage wiring differ from
+# BCM2712/RP1 (docs/boards-rpi.md).
 id = "pi5"
 kind = "board"
 description = """
@@ -35,26 +44,30 @@ fdr_product_type = "VirtualMac2,1"
 boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
 boot_args = "debug=0x14e -v -noprogress serial=3 cpus=4 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
 
-# BCM2712's peripherals live high, above RAM, so the SoC window is the
-# peripheral slice and DRAM is a separate (low) range -- the platform reads
-# DRAM from /chosen, not from this window.
+# gPESoCBasePhys.  The BCM2712 "legacy" peripheral slice: 64 MiB at
+# 0x10_7c000000, holding the console, the GIC-400 and (VERIFY) enough unused
+# space for Trestle's virtual devices.  DRAM is a separate, low range; the
+# platform reads DRAM from /chosen, not from this window.
 [soc]
-base = 0x7C000000
+base = 0x107C000000
 size = 0x04000000
-# The ARM generic counter on BCM2712.
+# The ARM generic counter on BCM2712 (arch timer clock-frequency in the DT).
 timebase_hz = 54000000
 
+# DRAM.  A template: Gatehouse reads the firmware memory map at boot and
+# rewrites this, /pram and /arm-io in place, so one file serves the 2, 4, 8 and
+# 16 GB boards.  8 GB is the stand-in.
 [ram]
 base = 0x00000000
 size = 0x200000000
 
-# GIC-400: a GICv2.  There is no redistributor; the second region is the
-# banked CPU interface, and the platform publishes it in that slot.
+# GIC-400 ("arm,gic-400", gicv2@7fff9000 in bcm2712.dtsi): a GICv2.  There is
+# no redistributor; the second region is the banked CPU interface.
 [gic]
 version = 2
-dist = 0x7FFF9000
+dist = 0x107FFF9000
 dist_size = 0x1000
-cpu = 0x7FFFA000
+cpu = 0x107FFFA000
 cpu_size = 0x2000
 cpus = 4
 
@@ -65,7 +78,105 @@ size = 0x00000000
 [nvram]
 size = 8192
 
+# The virtual root complex folds four INTx lines.  `passthrough` stays false:
+# on a board every PCIe function the guest sees is a Trestle function backed by
+# gatehouse/src/board (docs/boards-rpi.md), never the real controller.
+[pcie]
+fold_intx_lines = 4
+passthrough = false
+
+# ---------------------------------------------------------------------------
+# Device windows (absolute physical addresses; see machines/README.md).
+# ---------------------------------------------------------------------------
+
+# The GIC-400 virtualization frames (GICH, GICV) from the same DT node.
+[[window]]
+name = "gich"
+phys = 0x107FFFC000
+size = 0x2000
+
+[[window]]
+name = "gicv"
+phys = 0x107FFFE000
+size = 0x2000
+
+# The console: "uart10", a PL011 (serial@7d001000), the Pi 5's debug UART on
+# the 3-pin connector.  Gatehouse and XNU poll it.
 [[window]]
 name = "uart0"
-phys = 0x7D001000
+phys = 0x107D001000
 size = 0x200
+
+# ---- Trestle's virtual devices ---------------------------------------------
+# VERIFY: these windows are guest-only.  Stage 2 leaves them unmapped so
+# accesses trap to Trestle; EL2 never reads or writes them.  They sit in the
+# largest gap of the peripheral slice that no node of Raspberry Pi's device
+# trees uses (0x10_7d600000 .. 0x10_7fff9000), so they should shadow nothing
+# the guest needs.  If a bench scan finds hardware there, move them; nothing
+# else depends on the exact numbers.
+
+# The virtual root complex's ECAM: 16 MiB, inside the SoC window (the guest's
+# PCIe driver requires that).  The interrupt is the first of four INTx lines,
+# GIC ids 232..235 = SPI 200..203, which no node of the Pi 5 device tree uses.
+[[window]]
+name = "pcie"
+phys = 0x107E000000
+size = 0x01000000
+irq = 232
+
+# The virtual PCIe MMIO32 aperture the guest assigns BARs in.  Bus windows may
+# lie outside the SoC window.  CPU 0x17_1000_0000 is inside the outbound range
+# of pcie0, which the Pi 5 does not route out of the chip; PCI-side 0x1000_0000.
+[[window]]
+name = "pcie-mmio"
+phys = 0x1710000000
+size = 0x20000000
+pci = 0x10000000
+
+# Lantern's two paravirtual windows (stage 2 traps them) and their interrupts
+# (SPI 204 and 205, unused in the Pi 5 device tree).
+[[window]]
+name = "gfx"
+phys = 0x107F000000
+size = 0x10000
+irq = 236
+
+[[window]]
+name = "iosurface-mapper"
+phys = 0x107F010000
+size = 0x10000
+irq = 237
+
+# The virtual AES/XART engine; completion interrupt SPI 206.
+[[window]]
+name = "aes0"
+phys = 0x107F020000
+size = 0x4000
+irq = 238
+
+[[window]]
+name = "aes1"
+phys = 0x107F032000
+size = 0x4000
+
+# The virtual PL031 RTC (Trestle's rtc.c emulates it; the Pi 5's real RTC sits
+# behind the PMIC and is not exposed this way).  VERIFY: same gap as above.
+[[window]]
+name = "pl031-rtc"
+phys = 0x107F040000
+size = 0x1000
+
+# AppleVirtualPlatformSealedRegisters ("avp,sealed-registers"): AppleKeyStore's
+# avp_late_init waits for the service this node's driver publishes.
+[[window]]
+name = "avp-sealed-registers"
+phys = 0x107F050000
+size = 0x100
+
+# The virtual 64-bit PCIe aperture, so the guest can place 64-bit BARs above 4G.
+# CPU 0x14_0000_0000 is pcie0's 64-bit outbound range (unrouted on the Pi 5).
+[[window]]
+name = "pcie-mmio64"
+phys = 0x1400000000
+size = 0x100000000
+pci = 0x1400000000
