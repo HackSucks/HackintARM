@@ -54,8 +54,11 @@ with `machines/$TARGET/kernel.fragment`.
       guest's GPU device up and presents to its KMS scanout while XNU keeps
       every core (lent at a doorbell, an idle WFI or the `Stevedore` kext's
       `GH_SVC_HVC`).
-- The per-target Vulkan ICD (Pi 5 V3DV, RK3588 PanVK) is board-specific and
-  outside the QEMU reference target.
+- Per-target Vulkan ICDs (Pi 5 V3DV, RK3588 PanVK) are built from
+  `machines/<target>/mesa.json` by `service/build-mesa.sh`; the Pi 5 V3DV
+  build/staging path exists but has not been booted on physical hardware.
+  qemu-virt keeps the dev-only lavapipe closure (`LAVAPIPE=0` builds the
+  shipping size-gate shape).
 - [x] the service counter page: `struct service_counters` (service/counters.h),
       updated once per interval and printed as a `service-counters {...}` line
       when booted with `service_counters=1`, so the runtime gates can be read

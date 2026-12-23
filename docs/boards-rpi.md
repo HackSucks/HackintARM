@@ -41,6 +41,29 @@ those `bcm2712d0` compatible strings and not from RAM size, and logs it, so a
 stepping-specific workaround has somewhere to hook in. BCM2712 C0 and C1 cannot
 be told apart from the device tree and are reported as `C0/C1`.
 
+## Runtime CPU discovery and ADT rewriting
+
+`machines/pi5/machine.toml` gives four CPUs as the build-time template, but the
+board's firmware device tree is authoritative at boot. `rpi_detect.c` reads the
+`/cpus` children directly (skipping `cpu-map` and disabled nodes), decodes
+32- or 64-bit `reg` MPIDR affinities, `compatible` and `clock-frequency`, and
+groups them by affinity level 1 into clusters. Gatehouse's runtime resolver
+(`gatehouse/src/main.c`) prefers an explicit `cpus=N` from
+`\gatehouse\config.txt`, then the firmware topology, then the template count,
+and clamps the result to 1..16. `adt_cpu.c` rewrites the ADT's `/cpus`
+children, GIC geometry (GICv3 redistributor run size; GICv2 geometry is fixed)
+and `/chosen/boot-args` `cpus=N` before XNU sees the tree. A heterogeneous SoC
+keeps its cluster properties and clock information.
+
+## Service GPU path (V3DV)
+
+`machines/pi5/kernel.fragment` enables the BCM2712 platform, V3D DRM driver and
+the service's threading/memory requirements while staying at the single-vCPU
+service shape. `machines/pi5/mesa.json` selects V3DV; `service/build-mesa.sh`
+cross-builds the aarch64-musl Mesa ICD and `service/Makefile` stages only that
+ICD closure (not QEMU's lavapipe). The physical display/KMS path and a
+board-specific service DTB still need hardware validation.
+
 ## Files
 
 | File | Role |
@@ -400,8 +423,10 @@ the logic and the sequencing, not the silicon:**
 - That the unrouted pcie0 ranges and the peripheral-slice gap chosen for virtual
   windows are free.
 - Whole-image link and boot on hardware: Gatehouse builds for `MACHINE=pi5`
-  as a PE32+ image and `make -C trestle adt-diff` passes in CI, but the image
-  has not been run on a Pi 5. No board launcher exists yet.
+  as a PE32+ image and `make -C trestle adt-diff` passes in CI, and the build
+  produces separate `combined.img`/`esp.img` images with the
+  `tools/bnr/pi5-install.sh` install flow, but the image has not been run on a
+  Pi 5. The board service DTB/display path still needs hardware bring-up.
 - **Guest hotplug visibility.** A new keyboard or mouse should work through the
   already-present virtio-input devices. A newly plugged USB disk only appears
   instantly if a disk slot and the guest driver cooperate; a different-sized

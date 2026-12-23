@@ -21,10 +21,39 @@ TARGET     ?= qemu-virt
 OUT        ?= $(BUILD)/out/$(TARGET)
 # Lantern's reims-vgpu fork, cross-built for the target (lantern/build-reims-aarch64.sh).
 REIMS      ?= $(BUILD)/reims-aarch64
-# Include the target's Vulkan ICD in the initramfs.  For qemu-virt this is the
-# dev-only lavapipe closure (service/fetch-lavapipe.sh); LAVAPIPE=0 builds the
-# shipping shape the size gate measures.
+# Vulkan ICD for the target.  machines/$(TARGET)/mesa.json names the one
+# driver: qemu-virt has no Vulkan driver and uses the dev-only lavapipe
+# closure (service/fetch-lavapipe.sh, controlled by LAVAPIPE); boards with a
+# real GPU (pi5 V3DV, rk3588 PanVK) build/stage their ICD with
+# service/build-mesa.sh from the same mesa.json (controlled by MESA).
 LAVAPIPE   ?= 1
+MESA       ?= 1
+MESA_JSON  := $(ROOT)/machines/$(TARGET)/mesa.json
+VULKAN_DRIVER := $(shell python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("vulkan_driver") or "")' '$(MESA_JSON)' 2>/dev/null)
+MESA_ROOT  ?= $(BUILD)/mesa-root/$(TARGET)
+
+ifeq ($(VULKAN_DRIVER),)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/lvp_icd.aarch64.json
+VK_DRIVER_NAME := lavapipe
+else ifeq ($(VULKAN_DRIVER),v3dv)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/broadcom_icd.aarch64.json
+VK_DRIVER_NAME := v3dv
+else ifeq ($(VULKAN_DRIVER),panvk)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/panfrost_icd.aarch64.json
+VK_DRIVER_NAME := panvk
+else ifeq ($(VULKAN_DRIVER),turnip)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+VK_DRIVER_NAME := turnip
+else ifeq ($(VULKAN_DRIVER),radv)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/radeon_icd.aarch64.json
+VK_DRIVER_NAME := radv
+else ifeq ($(VULKAN_DRIVER),anv)
+VK_ICD_PATH := /usr/share/vulkan/icd.d/intel_icd.aarch64.json
+VK_DRIVER_NAME := anv
+else
+VK_ICD_PATH := /usr/share/vulkan/icd.d/$(VULKAN_DRIVER)_icd.aarch64.json
+VK_DRIVER_NAME := $(VULKAN_DRIVER)
+endif
 
 CROSS      ?= aarch64-linux-gnu-
 TRIPLE     ?= aarch64-linux-musl
@@ -49,7 +78,9 @@ CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -nostdinc \
            -O2 -fno-stack-protector -march=armv8-a \
            -I$(REIMS)/include \
            -I$(ROOT)/lantern/include \
-           -isystem $(KHDR)/include -Wall -Wextra
+           -isystem $(KHDR)/include -Wall -Wextra \
+           -DSERVICE_VK_ICD='"$(VK_ICD_PATH)"' \
+           -DSERVICE_VK_DRIVER='"$(VK_DRIVER_NAME)"'
 # Link with the GNU driver: clang ships no aarch64 compiler-rt here, so libgcc
 # is the only builtins library.  -nostdlib keeps glibc out; musl's crt1/crti/
 # crtn and libc.a are named explicitly.
@@ -58,12 +89,22 @@ CFLAGS  := --target=$(TRIPLE) --sysroot=$(SYSROOT) -nostdinc \
 # cannot do.  The loader and ICD are packed into the initramfs.
 LDFLAGS := -nostdlib -Wl,-dynamic-linker=/lib/ld-musl-aarch64.so.1
 
-KERNEL_IMAGE := $(KERNEL_SRC)/arch/arm64/boot/Image
+# Per-target kernel output.  The source tree is shared, but the configured
+# and built Image is copied here after each target's kernel build, so building
+# or switching to another target (for example pi5) never overwrites the
+# qemu-virt kernel the QEMU harness boots.
+KERNEL_IMAGE := $(BUILD)/kernel/$(TARGET)/Image
 # Fixes to the fetched kernel tree.  The tree is a build input, not checked
 # in, so they are applied here and only once (a second make is a no-op).
 KERNEL_PATCHES := $(ROOT)/service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch
 
-.PHONY: all kernel headers initramfs check-sizes boot clean deps
+.PHONY: all kernel headers initramfs check-sizes boot clean deps mesa
+
+ifeq ($(MESA),1)
+ifneq ($(VULKAN_DRIVER),)
+ICD_DEP := $(MESA_ROOT)/.complete
+endif
+endif
 
 all: $(OUT)/service.img
 
@@ -95,8 +136,16 @@ $(KERNEL_IMAGE): $(KERNEL_PATCHES)
 	    $(KERNEL_SRC)/.config $(ROOT)/machines/$(TARGET)/kernel.fragment
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) olddefconfig
 	$(MAKE) -C $(KERNEL_SRC) ARCH=arm64 CROSS_COMPILE=$(CROSS) -j$(NPROC) Image
+	mkdir -p $(dir $(KERNEL_IMAGE))
+	cp $(KERNEL_SRC)/arch/arm64/boot/Image $(KERNEL_IMAGE)
 
 # ---- the service binary and its initramfs ---------------------------------
+mesa:
+	MESA_ROOT="$(MESA_ROOT)" $(ROOT)/service/build-mesa.sh $(TARGET)
+
+$(MESA_ROOT)/.complete: $(MESA_JSON) $(ROOT)/service/build-mesa.sh
+	MESA_ROOT="$(MESA_ROOT)" $(ROOT)/service/build-mesa.sh $(TARGET)
+
 headers: $(KHDR)/.stamp
 
 $(KHDR)/.stamp:
@@ -120,7 +169,7 @@ $(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a $(OUT)/sdl_stu
 	    -Wl,--start-group $(REIMS)/lib/libreims_vgpu_c.a -lunwind -lc -lgcc -Wl,--end-group \
 	    $(SYSROOT)/lib/crtn.o -o $@
 
-$(OUT)/initramfs.cpio.gz: $(OUT)/init
+$(OUT)/initramfs.cpio.gz: $(OUT)/init $(ICD_DEP)
 	rm -rf $(OUT)/rootfs
 	mkdir -p $(OUT)/rootfs/dev $(OUT)/rootfs/proc $(OUT)/rootfs/sys
 	# Stage a stripped copy: the service is a firmware-class init that never
@@ -133,12 +182,23 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	if [ -s "$(BUILD)/xart.state" ]; then \
 	  cp "$(BUILD)/xart.state" "$(OUT)/rootfs/xart.state"; \
 	fi
-	# The Vulkan loader/ICD the reims backend dlopens (the lavapipe closure
-	# for qemu-virt, from service/fetch-lavapipe.sh).  That closure is
-	# dev-only and ~90 MiB, far past the service's own budget, so the
-	# shipping size gate measures an image built with LAVAPIPE=0
-	# (ci/test.sh) while the bootable shelf image keeps the default.
-	if [ "$(LAVAPIPE)" = 1 ] && [ -d "$(BUILD)/lavapipe-root" ]; then \
+	# The Vulkan loader/ICD the reims backend dlopens.  qemu-virt uses the
+	# dev-only lavapipe closure (service/fetch-lavapipe.sh) unless
+	# LAVAPIPE=0, which builds the shipping shape the size gate measures.
+	# A target with a real GPU in machines/$(TARGET)/mesa.json stages only
+	# its own driver's closure (pi5: V3DV, not lavapipe) unless MESA=0.
+	if [ -n "$(VULKAN_DRIVER)" ]; then \
+	  if [ "$(MESA)" = 1 ]; then \
+	    [ -d "$(MESA_ROOT)/usr" ] || { \
+	      echo "service: $(MESA_ROOT) missing; run service/build-mesa.sh $(TARGET)" >&2; \
+	      exit 1; \
+	    }; \
+	    cp -a "$(MESA_ROOT)/usr" $(OUT)/rootfs/ ; \
+	    if [ -d "$(MESA_ROOT)/lib" ]; then \
+	      cp -a "$(MESA_ROOT)/lib" $(OUT)/rootfs/ ; \
+	    fi; \
+	  fi; \
+	elif [ "$(LAVAPIPE)" = 1 ] && [ -d "$(BUILD)/lavapipe-root" ]; then \
 	  cp -a $(BUILD)/lavapipe-root/lib $(OUT)/rootfs/ ; \
 	  mkdir -p $(OUT)/rootfs/usr ; \
 	  cp -a $(BUILD)/lavapipe-root/usr/lib $(OUT)/rootfs/usr/ ; \
@@ -152,7 +212,8 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init
 	# when the lavapipe closure also ships a musl under that name.
 	mkdir -p $(OUT)/rootfs/lib
 	cp -a $(SYSROOT)/lib/libc.so $(OUT)/rootfs/lib/ld-musl-aarch64.so.1
-	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -1 \
+	ln -sf ld-musl-aarch64.so.1 $(OUT)/rootfs/lib/libc.musl-aarch64.so.1
+	cd $(OUT)/rootfs && find . | cpio -o -H newc --quiet | gzip -9 \
 	    > ../initramfs.cpio.gz
 
 # A single on-disk image for the size gates: the initramfs, which is the whole

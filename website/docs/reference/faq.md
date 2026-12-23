@@ -40,7 +40,7 @@ GICv2/v3, stage 2, the virtual PCIe root complex, virtio-blk, the paravirtual
 GPU and the co-located service. Pi 5 now has bring-up code for board detection,
 microSD, NVMe and RP1 USB HID/mass storage (Bulk-Only Transport, no hubs or
 UAS), tested against register-level simulators. It still needs its first
-hardware boot, a board launcher and GPU/display service bring-up.
+hardware boot, board service DTB/display bring-up and hardware validation.
 See [Supported Devices](../getting-started/supported-devices.md) and
 [Machines & Boards](machines.md).
 
@@ -90,7 +90,7 @@ the OOBE/setup flow is the stock macOS 27 Setup Assistant.
 | `build/bnr/ipsw/` | Fetched/decrypted IPSW pieces and `kernel.kc` |
 | `build/bnr/combined.img` | The macOS disk (System/Data/Preboot + iSC) |
 | `build/esp.img` | The UEFI ESP with Gatehouse, kernel, ADT, config, trust cache and kexts |
-| `build/service/` | Linux kernel, musl, lavapipe, reims-vgpu and service initramfs |
+| `build/service/` | Linux kernel, musl, lavapipe or the target's Mesa/V3DV ICD, reims-vgpu and service initramfs |
 | `build/cctools/` | cctools-port ld64 and its bundled libdispatch, built from source (using host libuuid/libbsd) |
 | `build/run/` | Serial, QEMU and Lantern logs |
 | `build/bnr/venv/` | Private Python venv with `cryptography` and `lzfse` if needed |
@@ -114,16 +114,22 @@ and does not create an Apple activation identity. See
 
 On QEMU, the guest's Vulkan runs through software lavapipe inside
 `lantern-service`; there is no host GPU passthrough. On physical boards,
-Lantern is designed to use the target's real GPU through Vulkan (V3DV, PanVK,
-Turnip, native backends), but those board backends are not implemented yet.
+Lantern uses the target's real GPU through Vulkan: `service/build-mesa.sh`
+builds the single ICD named in `machines/<target>/mesa.json` (Pi 5 selects
+V3DV/VideoCore VII). The Pi 5 V3DV service build exists, but physical GPU and
+display/KMS validation on a board has not happened yet; PanVK/Turnip targets
+remain planned.
 
 ### Can I install this on a Raspberry Pi 5 / RK3588 / phone / tablet today?
 
 Not as a finished install. Raspberry Pi 5 is the first bring-up target:
-`machines/pi5` plus board detection, SD/NVMe storage and RP1 USB HID/mass
-storage backends compile and pass simulator tests, but no physical Pi 5 boot
-has been completed and there is no board launcher yet. USB mass storage is
-Bulk-Only Transport only (no UAS) and root-port only (no hubs). RK3588 and the
+`machines/pi5`, runtime CPU topology/ADT rewriting, board detection, SD/NVMe
+storage, RP1 USB HID/mass storage and a V3DV service build compile and pass
+simulator tests, and the build/launcher flow produces separate `combined.img`
+and `esp.img` images (`tools/bnr/pi5-install.sh`). No physical Pi 5 boot has
+been completed yet, and a board-specific service DTB/display path still needs
+hardware bring-up. USB mass storage is Bulk-Only Transport only (no UAS), has
+no hub support and supports at most four root-port devices. RK3588 and the
 other boards are still planned. The Kirin 710A tablet in the design notes lacks
 native 16K stage-1 support; Gatehouse's incremental shadow page tables cover
 4K-only cores, but no physical 4K-only board has been booted yet.

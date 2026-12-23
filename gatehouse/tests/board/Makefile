@@ -6,13 +6,15 @@ TREST  := ../../../trestle/include
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
           -DGH_RPI_HOSTTEST -I. -I$(SRC) -I$(TREST)
 
-TESTS := test_detect test_sd test_nvme test_hid test_xhci test_rp1 test_msc
+TESTS := test_detect test_adt test_sd test_nvme test_hid test_xhci test_rp1 test_msc
 
 .PHONY: all test clean
 all test: $(TESTS)
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 
 test_detect: test_detect.c $(SRC)/rpi_detect.c
+	$(CC) $(CFLAGS) -o $@ $^
+test_adt: test_adt.c $(SRC)/adt_cpu.c
 	$(CC) $(CFLAGS) -o $@ $^
 test_sd: test_sd.c ht_core.c sim_sd.c $(SRC)/sdhci_brcm.c
 	$(CC) $(CFLAGS) -o $@ $^

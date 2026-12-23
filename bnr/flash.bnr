@@ -10,10 +10,29 @@ For a file, the image is copied sparse. For a physical block device, the device
 path must be under /dev and the copy is fsync'd. This is the irreversible step:
 check the path twice.
 
+QEMU virt uses one ESP image (build/esp.img) and one macOS disk
+(build/bnr/combined.img).  Raspberry Pi 5 also boots from the separate FAT32
+ESP image (\EFI\BOOT\BOOTAA64.EFI) and normally keeps the macOS disk on a
+second device; select which image to write here, or use the run step's Pi 5
+installer to write both after confirming the paths.
+
+[option which]
+type = choice
+label = Image to write
+choices = disk | macOS disk (combined.img), esp | UEFI ESP (esp.img)
+default = disk
+
 [option image]
 type = path
-label = Image
+label = macOS disk image
 default = build/bnr/combined.img
+when = which == disk
+
+[option esp_image]
+type = path
+label = UEFI ESP image
+default = build/esp.img
+when = which == esp
 
 [option dest]
 type = choice
@@ -35,21 +54,22 @@ default = no
 title = Write image
 when = confirm
 run:
-    [ -f "$OPT_IMAGE" ] || bnr_die "no image: $OPT_IMAGE"
+    if [ "$OPT_WHICH" = esp ]; then src_img="$OPT_ESP_IMAGE"; else src_img="$OPT_IMAGE"; fi
+    [ -f "$src_img" ] || bnr_die "no image: $src_img"
     if [ "$OPT_DEST" = blockdev ]; then
       case "$OPT_PATH" in
         /dev/*) ;;
         *) bnr_die "a physical block device must be under /dev" ;;
       esac
       [ -b "$OPT_PATH" ] || bnr_die "not a block device: $OPT_PATH"
-      bnr_log "writing $OPT_IMAGE to $OPT_PATH"
-      dd if="$OPT_IMAGE" of="$OPT_PATH" bs=4M conv=fsync status=progress
+      bnr_log "writing $src_img to $OPT_PATH"
+      dd if="$src_img" of="$OPT_PATH" bs=4M conv=fsync status=progress
     else
-      src=$(readlink -f "$OPT_IMAGE" 2>/dev/null || printf '%s' "$OPT_IMAGE")
+      src=$(readlink -f "$src_img" 2>/dev/null || printf '%s' "$src_img")
       dst=$(readlink -f "$OPT_PATH" 2>/dev/null || printf '%s' "$OPT_PATH")
       [ "$src" != "$dst" ] || bnr_die "source and destination are the same file: $OPT_PATH"
       mkdir -p "$(dirname "$OPT_PATH")"
-      bnr_log "copying $OPT_IMAGE to $OPT_PATH"
-      cp --sparse=always "$OPT_IMAGE" "$OPT_PATH"
+      bnr_log "copying $src_img to $OPT_PATH"
+      cp --sparse=always "$src_img" "$OPT_PATH"
     fi
     bnr_log "wrote $OPT_PATH"

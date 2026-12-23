@@ -62,6 +62,7 @@ nav:
       - Supported Devices: getting-started/supported-devices.md
   - Installation:
       - Installation Guide: installation/installation-guide.md
+      - Raspberry Pi 5 (Bring-up): installation/raspberry-pi-5.md
       - Manual Installation: installation/manual-installation.md
       - Post-Installation: installation/post-installation.md
   - Configuration:

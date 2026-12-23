@@ -28,7 +28,7 @@ testing** (Raspberry Pi 5) and **what is planned for physical boards**.
 | `qemu-virt` | QEMU `virt` with GICv3, VMApple identity | <span class="status-ok">Supported</span> | Default target. Full desktop with macOS 27.0 and 27.3. |
 | `qemu-virt-gicv2` | QEMU `virt` with GICv2 + GICv2m | <span class="status-partial">Developer test target</span> | Proves the GICv2 path before Pi 5; not selectable in the buildnrun choices. |
 | `avp` | Reference Apple virtual platform windows | <span class="status-partial">Design reference</span> | The VMApple device-tree shape Trestle emulates; not a bootable target on its own. |
-| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-partial">Bring-up (untested on hardware)</span> | Machine description, GICv2, SD/NVMe, RP1 USB HID and USB mass-storage (BOT, no hubs/UAS) backends implemented and simulator-tested. No physical boot or board launcher yet. |
+| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-partial">Bring-up (untested on hardware)</span> | Machine description, GICv2, runtime CPU topology/ADT rewriting, SD/NVMe, RP1 USB HID and USB mass-storage (BOT, no hubs/UAS) backends, V3DV service build and Pi 5 image/install flow implemented and simulator-tested. No physical boot yet. |
 | `rk3588` | Rockchip RK3588 | <span class="status-planned">Planned</span> | Heterogeneous 4×A55 + 4×A76 machine description; board front-end and backends not yet. |
 | Any physical board today | Real AArch64 hardware | <span class="status-no">Not validated</span> | First physical-board bring-up has not happened. |
 
@@ -68,7 +68,7 @@ These are the devices that make up the working QEMU boot.
 | Apple `AppleParavirtGPU` / `AppleParavirtIOSurface` | <span class="status-ok">Supported</span> | Stock kexts in the VMApple kernel collection |
 | WindowServer + Metal device | <span class="status-ok">Supported</span> | Verified on QEMU; desktop paints and accepts input |
 | reims-vgpu PVG protocol | <span class="status-ok">Supported</span> | Vendored fork, Vulkan backend |
-| Physical GPU backends (V3DV, PanVK, Turnip, native) | <span class="status-planned">Planned</span> | Per-target service library and Vulkan ICD |
+| Physical GPU backends (V3DV, PanVK, Turnip, native) | <span class="status-partial">Pi 5 V3DV build exists (untested on hardware)</span> | `service/build-mesa.sh` builds the target's single ICD from `machines/<target>/mesa.json`; Pi 5 selects V3DV, while PanVK/Turnip and physical display/KMS validation remain planned |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | One display port in the QEMU target |
 | Accelerated host GPU passthrough | <span class="status-no">Not supported</span> | QEMU target renders through guest lavapipe, not host GPU passthrough |
 
@@ -81,7 +81,7 @@ These are the devices that make up the working QEMU boot.
 | iSC partition | <span class="status-ok">Supported</span> | Built by `tools/mkisc`; required by macOS 27 |
 | Trust cache injection | <span class="status-ok">Supported</span> | Merged static trust cache on the ESP |
 | Durable xART seed | <span class="status-ok">Supported</span> | `build/xart.img` via the service guest |
-| Physical NVMe / SATA / USB / SD backends | <span class="status-partial">Pi 5 bring-up code</span> | BCM2712 microSD and PCIe NVMe plus RP1 USB mass storage (Bulk-Only Transport only, no UAS/hubs), simulator-tested; no hardware boot yet. Other boards still planned. |
+| Physical NVMe / SATA / USB / SD backends | <span class="status-partial">Pi 5 bring-up code</span> | BCM2712 microSD and PCIe NVMe plus RP1 USB mass storage (Bulk-Only Transport only, no UAS/hubs), simulator-tested; no hardware boot yet. Runtime CPU discovery rewrites the ADT from firmware. Other boards still planned. |
 | External USB storage | <span class="status-partial">Pi 5 bring-up code only</span> | Up to four USB drives on RP1 root ports; no hubs, no UAS; not validated on hardware. |
 
 ### Input

@@ -8,10 +8,16 @@
 #include "efi.h"
 #include "trestle.h"
 #include "pci.h"
+#include "cpu_topology.h"
 
 // Call once from efi_main() after the system table is known, before
 // gh_pci_init(): finds the firmware device tree and identifies the board.
 void gh_board_rpi_early(EFI_SYSTEM_TABLE *st);
+
+// The CPU topology found in the firmware device tree, or NULL when the board
+// was not identified or its tree published no usable CPU nodes.  Gatehouse
+// uses this to rewrite /cpus, the GIC geometry and cpus= at boot.
+const gh_cpu_topology *gh_board_rpi_cpu_topology(void);
 
 // Call from gh_pci_init() once the virtual root complex exists: registers the
 // board's physical devices as virtio functions on the virtual bus: storage

@@ -20,6 +20,7 @@
 #define GH_BOARD_RPI_DETECT_H
 
 #include "trestle.h"
+#include "cpu_topology.h"
 
 typedef enum {
     RPI_SOC_UNKNOWN = 0,
@@ -51,6 +52,10 @@ typedef struct {
     u32          mem_code;        // revision bits 20..22
     u64          mem_bytes;       // 256 MiB << mem_code, 0 if unknown
     int          have_d0_compat;  // saw a "bcm2712d0" compatible string
+    // CPUs and clusters found in the firmware FDT's /cpus node.  count == 0
+    // when the tree has no usable CPU nodes; Gatehouse then falls back to
+    // the ADT template or a config.txt cpus= override.
+    gh_cpu_topology cpu_topology;
 } rpi_board;
 
 // Decode a new-style revision code.  Returns 0 on success, -1 for an

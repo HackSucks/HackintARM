@@ -97,9 +97,30 @@ void gh_board_rpi_early(EFI_SYSTEM_TABLE *st)
         gh_loghex("board revision  : ", g_board.revision);
         gh_loghex("board RAM class : ", g_board.mem_bytes);
     }
+    if (g_board.cpu_topology.count) {
+        gh_loghex("board CPUs      : ", g_board.cpu_topology.count);
+        gh_loghex("board clusters  : ",
+            g_board.cpu_topology.cluster_count);
+        for (u32 i = 0; i < g_board.cpu_topology.cluster_count; i++) {
+            gh_log("board cluster   : aff1 ");
+            gh_uart_puthex(g_board.cpu_topology.clusters[i].aff1);
+            gh_log(", first ");
+            gh_uart_putdec(g_board.cpu_topology.clusters[i].first);
+            gh_log(", count ");
+            gh_uart_putdec(g_board.cpu_topology.clusters[i].count);
+            gh_log("\n");
+        }
+    }
     if (!rpi_board_supported(&g_board))
         gh_log("board: not supported by this build (no BCM2711 backends); "
                "no storage backends\n");
+}
+
+const gh_cpu_topology *gh_board_rpi_cpu_topology(void)
+{
+    if (!g_board_known || g_board.cpu_topology.count == 0)
+        return 0;
+    return &g_board.cpu_topology;
 }
 
 static int add_nvme(trestle_pci_host *host)

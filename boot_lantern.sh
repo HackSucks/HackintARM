@@ -110,7 +110,7 @@ if [ ! -s "$SVC_INITRAMFS" ] && [ "$SERVICE_TARGET" != qemu-virt ] && \
    [ -s "$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz" ]; then
 	SVC_INITRAMFS="$ROOT/build/service/out/qemu-virt/initramfs.cpio.gz"
 fi
-if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image" ] || \
+if [ "${SVC}" = 1 ] && { [ ! -s "$ROOT/build/service/kernel/qemu-virt/Image" ] || \
                          [ ! -s "$SVC_INITRAMFS" ]; }; then
 	echo "service: not built; booting XNU only" >&2
 	echo "service: build it with: make -C service kernel && make -C service" >&2
@@ -192,7 +192,7 @@ mkdir -p build/run
 # machine tree narrowed to the service's core (see
 # gatehouse/dt/build_service_dtb.py); the loader patches its RAM window.
 if [ "${SVC}" = 1 ]; then
-	SK=$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image
+	SK=$ROOT/build/service/kernel/qemu-virt/Image
 	SI=$SVC_INITRAMFS
 	if [ ! -s "$SK" ] || [ ! -s "$SI" ]; then
 		echo "service: $SK or $SI missing; run: make -C service kernel && make -C service" >&2

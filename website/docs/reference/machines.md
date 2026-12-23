@@ -18,12 +18,14 @@ machines/<id>/
 | `qemu-virt` | QEMU | <span class="status-ok">Supported</span> | QEMU `virt` with GICv3 under EDK2 AAVMF. The working reference target. |
 | `qemu-virt-gicv2` | QEMU | <span class="status-partial">Developer target</span> | QEMU `virt` with GICv2 + GICv2m; proves the GICv2 path for Pi 5. Not in the buildnrun machine choices. |
 | `avp` | Reference | <span class="status-partial">Design reference</span> | The Apple virtual platform device-tree windows that Trestle emulates. |
-| `pi5` | Board | <span class="status-partial">Bring-up (untested on hardware)</span> | Raspberry Pi 5 (BCM2712), 4× Cortex-A76, GIC-400/GICv2; board detection, SD/NVMe and RP1 USB HID/mass-storage backends exist and are simulator-tested. |
+| `pi5` | Board | <span class="status-partial">Bring-up (untested on hardware)</span> | Raspberry Pi 5 (BCM2712), 4× Cortex-A76, GIC-400/GICv2; board detection, runtime CPU topology/ADT rewriting, SD/NVMe and RP1 USB HID/mass-storage backends, V3DV service build and the Pi 5 image/install flow exist and are simulator-tested. |
 | `rk3588` | Board | <span class="status-planned">Planned</span> | Rockchip RK3588, 4× Cortex-A55 + 4× Cortex-A76, GIC-600/GICv3. |
 
 Only `qemu-virt` boots the full macOS desktop today. Pi 5 is the first board
-with a bring-up front-end and physical storage/USB backends; it still needs its
-first hardware boot and a board launcher. RK3588 remains a planned description.
+with a bring-up front-end, physical storage/USB backends, runtime CPU/ADT
+rewriting, a V3DV service build and a bare-metal image/install flow
+(`tools/bnr/pi5-install.sh` and the [Pi 5 installation page](../installation/raspberry-pi-5.md)).
+It still needs its first hardware boot. RK3588 remains a planned description.
 
 ## Selecting a machine
 
@@ -44,11 +46,12 @@ make -C trestle   MACHINE=qemu-virt
 
 !!! warning "Pi 5 is ready to test on hardware, not yet proven"
 
-    `machines/pi5` compiles into Gatehouse for that board, and its SD, NVMe and
-    RP1 USB HID/mass-storage backends pass simulator tests in CI. None of it
-    has booted on a Pi 5 yet, and there is no board launcher. `rk3588` is still
-    only a machine description. Do not expect a ready-made installation on
-    either board yet.
+    `machines/pi5` compiles into Gatehouse for that board, its SD, NVMe and
+    RP1 USB HID/mass-storage backends pass simulator tests in CI, and the
+    build produces separate `combined.img`/`esp.img` install images. None of it
+    has booted on a Pi 5 yet; the board launcher prepares and writes the images
+    but cannot validate hardware. `rk3588` is still only a machine description.
+    Do not expect a ready-made installation on either board yet.
 
 ## What is in `machine.toml`
 
@@ -99,9 +102,9 @@ complex windows. Taking a board to a booting machine still requires:
 
 | Area | What is missing |
 |---|---|
-| Boot front-end | A board launcher/DTB source replacing the QEMU `boot_lantern.sh` path |
+| Boot front-end | Board image/install flow exists for Pi 5 (`tools/bnr/pi5-install.sh`); a board service DTB source and hardware validation remain |
 | Physical storage | A `trestle_block_ops` backend over NVMe/SATA/USB/SD (Pi 5: SD/NVMe/USB mass-storage bring-up code exists) |
-| Physical GPU | A service build for the board's DRM/KMS and Vulkan driver |
+| Physical GPU | Pi 5 V3DV service build exists; physical DRM/KMS display and board service DTB remain to be validated |
 | Physical input | xHCI/USB HID and/or native PS/2 / I2C drivers (Pi 5: RP1 USB HID bring-up code exists) |
 | Physical board services | Board-specific service device tree and memory window setup |
 

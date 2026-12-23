@@ -168,7 +168,7 @@ The first stage prepares everything that lives *outside* the macOS image:
 | **Linux and musl build inputs** | Downloads Linux 6.18.67 and musl 1.2.5 and builds an aarch64 musl sysroot (the Linux header install uses `rsync`) | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
 | **Vulkan software ICD** | Downloads Alpine's aarch64 `mesa-vulkan-swrast` and `vulkan-loader` closure | `build/service/lavapipe-root/` |
 | **reims-vgpu** | Cross-builds Lantern's vendored reims-vgpu fork for aarch64 musl | `build/service/reims-aarch64/lib/libreims_vgpu_c.a`, `build/service/reims-aarch64/include/reims_vgpu.h` |
-| **Service kernel** | Builds the tiny Linux `Image` from `tinyconfig` + `machines/qemu-virt/kernel.fragment` | `build/service/linux-6.18.67/arch/arm64/boot/Image` |
+| **Service kernel** | Builds the tiny Linux `Image` from `tinyconfig` + `machines/qemu-virt/kernel.fragment` | `build/service/kernel/qemu-virt/Image` |
 | **Service initramfs** | Compiles the service `/init`, packs lavapipe + musl loader and creates the initramfs | `build/service/out/qemu-virt/initramfs.cpio.gz`, `service.img` |
 
 This stage downloads roughly a few hundred MiB and builds a Rust library, the
@@ -178,8 +178,9 @@ re-running it after a source change or interruption skips completed work.
 !!! note "lavapipe is QEMU-only"
 
     QEMU `virt` has no real GPU. The service uses Mesa's lavapipe (software
-    Vulkan) inside the guest to render frames. Real board ports replace this
-    with the target's Vulkan driver (V3DV, PanVK, Turnip, etc.).
+    Vulkan) inside the guest to render frames. Board targets build their single
+    real driver from `machines/<target>/mesa.json` with `service/build-mesa.sh`
+    (Pi 5 selects V3DV); see the [Pi 5 installation page](raspberry-pi-5.md).
 
 ---
 
@@ -259,7 +260,7 @@ The third stage assembles the macOS disk and the UEFI boot partition.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `machine` | `qemu-virt` | Machine description to build for. `qemu-virt` is the bootable target; `pi5` has bring-up backends awaiting hardware testing (no board launcher yet); `rk3588` is planned. |
+| `machine` | `qemu-virt` | Machine description to build for. `qemu-virt` is the bootable target; `pi5` has bring-up backends, runtime CPU/ADT rewriting and a V3DV service build with a separate [Pi 5 image/install flow](raspberry-pi-5.md) (still untested on hardware); `rk3588` is planned. |
 | `out` | `build/bnr/combined.img` | Where to write the combined APFS disk image |
 | `size` | `40 GiB` | APFS container size: `40` or `48` GiB |
 | `data_src` | *(empty)* | Existing HackintARM image whose Data volume (account, home, first-login state) should be carried over |
@@ -351,14 +352,16 @@ options produce the full working reference target.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `target` | `qemu` | `qemu` = boot under QEMU/Lantern; `bare` = bare-metal hand-off message |
-| `machine` | `qemu-virt` | Machine used for the boot (QEMU VMApple target) |
+| `target` | `qemu` | `qemu` = boot under QEMU/Lantern; `bare` = Pi 5 image check/install hand-off |
+| `machine` | `qemu-virt` | Machine used for the boot (QEMU VMApple target, or `pi5` for the bare-metal install flow) |
 | `image` | `build/bnr/combined.img` | Root disk image to attach |
 | `cpus` | `6` | vCPUs, 1–8 |
 | `mem` | `6G` | Guest RAM: `4G`, `6G` or `8G` |
 | `mode` | `1280x720` | virtio-gpu/service display mode (`WxH`) |
 | `display` | `sdl` | `sdl` window or `none` for a headless boot |
 | `qemu_extra` | *(empty)* | Extra word-split QEMU arguments (e.g. HDA audio for the startup chime) |
+| `disk` / `esp` | *(empty)* | For `target=bare`, optional block devices for `combined.img` and `esp.img` |
+| `confirm` | `no` | Must be `yes` before the bare-metal step writes a block device |
 
 ### What the run step launches
 

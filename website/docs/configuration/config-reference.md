@@ -49,7 +49,7 @@ The template in the repository is
 | `audio` | `auto` | string | Startup-sound backend: `auto`, `hda`, `i2s`, `tdm` or `none`. `auto` picks the machine's I2S/TDM controller when configured, otherwise PCI HDA. |
 | `serial` | `3` | int 0–3 | XNU `serial=` console mode: `0` none, `1` output, `2` input, `3` output+input. Only `3` exposes `hw.serialdebugmode` to launchd. |
 | `debug` | `0x14e` | hex | XNU `debug=` flags. `0x14e` enables the early kernel print log plus the KDP bits; `0` silences it. Used when set, or when `boot-log=1` uses the default. |
-| `cpus` | machine description | int 1–256 | Override the number of CPUs published in the device tree and command line. Must match the actual vCPU count (QEMU `-smp`). Prefer the wizard's `run.cpus` option (1–8) or `boot_lantern.sh` `CPUS=`. |
+| `cpus` | machine description | int 1–256 | Override the number of CPUs published in the device tree and command line. On QEMU this must match the actual vCPU count (`-smp`); prefer the wizard's `run.cpus` option (1–8) or `boot_lantern.sh` `CPUS=`. On a board Gatehouse otherwise discovers the count/topology from the firmware device tree at boot and clamps the result to 1–16. |
 | `service` | `0` | bool | `1` boots the co-located `lantern-service` as a second EL1 guest beside XNU. The boot harness sets this automatically when `SVC=1`. |
 | `overcommit` | `0` | bool | With `service=1`, `1` time-shares the service on XNU's core 0 instead of reserving a dedicated core. The boot harness sets this when `OCC=1`. |
 | `svc-quantum` | `2` | int 0–1000 | Maximum service slice in milliseconds before Gatehouse returns the core to XNU. `0` disables the service-only timer once XNU is up, so the service yields only at its own WFI. Alias: `svc_quantum`. |

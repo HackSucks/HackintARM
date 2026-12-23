@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET=${TARGET:-qemu-virt}
 TAG=${TAG:-$TARGET}
 OUT="$ROOT/build/service/out/$TARGET"
-KERNEL="$ROOT/build/service/linux-6.18.67/arch/arm64/boot/Image"
+KERNEL="$ROOT/build/service/kernel/qemu-virt/Image"
 INITRD="$OUT/initramfs.cpio.gz"
 LOG="$ROOT/build/run/serial-$TAG.log"
 

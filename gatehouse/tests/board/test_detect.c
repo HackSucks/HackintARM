@@ -85,6 +85,57 @@ static uint8_t *make(const char *root_compat, int rev_present, uint32_t rev,
     return o;
 }
 
+// ---- CPU topology fixtures ----
+typedef struct { const char *name; uint32_t reg; const char *status; const char *compat; uint32_t clock; int reg64; } tcpu;
+
+static uint8_t *make_topology(const tcpu *cpus, int ncpus, int with_map, size_t *size)
+{
+    fdt_b *b = calloc(1, sizeof(*b));
+    uint8_t *o;
+    static const char root_compat[] = "raspberrypi,5-model-b\0brcm,bcm2712";
+
+    begin(b, "");
+    prop(b, "compatible", root_compat, (int)sizeof(root_compat));
+    begin(b, "soc");
+    end(b);
+    begin(b, "system");
+    prop_u32(b, "linux,revision", 0xc04170);
+    end(b);
+    begin(b, "cpus");
+    prop_u32(b, "#address-cells", 1);
+    prop_u32(b, "#size-cells", 0);
+    for (int i = 0; i < ncpus; i++) {
+        begin(b, cpus[i].name);
+        if (cpus[i].compat)
+            prop(b, "compatible", cpus[i].compat, (int)strlen(cpus[i].compat) + 1);
+        if (cpus[i].reg64) {
+            uint8_t r[8];
+            put32(r, 0); put32(r + 4, cpus[i].reg);
+            prop(b, "reg", r, 8);
+        } else {
+            prop_u32(b, "reg", cpus[i].reg);
+        }
+        if (cpus[i].status)
+            prop(b, "status", cpus[i].status, (int)strlen(cpus[i].status) + 1);
+        if (cpus[i].clock)
+            prop_u32(b, "clock-frequency", cpus[i].clock);
+        end(b);
+    }
+    if (with_map) {
+        begin(b, "cpu-map");
+        begin(b, "cluster0");
+        begin(b, "core0");
+        end(b);
+        end(b);
+        end(b);
+    }
+    end(b);
+    end(b);
+    o = finish(b, size);
+    free(b);
+    return o;
+}
+
 static void t_revision(void)
 {
     rpi_board b;
@@ -157,10 +208,119 @@ static void t_fdt(void)
     free(f);
 }
 
+static void t_topology(void)
+{
+    rpi_board b;
+    size_t n;
+    uint8_t *f;
+    static const tcpu pi5[] = {
+        { "cpu@0",   0x000, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@100", 0x100, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@200", 0x200, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@300", 0x300, 0, "arm,cortex-a76", 2400000000u, 0 },
+    };
+    static const tcpu linear[] = {
+        { "cpu@0", 0, 0, "arm,cortex-a55", 0, 0 },
+        { "cpu@1", 1, 0, "arm,cortex-a55", 0, 0 },
+        { "cpu@2", 2, 0, "arm,cortex-a55", 0, 0 },
+        { "cpu@3", 3, 0, "arm,cortex-a55", 0, 0 },
+    };
+    static const tcpu hetero[] = {
+        { "cpu@0",   0x000, 0, "arm,cortex-a55", 1800000000u, 0 },
+        { "cpu@1",   0x001, 0, "arm,cortex-a55", 1800000000u, 0 },
+        { "cpu@2",   0x002, 0, "arm,cortex-a55", 1800000000u, 0 },
+        { "cpu@3",   0x003, 0, "arm,cortex-a55", 1800000000u, 0 },
+        { "cpu@100", 0x100, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@101", 0x101, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@102", 0x102, 0, "arm,cortex-a76", 2400000000u, 0 },
+        { "cpu@103", 0x103, 0, "arm,cortex-a76", 2400000000u, 0 },
+    };
+    static const tcpu mixed[] = {
+        { "cpu@0",   0x000, 0, "arm,cortex-a55", 0, 0 },
+        { "cpu@1",   0x001, "disabled", "arm,cortex-a55", 0, 0 },
+        { "cpu@2",   0x002, 0, "arm,cortex-a55", 0, 0 },
+        { "cpu@100", 0x100, 0, "arm,cortex-a76", 0, 1 },
+        { "cpu-map", 0x200, 0, "arm,cortex-a76", 0, 0 },
+    };
+    tcpu many[20];
+
+    printf("CPU topology from firmware FDT\n");
+
+    // Pi 5: four cores whose MPIDR aff1 is 0..3 (each core its own cluster).
+    f = make_topology(pi5, 4, 1, &n);
+    CHECK(rpi_detect_fdt(f, n, &b) == 0);
+    CHECK(b.cpu_topology.count == 4 && b.cpu_topology.cluster_count == 4);
+    CHECK(b.cpu_topology.explicit_clusters);
+    for (int i = 0; i < 4; i++) {
+        CHECK(b.cpu_topology.cpus[i].aff1 == (u32)i);
+        CHECK(b.cpu_topology.cpus[i].aff0 == 0);
+        CHECK(b.cpu_topology.cpus[i].mpidr == (u32)(i << 8));
+        CHECK(b.cpu_topology.cpus[i].clock_hz == 2400000000u);
+        CHECK(strstr(b.cpu_topology.cpus[i].compatible, "cortex-a76"));
+        CHECK(b.cpu_topology.clusters[i].aff1 == (u32)i);
+        CHECK(b.cpu_topology.clusters[i].first == (u32)i);
+        CHECK(b.cpu_topology.clusters[i].count == 1);
+    }
+    free(f);
+
+    // Linear affinities: one implicit cluster, no Apple topology properties.
+    f = make_topology(linear, 4, 1, &n);
+    CHECK(rpi_detect_fdt(f, n, &b) == 0);
+    CHECK(b.cpu_topology.count == 4 && b.cpu_topology.cluster_count == 1);
+    CHECK(!b.cpu_topology.explicit_clusters);
+    CHECK(b.cpu_topology.clusters[0].aff1 == 0 &&
+          b.cpu_topology.clusters[0].first == 0 &&
+          b.cpu_topology.clusters[0].count == 4);
+    free(f);
+
+    // Heterogeneous: 4 E-cores at aff1=0 + 4 P-cores at aff1=1.
+    f = make_topology(hetero, 8, 0, &n);
+    CHECK(rpi_detect_fdt(f, n, &b) == 0);
+    CHECK(b.cpu_topology.count == 8 && b.cpu_topology.cluster_count == 2);
+    CHECK(b.cpu_topology.explicit_clusters);
+    CHECK(b.cpu_topology.clusters[0].aff1 == 0 &&
+          b.cpu_topology.clusters[0].first == 0 &&
+          b.cpu_topology.clusters[0].count == 4);
+    CHECK(b.cpu_topology.clusters[1].aff1 == 1 &&
+          b.cpu_topology.clusters[1].first == 4 &&
+          b.cpu_topology.clusters[1].count == 4);
+    CHECK(b.cpu_topology.cpus[4].mpidr == 0x100);
+    CHECK(b.cpu_topology.cpus[7].mpidr == 0x103);
+    CHECK(b.cpu_topology.cpus[4].clock_hz == 2400000000u);
+    CHECK(b.cpu_topology.cpus[0].clock_hz == 1800000000u);
+    free(f);
+
+    // Disabled nodes and non-CPU children (cpu-map) are skipped; 64-bit reg.
+    f = make_topology(mixed, 5, 0, &n);
+    CHECK(rpi_detect_fdt(f, n, &b) == 0);
+    CHECK(b.cpu_topology.count == 3);
+    CHECK(b.cpu_topology.cpus[0].mpidr == 0x000);
+    CHECK(b.cpu_topology.cpus[1].mpidr == 0x002);
+    CHECK(b.cpu_topology.cpus[2].mpidr == 0x100);
+    CHECK(b.cpu_topology.cluster_count == 2); // aff1=0 and aff1=1
+    CHECK(b.cpu_topology.clusters[0].count == 2);
+    CHECK(b.cpu_topology.clusters[1].first == 2 && b.cpu_topology.clusters[1].count == 1);
+    free(f);
+
+    // More than GH_CPU_MAX CPU nodes: capped at 16.
+    for (int i = 0; i < 20; i++) {
+        char *name = malloc(16);
+        snprintf(name, 16, "cpu@%x", i * 0x100);
+        many[i] = (tcpu){ name, (uint32_t)(i * 0x100), 0, "arm,cortex-a76", 0, 0 };
+    }
+    f = make_topology(many, 20, 0, &n);
+    CHECK(rpi_detect_fdt(f, n, &b) == 0);
+    CHECK(b.cpu_topology.count == 16 && b.cpu_topology.cluster_count == 16);
+    free(f);
+    for (int i = 0; i < 20; i++)
+        free((char *)many[i].name);
+}
+
 int main(void)
 {
     t_revision();
     t_fdt();
+    t_topology();
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ok", failures, failures == 1 ? "" : "s");
     return failures != 0;
 }

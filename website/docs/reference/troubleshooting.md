@@ -199,7 +199,7 @@ desktop). Run the **1. Build service and tools** stage first:
 Then verify these exist:
 
 ```bash
-ls build/service/linux-6.18.67/arch/arm64/boot/Image
+ls build/service/kernel/qemu-virt/Image
 ls build/service/out/qemu-virt/initramfs.cpio.gz
 ```
 

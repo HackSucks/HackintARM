@@ -17,6 +17,11 @@ Builds everything the boot needs besides the macOS image itself:
   * Lantern's reims-vgpu fork, cross-built for aarch64-musl;
   * the service mini-kernel and its initramfs.
 
+Board targets with a real GPU (pi5 V3DV, rk3588 PanVK) build their single
+Vulkan ICD from machines/<target>/mesa.json during the build stage with
+service/build-mesa.sh; that needs meson, ninja, bison, flex and the Python
+mako module in addition to the cross toolchain.
+
 Every step is incremental or idempotent, so re-running the wizard after a
 source change rebuilds only what changed.  Partial downloads keep a .part file
 and archive extraction is atomic, so an interrupted run resumes cleanly.

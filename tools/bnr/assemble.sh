@@ -10,7 +10,9 @@
 #   QUIET_OOBE 1 (default) or 0
 #   MACHINE    machine id under machines/ (default qemu-virt); Gatehouse, the
 #              ADT and the ESP are built for that one machine
-#   CPUS       vCPU count for the generated ADT (default 6)
+#   CPUS       CPU count for the generated ADT template (default: the machine
+#              description's cpus; on a board Gatehouse discovers the real
+#              count/topology from firmware and config.txt cpus= can override)
 #   BUILD_ESP  1 (default) or 0
 #   LD         Mach-O linker (default: build/cctools/bin/aarch64-apple-darwin-ld
 #              when built, else aarch64-apple-darwin-ld on PATH)
@@ -42,8 +44,10 @@ SIZE=${SIZE:-42949672960}
 DATA_SRC=${DATA_SRC:-}
 QUIET_OOBE=${QUIET_OOBE:-1}
 MACHINE=${MACHINE:-qemu-virt}
-CPUS=${CPUS:-6}
+CPUS=${CPUS:-}
 BUILD_ESP=${BUILD_ESP:-1}
+MACHINE_KIND=$(python3 -c 'import sys; sys.path.insert(0, "machines"); import machine; print(machine.load(sys.argv[1]).kind)' "$MACHINE") || \
+	die "cannot load machine description: $MACHINE"
 
 SYSTEMOS=${SYSTEMOS_IMG:-$WORK/systemos.dmg}
 APPOS=${APPOS_IMG:-$WORK/appos.dmg}
@@ -101,6 +105,14 @@ if [ "$BUILD_ESP" = 1 ]; then
 	done
 	echo "== build Gatehouse for $MACHINE =="
 	make -C gatehouse MACHINE="$MACHINE"
+	# A physical board carries the co-located service on its ESP; build the
+	# target's mini Linux, initramfs and Vulkan ICD now.  qemu-virt's service
+	# is built by the deps stage and copied onto the ESP by boot_lantern.sh.
+	if [ "$MACHINE_KIND" = board ]; then
+		echo "== build service for $MACHINE =="
+		make -C service TARGET="$MACHINE" kernel
+		make -C service TARGET="$MACHINE"
+	fi
 fi
 
 image_fingerprint() {
@@ -177,11 +189,37 @@ echo "== build Gatehouse and the ESP for $MACHINE =="
 ESP_DIR="$ROOT/build/esp"
 rm -rf "$ESP_DIR"
 mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/gatehouse"
+ADT_ARGS=(--machine "$MACHINE" --gsrp syscfg --root "$OUT")
+[ -n "$CPUS" ] && ADT_ARGS+=(--cpus "$CPUS")
 python3 gatehouse/dt/build_adt.py -o "$ESP_DIR/gatehouse/gatehouse.adt" \
-	--machine "$MACHINE" --cpus "$CPUS" --gsrp syscfg --root "$OUT"
+	"${ADT_ARGS[@]}"
 cp gatehouse/BOOTAA64.EFI "$ESP_DIR/EFI/BOOT/BOOTAA64.EFI"
 cp gatehouse/BOOTAA64.EFI "$ESP_DIR/gatehouse/BOOTAA64.EFI"
-cp gatehouse/config.txt "$ESP_DIR/gatehouse/config.txt"
+if [ "$MACHINE_KIND" = board ]; then
+	# Board boot is standalone: stage the service files on the ESP and turn
+	# the co-located service on in the boot config (the QEMU harness normally
+	# does this at boot time).  A board-specific service.dtb is optional at
+	# build time and can be supplied with SERVICE_DTB=...; without it
+	# Gatehouse logs the missing DTB and boots XNU alone.
+	SVC_KERNEL="$ROOT/build/service/kernel/$MACHINE/Image"
+	SVC_INITRD="$ROOT/build/service/out/$MACHINE/initramfs.cpio.gz"
+	[ -s "$SVC_KERNEL" ] || die "service kernel missing for $MACHINE"
+	[ -s "$SVC_INITRD" ] || die "service initramfs missing for $MACHINE"
+	cp "$SVC_KERNEL" "$ESP_DIR/gatehouse/service-kernel"
+	cp "$SVC_INITRD" "$ESP_DIR/gatehouse/service-initramfs"
+	if [ -n "${SERVICE_DTB:-}" ]; then
+		[ -s "$SERVICE_DTB" ] || die "SERVICE_DTB not found: $SERVICE_DTB"
+		cp "$SERVICE_DTB" "$ESP_DIR/gatehouse/service.dtb"
+	fi
+	{
+		grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' \
+			"$ROOT/gatehouse/config.txt" 2>/dev/null || true
+		echo "service=1"
+		echo "overcommit=1"
+	} > "$ESP_DIR/gatehouse/config.txt"
+else
+	cp gatehouse/config.txt "$ESP_DIR/gatehouse/config.txt"
+fi
 cp "$KERNEL_KC" "$ESP_DIR/gatehouse/kernel"
 PRISTINE="$KERNEL_KC" STAGED="$ESP_DIR/gatehouse/kernel" \
 	python3 tools/patch_kernel.py mrs
@@ -223,3 +261,6 @@ mcopy -s -i "$PART_ESP" "$ESP_DIR/gatehouse" ::/gatehouse
 mv -f -- "$PART_ESP" "$ESP_IMG"
 PART_ESP=""
 echo "assemble: done ($OUT, build/esp.img)"
+if [ "$MACHINE_KIND" = board ]; then
+	echo "assemble: board images ready for $MACHINE; see tools/bnr/pi5-install.sh --check"
+fi

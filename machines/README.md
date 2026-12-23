@@ -158,17 +158,20 @@ unique.
 1. Copy the closest `machines/<id>/machine.toml` and change the hardware.
 2. If it runs the co-located service, add `kernel.fragment`, `mesa.json` and
    `budget.json` beside it in the same directory.
-3. Provide a boot/flash path for it (today `boot_lantern.sh` is QEMU; a board's
-   is still a seam, see below).
+3. Provide a boot/flash path for it (`boot_lantern.sh` is QEMU; Pi 5 uses the
+   `combined.img` + `esp.img` image flow and `tools/bnr/pi5-install.sh`, while
+   a board-specific service DTB/display path is still a seam).
 4. `make -C trestle adt-diff` and `ci/build.sh` prove the two trees still agree
    and every description loads.
 
-`machines/pi5` is the Raspberry Pi 5 bring-up board: its board detection,
-SD/NVMe and RP1 USB HID/mass-storage backends are written and simulator-tested,
-but the first hardware boot is still to be done.  `machines/rk3588` is the
-planned heterogeneous board (4x Cortex-A55 + 4x Cortex-A76).  Both exercise
-schema pieces the QEMU bring-up does not (Pi 5 is GICv2); addresses marked
-"VERIFY" in the Pi 5 file are checked against the board on the bench.
+`machines/pi5` is the Raspberry Pi 5 bring-up board: board detection,
+runtime CPU topology/ADT rewriting, SD/NVMe and RP1 USB HID/mass-storage
+backends, the V3DV service build and the Pi 5 image/install flow are written
+and simulator-tested, but the first hardware boot is still to be done.
+`machines/rk3588` is the planned heterogeneous board (4x Cortex-A55 + 4x
+Cortex-A76).  Both exercise schema pieces the QEMU bring-up does not (Pi 5 is
+GICv2); addresses marked "VERIFY" in the Pi 5 file are checked against the
+board on the bench.
 
 ## The virtual root complex on a board
 
@@ -192,7 +195,7 @@ retires it:
 |---|---|---|
 | `trestle/src/boot.c`, `trestle/src/platform_nodes.c` | the registered device-model list; nodes are already conditional on the machine's windows | a board supplies only the models it has; a board with no PCIe omits the window |
 | `gatehouse/src/main.c` | the EDK2 VirtioGpuDxe GOP shim | keep it behind a firmware/board `kind`; a native loader or a board UEFI needs its own framebuffer discovery |
-| `boot_lantern.sh`, `qemu/run.sh`, `dt/build_service_dtb.py` | the QEMU boot/flash flow and the service DTB derived from QEMU's dumped tree | a per-machine (`kind`) boot script and a real board FDT source for the service |
+| `boot_lantern.sh`, `qemu/run.sh`, `dt/build_service_dtb.py` | the QEMU boot/flash flow and the service DTB derived from QEMU's dumped tree | Pi 5 has the image/install flow (`tools/bnr/pi5-install.sh`); a real board FDT source for the service DTB and hardware validation remain |
 | `gatehouse/src/pci.c` | the built-in QEMU RAM test disk | a board registers its real `trestle_block_ops` backend instead; no trap code changes |
 
 GICv2 and GICv3 are both supported by Gatehouse/Trestle and the VMApple XNU

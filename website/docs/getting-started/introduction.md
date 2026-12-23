@@ -16,9 +16,10 @@ is the base for physical AArch64 boards.
       through Setup Assistant, login, WindowServer, Dock, Finder and System
       Settings.
     - **Bring-up / hardware testing needed:** Raspberry Pi 5 has board
-      detection, SD/NVMe and RP1 USB HID/mass-storage backends written and
-      simulator-tested, but no physical boot has been completed yet. `rk3588`
-      is still a planned machine description.
+      detection, runtime CPU topology/ADT rewriting, SD/NVMe and RP1 USB
+      HID/mass-storage backends, a V3DV service build and a bare-metal image
+      install flow written and simulator-tested, but no physical boot has been
+      completed yet. `rk3588` is still a planned machine description.
     - **Not yet supported:** audio, WiFi, Ethernet, laptop PS/2/I2C input,
       iCloud/App Store activation and other SEP-gated services.
 
@@ -96,7 +97,7 @@ tree.
 | Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 5 RP1 USB HID backend (no hubs), simulator-tested</span> |
 | Storage | <span class="status-ok">virtio-blk</span> | <span class="status-partial">Pi 5 SD/NVMe/USB mass storage (BOT, no UAS/hubs), simulator-tested</span> |
 | Audio / WiFi / Ethernet | <span class="status-no">Not supported</span> | <span class="status-no">Not supported</span> |
-| Build and run via buildnrun | <span class="status-ok">Supported</span> | <span class="status-no">No board launcher yet</span> |
+| Build and run via buildnrun | <span class="status-ok">Supported</span> | <span class="status-partial">Pi 5 image build/install flow; untested on hardware</span> |
 
 See [What Works](../reference/what-works.md) for the complete status matrix and
 [Supported Devices](supported-devices.md) for the device-by-device list.

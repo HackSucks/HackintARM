@@ -59,7 +59,7 @@ endif
 BOARD_SRCS := src/board/rpi_detect.c src/board/sdhci_brcm.c \
               src/board/brcm_pcie.c src/board/nvme_poll.c \
               src/board/xhci_poll.c src/board/usb_hid.c \
-              src/board/usb_msc.c \
+              src/board/usb_msc.c src/board/adt_cpu.c \
               src/board/board_rpi.c
 
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \

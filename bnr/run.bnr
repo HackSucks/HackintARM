@@ -1,6 +1,6 @@
 [plugin]
 title = 5. Run
-about = Boot under QEMU/Lantern, or hand off a bare-metal device
+about = Boot under QEMU/Lantern, or install and boot a Raspberry Pi 5 image
 group = Deploy
 order = 50
 needs = build
@@ -18,8 +18,14 @@ the startup chime:
 The first login under TCG is slow (tens of minutes); a spinner or black frame
 is not a hang.
 
-Bare metal does not have an automated launcher yet: write the image to the
-device in step 4, then power the board.
+Raspberry Pi 5 is a bare-metal bring-up target: there is no QEMU command line
+for it.  Build with machine=pi5 to produce build/bnr/combined.img (the macOS
+disk) and build/esp.img (the FAT32 UEFI ESP containing
+\EFI\BOOT\BOOTAA64.EFI).  The Pi 5's UEFI firmware boots the ESP; the macOS
+disk and ESP can be on separate SD/USB/NVMe devices.  This step verifies the
+images and either writes them to the two devices you name (after confirm=yes)
+or prints the exact install commands.  No physical Pi 5 boot has been
+validated yet; treat the first boot as bring-up.
 
 [option target]
 type = choice
@@ -30,9 +36,8 @@ default = qemu
 [option machine]
 type = choice
 label = Machine
-choices = qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (planned), rk3588 | RK3588 (planned)
+choices = qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (bring-up, untested), rk3588 | RK3588 (planned)
 default = qemu-virt
-when = target == qemu
 
 [option image]
 type = path
@@ -77,6 +82,26 @@ default =
 help = Optional word-split arguments, e.g. -audiodev pa,id=snd -device intel-hda -device hda-duplex,audiodev=snd
 when = target == qemu
 
+[option disk]
+type = path
+label = Pi 5 macOS disk device
+default =
+help = Optional block device under /dev for build/bnr/combined.img (for example /dev/sdX). Leave empty to only print instructions.
+when = target == bare
+
+[option esp]
+type = path
+label = Pi 5 UEFI ESP device
+default =
+help = Optional block device under /dev for build/esp.img (for example /dev/sdY). Use a different device from the macOS disk.
+when = target == bare
+
+[option confirm]
+type = bool
+label = I understand writing these devices overwrites them
+default = no
+when = target == bare
+
 [require qemu]
 any = qemu-system-aarch64
 hint = install QEMU (on Debian/Ubuntu: qemu-system-arm)
@@ -87,6 +112,7 @@ title = Boot under QEMU
 when = target == qemu
 interactive = yes
 run:
+    [ "$OPT_MACHINE" = qemu-virt ] || bnr_die "QEMU target currently boots only machine qemu-virt (selected: $OPT_MACHINE)"
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
     [ -f "$OPT_IMAGE" ] || bnr_die "root image missing: $OPT_IMAGE; run build or set run.image"
     FW="${FW_CODE:-/usr/share/edk2/aarch64/QEMU_EFI.fd}"
@@ -101,7 +127,22 @@ run:
       TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 
 [step bare]
-title = Bare metal hand-off
+title = Pi 5 bare-metal install hand-off
 when = target == bare
+interactive = yes
 run:
-    printf '\n  Restart and Good luck!\n\n'
+    if [ "$OPT_MACHINE" = pi5 ]; then
+      [ -f build/bnr/combined.img ] || bnr_die "build/bnr/combined.img missing; build with machine=pi5 first"
+      [ -f build/esp.img ] || bnr_die "build/esp.img missing; build with machine=pi5 first"
+      if [ -n "$OPT_DISK" ] || [ -n "$OPT_ESP" ]; then
+        [ "$OPT_CONFIRM" = yes ] || bnr_die "set confirm=yes to write $OPT_DISK $OPT_ESP (irreversible)"
+        tools/bnr/pi5-install.sh --disk "$OPT_DISK" --esp "$OPT_ESP" --yes
+      else
+        tools/bnr/pi5-install.sh --check
+      fi
+    elif [ "$OPT_MACHINE" = rk3588 ]; then
+      bnr_die "RK3588 is still a planned machine description; no board launcher or images exist yet"
+    else
+      bnr_log "No bare-metal launcher for machine $OPT_MACHINE; use target=qemu for QEMU virt"
+      printf '\n  Restart and Good luck!\n\n'
+    fi

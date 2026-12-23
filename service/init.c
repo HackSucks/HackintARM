@@ -42,6 +42,17 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
 
+/* Set by service/Makefile from machines/<TARGET>/mesa.json: the target's one
+ * Vulkan ICD and driver name (lavapipe for the qemu-virt shelf, v3dv on Pi 5,
+ * panvk on RK3588, ...).  The service must not silently fall back to the
+ * QEMU-only lavapipe ICD on a board with a real GPU. */
+#ifndef SERVICE_VK_ICD
+#error "SERVICE_VK_ICD must be defined by service/Makefile"
+#endif
+#ifndef SERVICE_VK_DRIVER
+#error "SERVICE_VK_DRIVER must be defined by service/Makefile"
+#endif
+
 static int g_card = -1;
 
 static int dr_ioctl(unsigned long req, void *arg);
@@ -722,6 +733,28 @@ reims_log(void *ctx, RvgLogLevel level, const char *target, size_t tl,
 	    (int)(ml > 400 ? 400 : ml), msg);
 }
 
+/* Point the Vulkan loader at this target's single ICD.  lavapipe-specific
+ * workarounds (single rasterizer thread, cold shader cache) must not leak
+ * into the real hardware drivers. */
+static void
+vk_setup_env(void)
+{
+	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
+	setenv("VK_ICD_FILENAMES", SERVICE_VK_ICD, 1);
+	setenv("VK_DRIVER_FILES", SERVICE_VK_ICD, 1);
+	if (strcmp(SERVICE_VK_DRIVER, "lavapipe") == 0) {
+		/* musl's default thread stack is 128 KiB; llvmpipe's rasterizer
+		 * threads overflow it.  Single-threaded proves the stack
+		 * hypothesis on the shelf (a hardware ICD needs none of this). */
+		setenv("LP_NUM_THREADS", "0", 1);
+		/* llvmpipe's on-disk shader cache has produced a bad pipeline
+		 * across boots; a cold compile is deterministic enough. */
+		setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
+	}
+	fprintf(stderr, "init: Vulkan driver %s, ICD %s\n",
+	    SERVICE_VK_DRIVER, SERVICE_VK_ICD);
+}
+
 /* The physical size reported to the guest.  macOS derives pixel density from
  * it, so it must match the mode's aspect: use the panel's own size when the
  * connector reports one, else assume square pixels at 96 dpi. */
@@ -789,14 +822,8 @@ reims_probe(void)
 	install_fault_handlers();
 	rvg_log_set_handler(reims_log, NULL, RVG_LOG_INFO);
 	fprintf(stderr, "reims: probe start\n");
-	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
-	setenv("VK_ICD_FILENAMES",
-	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
+	vk_setup_env();
 	setenv("VK_LOADER_DEBUG", "all", 1);
-	/* musl's default thread stack is 128 KiB; llvmpipe's rasterizer threads
-	 * overflow it.  Single-threaded proves the stack hypothesis on the shelf
-	 * (a hardware ICD needs none of this). */
-	setenv("LP_NUM_THREADS", "0", 1);
 	setenv("METAL2VULKAN_STANDARD_DEADLINE_SECS", "120", 1);
 	fprintf(stderr, "reims: env set; rvg_device_create\n");
 	memset(&cfg, 0, sizeof(cfg));
@@ -1133,20 +1160,13 @@ lantern_consumer_run(void)
 
 	install_fault_handlers();
 	rvg_log_set_handler(reims_log, NULL, RVG_LOG_INFO);
-	setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
-	setenv("VK_ICD_FILENAMES",
-	    "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json", 1);
-	setenv("LP_NUM_THREADS", "0", 1);
+	vk_setup_env();
 	/* A WindowServer shader needs longer than metal2vulkan's fixed 20 s
 	 * deadline to translate under emulation with a share of a core, and the
 	 * translator ends the process when the deadline passes, so the service
 	 * raises it (the build patches metal2vulkan to read this; see
 	 * lantern/build-reims-aarch64.sh and service/patches/). */
 	setenv("METAL2VULKAN_STANDARD_DEADLINE_SECS", "120", 1);
-	/* llvmpipe's on-disk shader cache has produced a bad pipeline across
-	 * boots; a cold compile is deterministic enough, and this is a
-	 * firmware-class service with nothing to reuse. */
-	setenv("MESA_SHADER_CACHE_DISABLE", "1", 1);
 
 	/*
 	 * Guest RAM is Normal write-back memory in XNU and in the service's

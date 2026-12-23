@@ -49,11 +49,24 @@ header install needs `rsync`. This produces:
 - `build/service/linux-6.18.67/` and `build/service/musl-aarch64/`
 - `build/service/lavapipe-root/`
 - `build/service/reims-aarch64/`
-- `build/service/linux-6.18.67/arch/arm64/boot/Image`
+- `build/service/kernel/qemu-virt/Image`
 - `build/service/out/qemu-virt/initramfs.cpio.gz` and `service.img`
 
 `make -C service` defaults to `TARGET=qemu-virt` and `LAVAPIPE=1` (the bootable
 shelf image). The shipping size gate uses `OUT=... LAVAPIPE=0` separately.
+
+For a board with a real GPU, `machines/<target>/mesa.json` selects the ICD and
+`service/build-mesa.sh <target>` builds/stages it (aarch64-musl Mesa) instead
+of lavapipe:
+
+```bash
+make -C service TARGET=pi5 kernel
+make -C service TARGET=pi5              # builds V3DV via service/build-mesa.sh
+```
+
+The Pi 5 build also needs `meson`, `ninja`, `bison`, `flex` and Python `mako`.
+The board ESP/install flow is documented on the
+[Pi 5 installation page](raspberry-pi-5.md).
 
 ## 3. Fetch and decrypt the IPSW
 

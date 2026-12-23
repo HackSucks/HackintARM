@@ -12,6 +12,7 @@
  */
 #include "gh.h"
 #include "board/board_rpi.h"
+#include "board/adt_cpu.h"
 #include "config.h"
 #include "shadow.h"
 #include "version.h"
@@ -35,6 +36,11 @@ static EFI_HANDLE g_boot_volume;
 /* L2 block size for XNU's bootstrap page tables (16 KB granule). */
 #define GH_BOOT_L2_BLOCK    0x2000000ULL
 #define GH_DT_MAX           0x00100000ULL  /* 1 MiB device tree ceiling */
+#if GH_GIC_VERSION >= 3
+#define GH_GIC_REDIST_FRAME GH_GICR_SIZE
+#else
+#define GH_GIC_REDIST_FRAME 0ull
+#endif
 
 /* iBoot's panic region.  XNU's check_for_panic_log() (pexpert/arm/pe_init.c)
  * reads its physical address from the ADT's /pram "reg" property and the size
@@ -1178,6 +1184,115 @@ static int cmd_has(const char *hay, const char *needle)
 	return 0;
 }
 
+/*
+ * Resolve the runtime CPU topology.  Preference: an explicit config.txt
+ * cpus= override, then the firmware device tree (which knows which cores are
+ * populated and how they are clustered), then the machine description / ADT
+ * template count.  The result is capped to the Gatehouse/XNU per-CPU tables
+ * and always contains at least one CPU.
+ */
+static int resolve_cpu_topology(const struct gh_config *cfg, u32 fallback,
+    gh_cpu_topology *out, u32 *out_count)
+{
+	const gh_cpu_topology *fw = gh_board_rpi_cpu_topology();
+	u32 target;
+	int source;
+
+	gh_memset(out, 0, sizeof(*out));
+	if (fw && fw->count) {
+		*out = *fw;
+		source = 1;
+	} else {
+		source = 0;
+	}
+
+	if (cfg->cpus_set) {
+		target = cfg->cpus;
+		source = 2;
+	} else if (out->count) {
+		target = out->count;
+	} else {
+		target = fallback ? fallback : 1;
+	}
+	if (target < 1)
+		target = 1;
+	if (target > GH_CPU_MAX) {
+		gh_loghex("cpus: count clamped to GH_MAX_CPUS: ",
+		    (u64)GH_CPU_MAX);
+		target = GH_CPU_MAX;
+	}
+	if (out->count > target) {
+		out->count = target;
+	} else while (out->count < target) {
+		u32 i = out->count;
+		gh_cpu_desc *d = &out->cpus[i];
+
+		gh_memset(d, 0, sizeof(*d));
+		d->mpidr = i;
+		d->aff1 = (i >> 8) & 0xffu;
+		d->aff0 = i & 0xffu;
+		if (out->cpus[0].compatible_len) {
+			d->compatible_len = out->cpus[0].compatible_len;
+			gh_memcpy(d->compatible, out->cpus[0].compatible,
+			    d->compatible_len);
+		}
+		out->count++;
+	}
+	gh_cpu_topology_recluster(out);
+
+	gh_log("cpus            : ");
+	gh_uart_putdec(out->count);
+	gh_log(" (");
+	if (source == 2)
+		gh_log("config.txt override");
+	else if (source == 1)
+		gh_log("firmware device tree");
+	else
+		gh_log("machine template");
+	gh_log("), ");
+	gh_uart_putdec(out->cluster_count);
+	gh_log(" cluster(s)\n");
+	*out_count = out->count;
+	return 0;
+}
+
+/*
+ * Rewrite the ADT's /cpus, GIC geometry and /chosen/boot-args from the runtime
+ * topology.  The new tree is assembled in a scratch window and copied back
+ * before deviceTreeP or boot_args references are published; the ADT has
+ * variable-length properties, so the old tree must not be edited in place
+ * while growing or shrinking /cpus.
+ */
+static int rewrite_dt_cpus(u64 dt_phys, u64 *dtsize,
+    const gh_cpu_topology *topo)
+{
+	EFI_PHYSICAL_ADDRESS scratch = 0;
+	UINTN pages = (GH_DT_MAX + GH_EFI_PAGE - 1) / GH_EFI_PAGE;
+	EFI_STATUS s;
+	u64 out_size = 0;
+
+	if (!dt_phys || !dtsize || !*dtsize || !topo)
+		return 0;
+	s = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, pages,
+	    &scratch);
+	if (EFI_ERROR(s) || !scratch) {
+		gh_log("device tree     : no scratch window for CPU rewrite\n");
+		return -1;
+	}
+	if (gh_adt_rewrite_cpus((const u8 *)dt_phys, *dtsize,
+	    (u8 *)scratch, GH_DT_MAX, &out_size, topo,
+	    GH_GIC_VERSION, GH_GIC_REDIST_FRAME) != 0) {
+		gh_log("device tree     : CPU topology rewrite failed\n");
+		BS->FreePages(scratch, pages);
+		return -1;
+	}
+	gh_memcpy((void *)dt_phys, (void *)scratch, out_size);
+	*dtsize = out_size;
+	BS->FreePages(scratch, pages);
+	gh_loghex("device tree     : rewritten, size ", *dtsize);
+	return 0;
+}
+
 static int load_and_jump(void)
 {
 	EFI_FILE_PROTOCOL *root;
@@ -1208,6 +1323,8 @@ static int load_and_jump(void)
 	u64 auxkc_pa = 0;
 	struct gh_video video;
 	int have_video;
+	gh_cpu_topology cpu_topo;
+	u32 resolved_cpus = 0;
 	char picker_bootargs[GH_CONFIG_BOOTARGS_MAX];
 	int have_picker_bootargs = 0;
 
@@ -1614,11 +1731,15 @@ static int load_and_jump(void)
 		tm->panic_size = GH_PANIC_SIZE;
 		trestle_machine_set_memory(tm, gh_memory_base(),
 		    gh_memory_size() - GH_VRAM_SIZE);
-		trestle_machine_set_cpus(tm,
-		    cfg.cpus_set ? cfg.cpus : tm->cpu_count);
+		resolve_cpu_topology(&cfg, tm->cpu_count, &cpu_topo,
+		    &resolved_cpus);
+		trestle_machine_set_cpus(tm, resolved_cpus);
 
 		if (trestle_main(tm, &twritten) == TRESTLE_OK && twritten != 0) {
 			dtsize = (u64)twritten;
+			if (rewrite_dt_cpus(dt_phys, &dtsize, &cpu_topo) != 0)
+				gh_loghex("device tree     : keeping Trestle size ",
+				    dtsize);
 			gh_log("device tree     : built by Trestle\n");
 			gh_loghex("device tree     : ", dt_phys);
 			gh_loghex("device tree size: ", dtsize);
@@ -1636,6 +1757,15 @@ static int load_and_jump(void)
 			dtsize = GH_DT_MAX;
 		}
 		gh_memcpy((void *)dt_phys, dtfile, dtsize);
+		{
+			int tmpl = gh_adt_count_children((const u8 *)dt_phys,
+			    dtsize, "cpus");
+
+			resolve_cpu_topology(&cfg,
+			    tmpl > 0 ? (u32)tmpl : 1u, &cpu_topo,
+			    &resolved_cpus);
+			(void)rewrite_dt_cpus(dt_phys, &dtsize, &cpu_topo);
+		}
 		gh_loghex("device tree     : ", dt_phys);
 		gh_loghex("device tree size: ", dtsize);
 	} else {

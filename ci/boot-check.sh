@@ -40,7 +40,7 @@ if ! command -v qemu-system-aarch64 >/dev/null; then
 fi
 
 # A fresh checkout has no build inputs; the gate must stand on its own.
-if [ ! -s build/service/linux-6.18.67/arch/arm64/boot/Image ] ||
+if [ ! -s build/service/kernel/qemu-virt/Image ] ||
    [ ! -s build/service/out/qemu-virt/initramfs.cpio.gz ]; then
 	echo "boot-check: building the service"
 	ci/build.sh

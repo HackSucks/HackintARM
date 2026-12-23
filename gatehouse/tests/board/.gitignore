@@ -5,3 +5,4 @@ test_hid
 test_xhci
 test_rp1
 test_msc
+test_adt

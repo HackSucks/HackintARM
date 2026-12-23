@@ -16,6 +16,20 @@ static u32 be32(const u8 *p)
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 }
 
+static u64 be64(const u8 *p)
+{
+    return ((u64)be32(p) << 32) | be32(p + 4);
+}
+
+// A direct child of /cpus that names a CPU, not the cpu-map topology helper.
+static int is_cpu_node_name(const char *name)
+{
+    if (!(name[0] == 'c' && name[1] == 'p' && name[2] == 'u'))
+        return 0;
+    // cpu-map contains the cluster/core topology; it is not a CPU.
+    return name[3] != '-';
+}
+
 static int str_eq(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -93,7 +107,10 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
     const u8 *base = (const u8 *)fdt;
     const u8 *p, *end, *strs;
     u32 off_struct, off_strings, size_struct, size_strings, total;
-    int depth = 0, in_system = 0;
+    int depth = 0, in_system = 0, in_cpus = 0, in_cpu = 0;
+    int cpus_depth = 0, cpu_depth = 0;
+    gh_cpu_desc cand;
+    int cand_have_reg = 0, cand_disabled = 0;
     int root_2711 = 0, root_2712 = 0;
     u32 revision = 0;
     int have_rev = 0;
@@ -108,6 +125,7 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
     out->mem_code = 0;
     out->mem_bytes = 0;
     out->have_d0_compat = 0;
+    out->cpu_topology = (gh_cpu_topology){0};
 
     if (!base || max_size < 40 || be32(base) != FDT_MAGIC)
         return -1;
@@ -137,11 +155,37 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
                 n++;
             if (p + n >= end)
                 return -1;
-            if (depth == 1)
+            if (depth == 1) {
                 in_system = str_eq(name, "system");
+                if (str_eq(name, "cpus")) {
+                    in_cpus = 1;
+                    cpus_depth = 2;
+                    in_cpu = 0;
+                }
+            } else if (in_cpus && !in_cpu && depth == cpus_depth &&
+                       is_cpu_node_name(name)) {
+                in_cpu = 1;
+                cpu_depth = cpus_depth + 1;
+                cand = (gh_cpu_desc){0};
+                cand_have_reg = 0;
+                cand_disabled = 0;
+            }
             depth++;
             p += (n + 1 + 3) & ~3u;
         } else if (tok == FDT_END_NODE) {
+            if (in_cpu && depth == cpu_depth) {
+                gh_cpu_topology *t = &out->cpu_topology;
+
+                if (cand_have_reg && !cand_disabled &&
+                    t->count < GH_CPU_MAX)
+                    t->cpus[t->count++] = cand;
+                in_cpu = 0;
+                cpu_depth = 0;
+            }
+            if (in_cpus && depth == cpus_depth) {
+                in_cpus = 0;
+                cpus_depth = 0;
+            }
             if (depth == 2)
                 in_system = 0;
             if (--depth < 0)
@@ -172,10 +216,37 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
                 // Firmware picks the D0 device tree; its nodes say so.
                 if (str_has((const char *)data, len, "bcm2712d0"))
                     out->have_d0_compat = 1;
+                if (in_cpu && depth == cpu_depth && len > 0) {
+                    u32 n = len < GH_CPU_COMPAT_MAX ?
+                        len : GH_CPU_COMPAT_MAX - 1;
+
+                    for (u32 i = 0; i < n; i++)
+                        cand.compatible[i] = (char)data[i];
+                    cand.compatible[n] = 0;
+                    cand.compatible_len = n;
+                }
             } else if (in_system && depth == 2 &&
                        str_eq(pname, "linux,revision") && len == 4) {
                 revision = be32(data);
                 have_rev = 1;
+            } else if (in_cpu && depth == cpu_depth) {
+                if (str_eq(pname, "reg") && len >= 4) {
+                    u64 raw = len >= 8 ? be64(data) : be32(data);
+
+                    cand.aff0 = (u32)(raw & 0xffu);
+                    cand.aff1 = (u32)((raw >> 8) & 0xffu);
+                    cand.mpidr = (cand.aff1 << 8) | cand.aff0;
+                    cand_have_reg = 1;
+                } else if (str_eq(pname, "status")) {
+                    cand_disabled = len >= 8 && data[0] == 'd' &&
+                        data[1] == 'i' && data[2] == 's' &&
+                        data[3] == 'a' && data[4] == 'b' &&
+                        data[5] == 'l' && data[6] == 'e' &&
+                        data[7] == 'd';
+                } else if (str_eq(pname, "clock-frequency") &&
+                           (len == 4 || len == 8)) {
+                    cand.clock_hz = len == 8 ? (u32)be64(data) : be32(data);
+                }
             }
         } else if (tok == FDT_NOP) {
             continue;
@@ -185,6 +256,10 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
             return -1;
         }
     }
+
+    // Group CPU nodes into clusters by MPIDR affinity level 1.  This is the
+    // same key XNU's ml_parse_cpu_topology() uses for cluster membership.
+    gh_cpu_topology_recluster(&out->cpu_topology);
 
     if (have_rev) {
         rpi_board tmp = *out;

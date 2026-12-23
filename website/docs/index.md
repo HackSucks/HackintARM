@@ -43,7 +43,7 @@ find.
 | macOS 27.0 (26A428) and 27.3 (26C62) | <span class="status-ok">Working</span> |
 | Setup Assistant, login, Dock, Finder, System Settings | <span class="status-ok">Working</span> |
 | Graphics, display, keyboard and mouse | <span class="status-ok">Working</span> via Lantern + lantern-service |
-| Physical AArch64 boards | <span class="status-partial">Pi 5 bring-up</span> (SD/NVMe/RP1 USB backends, untested on hardware); RK3588 and others <span class="status-planned">planned</span> |
+| Physical AArch64 boards | <span class="status-partial">Pi 5 bring-up</span> (runtime CPU/ADT, SD/NVMe/RP1 USB, V3DV service, image/install flow; untested on hardware); RK3588 and others <span class="status-planned">planned</span> |
 | Audio, WiFi and Ethernet | <span class="status-no">Not supported yet</span> |
 | Laptop PS/2 and I2C trackpad drivers | <span class="status-no">Not supported yet</span> |
 | CI pre-release artifacts | <span class="status-ok">Automated</span> from `main` |
@@ -70,6 +70,8 @@ find.
     <p>The complete step-by-step walkthrough using the buildnrun wizard,
     from an empty checkout to the macOS desktop.</p>
     <a href="installation/installation-guide/">Installation Guide →</a>
+    <br>
+    <a href="installation/raspberry-pi-5/">Raspberry Pi 5 (Bring-up) →</a>
   </div>
   <div class="card">
     <h3>Configure the boot</h3>

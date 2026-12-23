@@ -65,7 +65,7 @@ separates what is proven from what is incomplete or unsupported.
 
 | Feature | Status | Details |
 |---|---|---|
-| Physical-board boot | <span class="status-partial">Pi 5 bring-up needs hardware testing</span> | Pi 5 board detection, SD/NVMe and RP1 USB HID/USB mass-storage backends exist and pass simulator tests; no physical boot yet. RK3588 still planned. |
+| Physical-board boot | <span class="status-partial">Pi 5 bring-up needs hardware testing</span> | Pi 5 board detection, runtime CPU/ADT rewriting, SD/NVMe and RP1 USB HID/USB mass-storage backends, V3DV service build and image/install flow exist and pass simulator tests; no physical boot yet. RK3588 still planned. |
 | iCloud / iMessage / App Store activation | <span class="status-no">Not working</span> | SEP-backed D-key/UIK and Apple activation chain absent; `mobileactivationd` fails with `Invalid UIK/UCRT` |
 | Apple account / activation services | <span class="status-no">Limited</span> | SEP-gated services fail; local login/desktop is unaffected |
 | Audio in macOS | <span class="status-no">Not supported yet</span> | The bootloader can play a startup sound; there is no macOS audio driver/backend |
@@ -76,7 +76,7 @@ separates what is proven from what is incomplete or unsupported.
 | Laptop I2C trackpad | <span class="status-no">Not supported yet</span> | Needs native I2C/HID work |
 | Accelerated 3D performance | <span class="status-partial">Software only under QEMU</span> | Guest lavapipe is slow; TCG is slow |
 | Real Mac-style sleep/wake | <span class="status-no">Not validated</span> | Not part of the tested path |
-| Physical NVMe/SATA/USB storage backends | <span class="status-partial">Pi 5 bring-up code</span> | Pi 5 SD/NVMe/USB mass-storage backends behind Trestle virtio-blk; USB is BOT-only with no UAS or hubs; not booted on hardware |
+| Physical NVMe/SATA/USB storage backends | <span class="status-partial">Pi 5 bring-up code</span> | Pi 5 SD/NVMe/USB mass-storage backends behind Trestle virtio-blk; USB is BOT-only, root-port only, max four devices, no hubs/UAS; not booted on hardware |
 
 ## Known caveats
 
