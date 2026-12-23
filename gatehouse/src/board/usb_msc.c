@@ -55,7 +55,7 @@ static u64 rd_be64(const u8 *p)
 // The controller still has the device this object attached to.
 static int bound(const usb_msc *m)
 {
-    return m && m->x && m->x->msc.alive && m->x->msc.gen == m->gen;
+    return m && m->x && m->ep && m->ep->alive && m->ep->gen == m->gen;
 }
 
 int usb_msc_alive(const usb_msc *m)
@@ -63,14 +63,14 @@ int usb_msc_alive(const usb_msc *m)
     return m && m->present && bound(m);
 }
 
-// One Bulk-Only transaction.  Data moves through x->msc.bounce (the caller
+// One Bulk-Only transaction.  Data moves through m->ep->bounce (the caller
 // fills it for OUT and reads it for IN).  Returns 0 (passed), 1 (the device
 // reported "command failed": ask for sense), or a negative transport error.
 static int bot(usb_msc *m, const u8 *cdb, u32 cdb_len, int dir_in, u32 dlen,
                u32 *actual)
 {
     xhci *x = m->x;
-    xhci_msc *e = &x->msc;
+    xhci_msc *e = m->ep;
     u8 *cbw = e->buf, *csw = e->buf + 64;
     u32 got = 0, n = 0, tag;
     int rc, stalled = 0;
@@ -88,19 +88,19 @@ static int bot(usb_msc *m, const u8 *cdb, u32 cdb_len, int dir_in, u32 dlen,
     cbw[14] = (u8)cdb_len;
     for (u32 i = 0; i < cdb_len && i < 16; i++)
         cbw[15 + i] = cdb[i];
-    rc = xhci_msc_bulk(x, 0, cbw, 31, 0);
+    rc = xhci_msc_bulk(x, e, 0, cbw, 31, 0);
     if (rc != 0) {
         if (rc == XHCI_E_STALL)
-            xhci_msc_reset(x);
+            xhci_msc_reset(x, e);
         return USB_MSC_E_TRANSPORT;
     }
 
     if (dlen) {
-        rc = xhci_msc_bulk(x, dir_in, e->bounce, dlen, &got);
+        rc = xhci_msc_bulk(x, e, dir_in, e->bounce, dlen, &got);
         if (rc == XHCI_E_STALL) {
             stalled = 1;
-            if (xhci_msc_clear_halt(x, dir_in) != 0) {
-                xhci_msc_reset(x);
+            if (xhci_msc_clear_halt(x, e, dir_in) != 0) {
+                xhci_msc_reset(x, e);
                 return USB_MSC_E_TRANSPORT;
             }
         } else if (rc != 0) {
@@ -110,19 +110,19 @@ static int bot(usb_msc *m, const u8 *cdb, u32 cdb_len, int dir_in, u32 dlen,
 
     // The status; one retry after a stall, as the BOT spec describes.
     for (u32 attempt = 0; attempt < 2; attempt++) {
-        rc = xhci_msc_bulk(x, 1, csw, 13, &n);
+        rc = xhci_msc_bulk(x, e, 1, csw, 13, &n);
         if (rc != XHCI_E_STALL)
             break;
-        if (xhci_msc_clear_halt(x, 1) != 0)
+        if (xhci_msc_clear_halt(x, e, 1) != 0)
             break;
     }
     if (rc != 0 || n != 13 || rd_le32(csw) != CSW_SIG ||
         rd_le32(csw + 4) != tag || csw[12] > 2) {
-        xhci_msc_reset(x);
+        xhci_msc_reset(x, e);
         return USB_MSC_E_TRANSPORT;
     }
     if (csw[12] == 2) {                             // phase error
-        xhci_msc_reset(x);
+        xhci_msc_reset(x, e);
         return USB_MSC_E_TRANSPORT;
     }
     if (actual)
@@ -138,7 +138,7 @@ static int scsi_sense(usb_msc *m, u8 *key, u8 *asc)
 
     *key = *asc = 0;
     if (rc == 0 && got >= 14) {
-        const u8 *d = m->x->msc.bounce;
+        const u8 *d = m->ep->bounce;
 
         *key = d[2] & 0x0f;
         *asc = d[12];
@@ -167,17 +167,20 @@ static int scsi_xfer(usb_msc *m, int write, u64 lba, u32 nblk)
     return bot(m, cdb, 16, !write, dlen, 0);
 }
 
-int usb_msc_attach(usb_msc *m, xhci *x)
+int usb_msc_attach(usb_msc *m, xhci *x, u32 idx)
 {
+    xhci_msc *ep;
     u8 cdb[16];
     u32 got = 0;
     int rc, ready = 0;
 
-    if (!m || !x || !x->msc.alive)
+    if (!m || !x || idx >= XHCI_MAX_MSC || !x->msc[idx].alive)
         return USB_MSC_E_NODEV;
+    ep = &x->msc[idx];
     m->x = x;
+    m->ep = ep;
     m->present = 0;
-    m->gen = x->msc.gen;
+    m->gen = ep->gen;
     m->tag = 0;
     m->vendor[0] = m->product[0] = 0;
 
@@ -191,7 +194,7 @@ int usb_msc_attach(usb_msc *m, xhci *x)
     if (rc < 0)
         return USB_MSC_E_TRANSPORT;
     if (rc == 0 && got >= 36) {
-        const u8 *d = x->msc.bounce;
+        const u8 *d = ep->bounce;
 
         for (u32 i = 0; i < 8; i++)
             m->vendor[i] = (d[8 + i] >= 0x20 && d[8 + i] < 0x7f) ? (char)d[8 + i] : ' ';
@@ -230,7 +233,7 @@ int usb_msc_attach(usb_msc *m, xhci *x)
     if (rc != 0 || got < 8)
         return rc < 0 ? USB_MSC_E_TRANSPORT : USB_MSC_E_NOTREADY;
     {
-        const u8 *d = x->msc.bounce;
+        const u8 *d = ep->bounce;
         u32 last = rd_be32(d);
 
         m->bsz = rd_be32(d + 4);
@@ -274,7 +277,7 @@ int usb_msc_read(void *ctx, u64 lba, void *buf, u32 blocks)
     if (!usb_msc_alive(m) || !buf || lba >= m->num_blocks ||
         blocks > m->num_blocks - lba)
         return -1;
-    bounce = m->x->msc.bounce;
+    bounce = m->ep->bounce;
     if (m->bsz == 512) {
         while (blocks) {
             u32 c = blocks > XHCI_MSC_BOUNCE / 512u ? XHCI_MSC_BOUNCE / 512u
@@ -318,7 +321,7 @@ int usb_msc_write(void *ctx, u64 lba, const void *buf, u32 blocks)
     if (!usb_msc_alive(m) || !buf || lba >= m->num_blocks ||
         blocks > m->num_blocks - lba)
         return -1;
-    bounce = m->x->msc.bounce;
+    bounce = m->ep->bounce;
     if (m->bsz == 512) {
         while (blocks) {
             u32 c = blocks > XHCI_MSC_BOUNCE / 512u ? XHCI_MSC_BOUNCE / 512u

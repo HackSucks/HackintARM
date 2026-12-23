@@ -17,7 +17,8 @@
 // Life cycle: usb_msc_attach() after xhci reports a bound device (it waits for
 // the unit to become ready and reads the capacity); the callbacks fail once
 // the device is unplugged (usb_msc_alive() goes false) and work again after a
-// replug and a fresh usb_msc_attach().
+// replug and a fresh usb_msc_attach().  A controller has several independent
+// xhci_msc endpoint slots; `idx` selects the one this object drives.
 #ifndef GH_BOARD_USB_MSC_H
 #define GH_BOARD_USB_MSC_H
 
@@ -26,8 +27,9 @@
 
 typedef struct usb_msc {
     xhci *x;
+    xhci_msc *ep;                   // xhci.msc[idx]
     int  present;                   // attached, capacity known
-    u32  gen;                       // xhci.msc.gen this attach belongs to
+    u32  gen;                       // ep->gen this attach belongs to
     u32  bsz;                       // native logical block size
     u64  blocks;                    // native blocks
     u64  num_blocks;                // 512-byte sectors
@@ -38,7 +40,7 @@ typedef struct usb_msc {
 // Identify the unit, wait until it is ready (up to ~6 s), read its capacity.
 // Returns 0 or a negative USB_MSC_E_* code.  Runs control and bulk transfers:
 // init-time or hot-plug time, never the I/O fast path.
-int usb_msc_attach(usb_msc *m, xhci *x);
+int usb_msc_attach(usb_msc *m, xhci *x, u32 idx);
 
 // True while the device this object attached to is still there.
 int usb_msc_alive(const usb_msc *m);

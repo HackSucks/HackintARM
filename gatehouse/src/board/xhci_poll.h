@@ -13,9 +13,9 @@
 //   * devices present at init are enumerated, and hot-plug is serviced from
 //     xhci_poll(): a connect is debounced for 100 ms and then enumerated, a
 //     disconnect tears the device down;
-//   * control transfers, interrupt-IN endpoints (HID) and one pair of bulk
-//     endpoints (USB mass storage, Bulk-Only Transport); no isochronous, no
-//     streams, one outstanding TD per endpoint;
+//   * control transfers, interrupt-IN endpoints (HID) and bulk endpoint pairs
+//     (USB mass storage, Bulk-Only Transport; several devices per controller);
+//     no isochronous, no streams, one outstanding TD per endpoint;
 //   * 32- and 64-byte contexts (HCCPARAMS1.CSZ), 64-bit addressing required.
 //
 // Memory is never freed: every per-device page is allocated the first time
@@ -31,9 +31,10 @@
 #include "trestle.h"
 
 #define XHCI_MAX_DEV     4u
+#define XHCI_MAX_MSC     XHCI_MAX_DEV   // mass-storage devices across all ports
 #define XHCI_MAX_INTR    6u         // interrupt endpoints across all devices
 #define XHCI_MAX_PORTS   32u
-#define XHCI_POOL_PAGES  72u
+#define XHCI_POOL_PAGES  128u
 #define XHCI_MSC_BOUNCE  (8u * 4096u)   // bytes moved per Bulk-Only command
 #define XHCI_RING_TRBS   64u        // per ring; the last is the Link TRB
 #define XHCI_PENDING     16u        // reports waiting for xhci_poll()
@@ -63,8 +64,8 @@ typedef struct {
     u8       dev_class;
 } xhci_dev;
 
-// The bulk endpoint pair of a USB mass-storage device (at most one per
-// controller).  Driven by usb_msc.c through xhci_msc_bulk().
+// The bulk endpoint pair of one USB mass-storage device.  A controller has
+// XHCI_MAX_MSC of these; usb_msc.c drives one through xhci_msc_bulk().
 typedef struct {
     int      used;                  // pages and a device are bound
     int      alive;                 // endpoints configured and healthy
@@ -106,7 +107,7 @@ typedef struct xhci {
 
     xhci_dev  dev[XHCI_MAX_DEV];
     xhci_intr intr[XHCI_MAX_INTR];
-    xhci_msc  msc;
+    xhci_msc  msc[XHCI_MAX_MSC];
     u8  port_state[XHCI_MAX_PORTS + 1];
     u64 port_since[XHCI_MAX_PORTS + 1];
     u64 port_dirty;                 // ports with a pending change event
@@ -140,16 +141,17 @@ int xhci_enumerate(xhci *x);
 u32 xhci_poll(xhci *x, xhci_report_cb cb, void *cb_ctx);
 
 // ---- mass storage bulk transport ------------------------------------------
-// One bulk transfer on the bound mass-storage device: `in` selects the IN or
+// One bulk transfer on mass-storage endpoint slot `m`: `in` selects the IN or
 // OUT endpoint, `buf` must be inside the controller's pool (the CBW/CSW page
 // or the bounce area) so it is DMA-able.  *actual (optional) is the byte count
 // moved (a short IN transfer is success).  Returns 0, XHCI_E_STALL (the
 // endpoint halted: call xhci_msc_clear_halt), or another XHCI_E_*.
-int xhci_msc_bulk(xhci *x, int in, void *buf, u32 len, u32 *actual);
+int xhci_msc_bulk(xhci *x, xhci_msc *m, int in, void *buf, u32 len,
+                  u32 *actual);
 // ClearFeature(ENDPOINT_HALT) + Reset Endpoint + Set TR Dequeue Pointer.
-int xhci_msc_clear_halt(xhci *x, int in);
+int xhci_msc_clear_halt(xhci *x, xhci_msc *m, int in);
 // Bulk-Only Mass Storage Reset, then clear both halts.
-int xhci_msc_reset(xhci *x);
+int xhci_msc_reset(xhci *x, xhci_msc *m);
 
 // Parse a configuration descriptor for boot-protocol HID interfaces.
 typedef struct {

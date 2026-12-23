@@ -110,6 +110,10 @@ trestle_status trestle_virtio_add(trestle_pci_host *host,
 void trestle_virtio_set_features(trestle_virtio_dev *vdev, u64 features);
 void trestle_virtio_set_config(trestle_virtio_dev *vdev,
                                const void *data, u32 len);
+// Tell the guest the device configuration changed: bump config_generation,
+// set the ISR config-change bit and raise the config vector (or INTx when
+// MSI-X config vectoring is not enabled).
+void trestle_virtio_notify_config(trestle_virtio_dev *vdev);
 // Class-specific setup, called between init and add.  A class that needs
 // more queues (virtio-net control/rx/tx, virtio-input event/status, ...)
 // gets one MSI-X vector per queue plus one for config.

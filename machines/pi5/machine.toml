@@ -18,8 +18,9 @@
 id = "pi5"
 kind = "board"
 description = """
-Raspberry Pi 5 (BCM2712): 4x Cortex-A76, GICv2, VideoCore VII.  Planned
-bring-up board; see docs/baremetal.md.
+Raspberry Pi 5 (BCM2712): 4x Cortex-A76, GICv2, VideoCore VII.  Bring-up
+board with SD/NVMe/RP1 USB backends, waiting for hardware testing; see
+docs/boards-rpi.md.
 """
 
 [identity]

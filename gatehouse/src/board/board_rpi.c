@@ -9,10 +9,10 @@
 //   virtual PCI slot 2   virtio-blk   <- the microSD card
 //   virtual PCI slot 3   virtio-input <- USB keyboards (RP1 xHCI, boot protocol)
 //   virtual PCI slot 4   virtio-input <- USB mice
-//   virtual PCI slot 5   virtio-blk   <- a USB mass-storage drive (RP1 xHCI)
-// Both are optional and independent: a board with only an SD card gets slot 2,
-// a board with only an NVMe gets slot 1.  Which one macOS boots from is a
-// property of the volume, not of this code.
+//   virtual PCI slots 5-8 virtio-blk  <- up to four USB mass-storage drives
+// Every function is optional and independent: a board with only an SD card
+// gets slot 2, a board with only an NVMe gets slot 1.  Which one macOS boots
+// from is a property of the volume, not of this code.
 #include "gh.h"
 #include "board_rpi.h"
 #include "rpi_detect.h"
@@ -29,7 +29,8 @@
 #define RPI_SLOT_SD    2
 #define RPI_SLOT_KBD   3
 #define RPI_SLOT_MOUSE 4
-#define RPI_SLOT_USBDISK 5
+#define RPI_SLOT_USBDISK_FIRST 5
+#define RPI_USB_DISK_SLOTS     4
 
 // RP1's two DWC3 host controllers sit in its BAR1 at these offsets
 // (rp1.dtsi: usb@200000, usb@300000).
@@ -208,85 +209,144 @@ static void on_report(void *ctx, int kind, const u8 *data, u32 len)
 
 
 // ---- USB mass storage -------------------------------------------------------
-// The virtio-blk function is registered at boot if a drive is present then;
-// its capacity is fixed from that moment (the guest read it).  A drive that is
-// unplugged makes I/O fail; the same-sized drive plugged back in (on either
-// controller) is re-bound.  A drive first plugged in after boot cannot be added
-// to a running guest and is only logged.
-static usb_msc           g_usb_msc;
-static trestle_block_ops g_usb_ops;
-static trestle_virtio_blk g_usb_blk;
-static int               g_usb_blk_registered;
-static u64               g_usb_blk_blocks;
-static u32               g_msc_seen_gen[RP1_USB_CTRLS];
+// Up to four USB mass-storage devices are exposed as independent virtio-blk
+// functions (slots 5..8).  A slot created at boot stays registered when its
+// drive is unplugged so I/O fails cleanly; a replacement drive reuses the
+// first vacant slot and updates its capacity/config generation.  A drive that
+// first appears after boot gets a new slot only if one is still free, and the
+// guest may need to rescan PCI to notice a brand-new function.
+typedef struct {
+    int registered;                 // a virtio-blk function was added
+    int present;                    // a drive is currently attached
+    trestle_virtio_blk blk;
+    trestle_block_ops ops;
+    usb_msc backend;
+    xhci_msc *endpoint;             // xhci.msc slot bound at `gen`
+    u32 gen;
+} rpi_usb_disk;
 
-static int usb_disk_try_attach(u32 i)
+static rpi_usb_disk g_usb_disks[RPI_USB_DISK_SLOTS];
+static const char *const k_usb_disk_names[RPI_USB_DISK_SLOTS] = {
+    "virtio-blk-usb0", "virtio-blk-usb1", "virtio-blk-usb2", "virtio-blk-usb3"
+};
+static const char *const k_usb_slot_labels[RPI_USB_DISK_SLOTS] = {
+    "5", "6", "7", "8"
+};
+static u32 g_msc_seen_gen[RP1_USB_CTRLS][XHCI_MAX_MSC];
+static trestle_pci_host *g_rpi_pci_host;
+
+static void log_disk_slot(const char *prefix, u32 slot, const char *suffix)
 {
-    int rc = usb_msc_attach(&g_usb_msc, &g_xhci[i]);
+    gh_log(prefix);
+    gh_log(k_usb_slot_labels[slot]);
+    gh_log(suffix);
+}
 
-    g_msc_seen_gen[i] = g_xhci[i].msc.gen;
+static rpi_usb_disk *usb_disk_slot_for_new(void)
+{
+    rpi_usb_disk *fresh = 0;
+
+    for (u32 i = 0; i < RPI_USB_DISK_SLOTS; i++) {
+        rpi_usb_disk *d = &g_usb_disks[i];
+
+        if (d->registered && !d->present)
+            return d;               // reuse a slot macOS already enumerated
+        if (!d->registered && !fresh)
+            fresh = d;
+    }
+    return fresh;
+}
+
+static int usb_disk_bind(rpi_usb_disk *d, u32 slot, xhci *x, u32 idx)
+{
+    int rc = usb_msc_attach(&d->backend, x, idx);
+
     if (rc != 0) {
         gh_loghex("board: USB disk attach failed, code ", (u64)(i64)rc);
-        g_usb_msc.present = 0;
+        d->backend.present = 0;
         return rc;
     }
+    usb_msc_fill_ops(&d->backend, &d->ops);
     gh_log("board: USB disk          : ");
-    gh_log(g_usb_msc.vendor);
-    gh_log(g_usb_msc.product);
+    gh_log(d->backend.vendor);
+    gh_log(d->backend.product);
     gh_log("\n");
-    gh_loghex("board: USB disk sectors  : ", g_usb_msc.num_blocks);
+    gh_loghex("board: USB disk sectors  : ", d->backend.num_blocks);
+
+    if (!d->registered) {
+        if (trestle_virtio_blk_init(&d->blk, k_usb_disk_names[slot], &d->ops,
+                                    &d->backend) != TRESTLE_OK ||
+            trestle_virtio_blk_add(&d->blk, g_rpi_pci_host,
+                                   RPI_SLOT_USBDISK_FIRST + (int)slot) !=
+                TRESTLE_OK) {
+            gh_log("board: USB disk: virtio-blk registration failed\n");
+            d->backend.present = 0;
+            return -1;
+        }
+        d->registered = 1;
+        log_disk_slot("board: virtio-blk slot ", slot, " <- USB disk\n");
+    } else {
+        trestle_virtio_blk_update(&d->blk, &d->ops, &d->backend);
+        log_disk_slot("board: USB disk re-attached (slot ", slot, ")\n");
+    }
+    d->present = 1;
+    d->endpoint = &x->msc[idx];
+    d->gen = d->endpoint->gen;
     return 0;
+}
+
+static void usb_disk_service(void)
+{
+    for (u32 i = 0; i < RPI_USB_DISK_SLOTS; i++) {
+        rpi_usb_disk *d = &g_usb_disks[i];
+
+        if (d->present && !usb_msc_alive(&d->backend)) {
+            d->present = 0;
+            d->backend.present = 0;     // I/O now fails cleanly
+            log_disk_slot("board: USB disk removed (slot ", i, ")\n");
+        }
+    }
+    for (u32 c = 0; c < RP1_USB_CTRLS; c++) {
+        if (!g_xhci_up[c])
+            continue;
+        for (u32 j = 0; j < XHCI_MAX_MSC; j++) {
+            xhci_msc *ep = &g_xhci[c].msc[j];
+            rpi_usb_disk *d;
+            int owned = 0;
+
+            if (!ep->alive || ep->gen == g_msc_seen_gen[c][j])
+                continue;
+            g_msc_seen_gen[c][j] = ep->gen;
+            for (u32 i = 0; i < RPI_USB_DISK_SLOTS; i++) {
+                if (g_usb_disks[i].present &&
+                    g_usb_disks[i].endpoint == ep &&
+                    g_usb_disks[i].gen == ep->gen) {
+                    owned = 1;
+                    break;
+                }
+            }
+            if (owned)
+                continue;
+            d = usb_disk_slot_for_new();
+            if (!d) {
+                gh_log("board: USB disk slots full; another USB disk ignored\n");
+                continue;
+            }
+            (void)usb_disk_bind(d, (u32)(d - g_usb_disks), &g_xhci[c], j);
+        }
+    }
 }
 
 static int add_usb_disk(trestle_pci_host *host)
 {
-    for (u32 i = 0; i < RP1_USB_CTRLS; i++) {
-        if (!g_xhci_up[i] || !g_xhci[i].msc.alive)
-            continue;
-        if (usb_disk_try_attach(i) != 0)
-            continue;
-        usb_msc_fill_ops(&g_usb_msc, &g_usb_ops);
-        if (trestle_virtio_blk_init(&g_usb_blk, "virtio-blk-usb", &g_usb_ops,
-                                    &g_usb_msc) != TRESTLE_OK ||
-            trestle_virtio_blk_add(&g_usb_blk, host, RPI_SLOT_USBDISK) !=
-                TRESTLE_OK) {
-            gh_log("board: USB disk: virtio-blk registration failed\n");
-            g_usb_msc.present = 0;
-            return 0;
-        }
-        g_usb_blk_registered = 1;
-        g_usb_blk_blocks = g_usb_msc.num_blocks;
-        gh_log("board: virtio-blk slot 5 <- USB disk\n");
-        return 1;
-    }
-    return 0;
-}
+    int n = 0;
 
-// Called from the poll path: notice a drive going away or coming (back).
-static void usb_disk_service(void)
-{
-    if (g_usb_msc.present && !usb_msc_alive(&g_usb_msc)) {
-        g_usb_msc.present = 0;              // I/O now fails cleanly
-        gh_log("board: USB disk removed\n");
-    }
-    for (u32 i = 0; i < RP1_USB_CTRLS; i++) {
-        if (!g_xhci_up[i] || !g_xhci[i].msc.alive ||
-            g_xhci[i].msc.gen == g_msc_seen_gen[i] || g_usb_msc.present)
-            continue;
-        if (usb_disk_try_attach(i) != 0)
-            continue;
-        if (!g_usb_blk_registered) {
-            gh_log("board: USB disk plugged in after boot: not exposed "
-                   "(the guest's disk list is fixed at boot)\n");
-            g_usb_msc.present = 0;
-        } else if (g_usb_msc.num_blocks != g_usb_blk_blocks) {
-            gh_log("board: USB disk differs in size from the one registered: "
-                   "not exposed\n");
-            g_usb_msc.present = 0;
-        } else {
-            gh_log("board: USB disk re-attached\n");
-        }
-    }
+    g_rpi_pci_host = host;
+    usb_disk_service();
+    for (u32 i = 0; i < RPI_USB_DISK_SLOTS; i++)
+        if (g_usb_disks[i].present)
+            n++;
+    return n;
 }
 
 static int add_usb_input(trestle_pci_host *host)
@@ -333,8 +393,9 @@ static int add_usb_input(trestle_pci_host *host)
 
     n_devices = add_usb_disk(host);
 
-    // Present a keyboard and a mouse whether or not one is plugged in now:
-    // there is no hot-plug yet, but the guest sees stable devices.
+    // Present a keyboard and a mouse whether or not one is plugged in now.
+    // The virtio-input devices are stable across USB hot-plug, so a keyboard
+    // or mouse attached after boot reports through the same guest devices.
     for (u32 i = 0; i < sizeof(keys); i++)
         keys[i] = 0;
     hid_kbd_keybits(keys, sizeof(keys));

@@ -235,6 +235,29 @@ static void test_virtqueue(trestle_pci_host *h, trestle_virtio_blk *blk)
     assert(g_intx_level == 0);
 }
 
+static void test_blk_reconfig(trestle_pci_host *h, trestle_virtio_blk *blk)
+{
+    static trestle_block_ops ops2;
+    static trestle_memblock mem2;
+    static u8 disk2[8 * TRESTLE_BLOCK_SIZE];
+
+    // A removable-backend replacement updates capacity and raises config.
+    for (u32 i = 0; i < sizeof(disk2); i++)
+        disk2[i] = (u8)(i * 3u);
+    assert(trestle_memblock_init(&mem2, disk2, sizeof(disk2), &ops2) ==
+           TRESTLE_OK);
+    g_intx_count = 0;
+    g_intx_level = 0;
+    trestle_virtio_blk_update(blk, &ops2, &mem2);
+    assert(blk->vdev.config_generation == 1);
+    assert((blk->vdev.isr & 2u) != 0);
+    assert(blk->vdev.config[0] == 8 && blk->vdev.config[1] == 0);
+    assert(g_intx_level == 1);
+    trestle_pci_intx_deassert(&blk->vdev.pci);
+    g_intx_level = 0;
+    (void)h;
+}
+
 int main(void)
 {
     static trestle_pci_host host;
@@ -262,6 +285,7 @@ int main(void)
 
     test_config_and_bars(&host, &blk);
     test_virtqueue(&host, &blk);
+    test_blk_reconfig(&host, &blk);
 
     // Absent function reads all ones; writes are ignored.
     assert(cfg_read(&host, 17, 0, 0, 2) == 0xffff);

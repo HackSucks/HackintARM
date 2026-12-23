@@ -160,7 +160,7 @@ static void t_short_packet_and_filtering(void)
     sim_usb disk2 = mk(4, bot_cfg, sizeof(bot_cfg), 0, 9, 0x5679);   // second MSC (SS port)
     sim_usb hub = mk(3, hub_cfg, sizeof(hub_cfg), 9, 64, 0x0101);
 
-    printf("xhci: first mass-storage device bound, second ignored, hub ignored, short report\n");
+    printf("xhci: two mass-storage devices bound, hub ignored, short report\n");
     ht_reset();
     memset(&g_x, 0, sizeof(g_x));
     sim = sim_xhci_new(BASE, DMA_OFF, 32, 0, 0);                           // no DWC3 regs, no scratchpad
@@ -170,11 +170,13 @@ static void t_short_packet_and_filtering(void)
     sim_xhci_attach(sim, 4, &hub);
     CHECK(xhci_init(&g_x, BASE, DMA_OFF) == 0);
     CHECK(xhci_enumerate(&g_x) == 1);                                      // one HID endpoint
-    CHECK(g_x.msc.alive && g_x.msc.used && g_x.msc.gen == 1);
-    CHECK(g_x.msc.in_dci == 3 && g_x.msc.out_dci == 4);
-    CHECK(g_x.msc.in_mps == 512 && g_x.msc.out_mps == 512);
-    CHECK(sim_xhci_slots_in_use(sim) == 2);                                // disk1 + keyboard; the rest released
-    CHECK(sim_xhci_cmd_count(sim, 10) == 2);                               // Disable Slot: second MSC, hub
+    CHECK(g_x.msc[0].alive && g_x.msc[0].used && g_x.msc[0].gen == 1);
+    CHECK(g_x.msc[0].in_dci == 3 && g_x.msc[0].out_dci == 4);
+    CHECK(g_x.msc[0].in_mps == 512 && g_x.msc[0].out_mps == 512);
+    CHECK(g_x.msc[1].alive && g_x.msc[1].used && g_x.msc[1].gen == 1);
+    CHECK(g_x.msc[1].in_dci == 3 && g_x.msc[1].out_dci == 4);
+    CHECK(sim_xhci_slots_in_use(sim) == 3);                                // disk1 + keyboard + disk2; hub released
+    CHECK(sim_xhci_cmd_count(sim, 10) == 1);                               // Disable Slot: hub only
     CHECK(sim_xhci_ep_interval(sim, 2, 0x81) == 9);                        // HS: bInterval 10 -> 2^9
     {
         uint8_t r[5] = { 0, 0, 0x04, 0, 0 };                               // a short 5-byte report
@@ -190,7 +192,7 @@ static void t_init_errors(void)
     printf("xhci: bad controllers are refused\n");
     ht_reset();
     memset(&g_x, 0, sizeof(g_x));
-    sim = sim_xhci_new(BASE, DMA_OFF, 32, 0, 100);                         // needs more scratchpads than the pool has
+    sim = sim_xhci_new(BASE, DMA_OFF, 32, 0, 200);                         // needs more scratchpads than the pool has
     (void)sim;
     CHECK(xhci_init(&g_x, BASE, DMA_OFF) == XHCI_E_NOMEM);
     CHECK(xhci_init(0, BASE, DMA_OFF) == XHCI_E_NOTXHCI);

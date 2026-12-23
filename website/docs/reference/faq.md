@@ -24,7 +24,9 @@ System Settings, graphics, keyboard and mouse input. See
 
 ### What does not work yet?
 
-- Booting on physical AArch64 boards (Pi 5 and RK3588 are planned).
+- Validated booting on physical AArch64 boards: Pi 5 bring-up backends exist
+  for SD, NVMe and RP1 USB HID/mass storage and need testing on hardware;
+  RK3588 is still planned.
 - Audio, WiFi and Ethernet.
 - Laptop PS/2 and I2C trackpad drivers.
 - iCloud, iMessage, App Store and other SEP-gated activation services.
@@ -35,9 +37,11 @@ System Settings, graphics, keyboard and mouse input. See
 
 The platform architecture is complete and validated on QEMU: PAC rewriting,
 GICv2/v3, stage 2, the virtual PCIe root complex, virtio-blk, the paravirtual
-GPU and the co-located service. A physical port needs board-specific work:
-a boot front-end, storage backends, a DRM/KMS + Vulkan service build and input
-drivers. See [Supported Devices](../getting-started/supported-devices.md) and
+GPU and the co-located service. Pi 5 now has bring-up code for board detection,
+microSD, NVMe and RP1 USB HID/mass storage (Bulk-Only Transport, no hubs or
+UAS), tested against register-level simulators. It still needs its first
+hardware boot, a board launcher and GPU/display service bring-up.
+See [Supported Devices](../getting-started/supported-devices.md) and
 [Machines & Boards](machines.md).
 
 ### Does HackintARM modify macOS files or the disk?
@@ -115,11 +119,14 @@ Turnip, native backends), but those board backends are not implemented yet.
 
 ### Can I install this on a Raspberry Pi 5 / RK3588 / phone / tablet today?
 
-Not yet. Pi 5 and RK3588 have machine descriptions and service configuration,
-but no physical board boot has been completed. The Kirin 710A tablet in the
-design notes lacks native 16K stage-1 support; Gatehouse's incremental shadow
-page tables cover 4K-only cores, but no physical 4K-only board has been booted
-yet.
+Not as a finished install. Raspberry Pi 5 is the first bring-up target:
+`machines/pi5` plus board detection, SD/NVMe storage and RP1 USB HID/mass
+storage backends compile and pass simulator tests, but no physical Pi 5 boot
+has been completed and there is no board launcher yet. USB mass storage is
+Bulk-Only Transport only (no UAS) and root-port only (no hubs). RK3588 and the
+other boards are still planned. The Kirin 710A tablet in the design notes lacks
+native 16K stage-1 support; Gatehouse's incremental shadow page tables cover
+4K-only cores, but no physical 4K-only board has been booted yet.
 
 ### How do I preserve my account when rebuilding?
 

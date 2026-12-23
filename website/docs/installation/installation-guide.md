@@ -259,7 +259,7 @@ The third stage assembles the macOS disk and the UEFI boot partition.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `machine` | `qemu-virt` | Machine description to build for. `qemu-virt` is the bootable target; `pi5` and `rk3588` are planned board descriptions. |
+| `machine` | `qemu-virt` | Machine description to build for. `qemu-virt` is the bootable target; `pi5` has bring-up backends awaiting hardware testing (no board launcher yet); `rk3588` is planned. |
 | `out` | `build/bnr/combined.img` | Where to write the combined APFS disk image |
 | `size` | `40 GiB` | APFS container size: `40` or `48` GiB |
 | `data_src` | *(empty)* | Existing HackintARM image whose Data volume (account, home, first-login state) should be carried over |

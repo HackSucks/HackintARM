@@ -247,6 +247,15 @@ void trestle_virtio_set_config(trestle_virtio_dev *vdev,
     vdev->config_size = len;
 }
 
+void trestle_virtio_notify_config(trestle_virtio_dev *vdev)
+{
+    if (!vdev)
+        return;
+    vdev->config_generation++;
+    vdev->isr |= 2u;                    // ISR bit 1: configuration changed
+    trestle_pci_raise(&vdev->pci, vdev->msix_config);
+}
+
 // ---------------------------------------------------------------------------
 // Common config register file.
 // ---------------------------------------------------------------------------

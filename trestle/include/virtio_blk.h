@@ -36,6 +36,12 @@ trestle_status trestle_virtio_blk_init(trestle_virtio_blk *blk,
 trestle_status trestle_virtio_blk_add(trestle_virtio_blk *blk,
                                       trestle_pci_host *host, int slot);
 
+// Update the block backend and capacity of a live virtio-blk device (for
+// example when a removable USB disk is replaced) and notify the guest with a
+// configuration-change interrupt.  The guest driver may still need to rescan.
+void trestle_virtio_blk_update(trestle_virtio_blk *blk,
+                               const trestle_block_ops *ops, void *ctx);
+
 // A small RAM-backed backend for bring-up and the model tests.
 typedef struct {
     u8 *data;

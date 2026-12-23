@@ -163,11 +163,12 @@ unique.
 4. `make -C trestle adt-diff` and `ci/build.sh` prove the two trees still agree
    and every description loads.
 
-`machines/pi5` and `machines/rk3588` are the two planned boards.  They exist to
-exercise the parts of the schema the QEMU bring-up does not: Pi 5 is a GICv2
-machine, and RK3588 is heterogeneous (4x Cortex-A55 + 4x Cortex-A76).  Their
-addresses are marked "planned" and are checked against the board on the bench
-before it boots.
+`machines/pi5` is the Raspberry Pi 5 bring-up board: its board detection,
+SD/NVMe and RP1 USB HID/mass-storage backends are written and simulator-tested,
+but the first hardware boot is still to be done.  `machines/rk3588` is the
+planned heterogeneous board (4x Cortex-A55 + 4x Cortex-A76).  Both exercise
+schema pieces the QEMU bring-up does not (Pi 5 is GICv2); addresses marked
+"VERIFY" in the Pi 5 file are checked against the board on the bench.
 
 ## The virtual root complex on a board
 

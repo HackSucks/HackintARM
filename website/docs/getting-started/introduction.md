@@ -15,9 +15,10 @@ is the base for physical AArch64 boards.
     - **Working now:** macOS 27.0 (26A428) and 27.3 (26C62) on QEMU `virt`,
       through Setup Assistant, login, WindowServer, Dock, Finder and System
       Settings.
-    - **Not yet supported:** booting on physical hardware. `pi5` and `rk3588`
-      have machine descriptions, but their board front-ends and physical
-      device backends are future work.
+    - **Bring-up / hardware testing needed:** Raspberry Pi 5 has board
+      detection, SD/NVMe and RP1 USB HID/mass-storage backends written and
+      simulator-tested, but no physical boot has been completed yet. `rk3588`
+      is still a planned machine description.
     - **Not yet supported:** audio, WiFi, Ethernet, laptop PS/2/I2C input,
       iCloud/App Store activation and other SEP-gated services.
 
@@ -89,12 +90,13 @@ tree.
 
 | | QEMU `virt` | Physical boards |
 |---|---|---|
-| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-planned">Planned</span> |
-| Setup Assistant and login | <span class="status-ok">Working</span> | <span class="status-planned">Planned</span> |
-| WindowServer / Metal / display | <span class="status-ok">Working</span> | <span class="status-planned">Planned</span> |
-| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Needs drivers</span> |
+| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-partial">Pi 5 bring-up code, untested on hardware</span> |
+| Setup Assistant and login | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
+| WindowServer / Metal / display | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
+| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 5 RP1 USB HID backend (no hubs), simulator-tested</span> |
+| Storage | <span class="status-ok">virtio-blk</span> | <span class="status-partial">Pi 5 SD/NVMe/USB mass storage (BOT, no UAS/hubs), simulator-tested</span> |
 | Audio / WiFi / Ethernet | <span class="status-no">Not supported</span> | <span class="status-no">Not supported</span> |
-| Build and run via buildnrun | <span class="status-ok">Supported</span> | <span class="status-no">No launcher yet</span> |
+| Build and run via buildnrun | <span class="status-ok">Supported</span> | <span class="status-no">No board launcher yet</span> |
 
 See [What Works](../reference/what-works.md) for the complete status matrix and
 [Supported Devices](supported-devices.md) for the device-by-device list.

@@ -180,7 +180,7 @@ hardware. See [Machines & Boards](../reference/machines.md) and the repository's
 |---|---|---|:---:|---|---|
 | **QEMU `virt`** | Emulated `max` | yes | emulated | GICv3 | <span class="status-ok">Supported reference target</span> |
 | **QEMU `virt` GICv2** | Emulated `max` | yes | emulated | GICv2 | <span class="status-partial">Developer test target</span> |
-| **Raspberry Pi 5** | 4× Cortex-A76 | yes | no (PAC patch path) | GIC-400 (GICv2) | <span class="status-planned">Planned</span> |
+| **Raspberry Pi 5** | 4× Cortex-A76 | yes | no (PAC patch path) | GIC-400 (GICv2) | <span class="status-partial">Bring-up code, untested on hardware</span> |
 | **Rockchip RK3588** | 4× Cortex-A76 + 4× Cortex-A55 | yes (A76) | no (PAC patch path) | GIC-600 (GICv3) | <span class="status-planned">Planned</span> |
 | **Snapdragon X Elite** | Oryon | yes | yes | GICv3 | <span class="status-planned">Planned / candidate</span> |
 | **Armv9 SBC/laptop** | Cortex-X2 / A7xx | yes | yes | GICv3 | <span class="status-planned">Ideal if available</span> |
@@ -188,9 +188,12 @@ hardware. See [Machines & Boards](../reference/machines.md) and the repository's
 
 !!! warning "No board has booted macOS yet"
 
-    The physical-board table describes the porting plan and the hardware
-    filter. The first real-board bring-up (Gatehouse/Trestle + ADT + 16K to a
-    serial console) has not happened yet. Do not buy hardware expecting a
+    The physical-board table describes the hardware filter and bring-up
+    status. The Raspberry Pi 5 has board detection, SD/NVMe storage and RP1
+    USB HID/mass-storage backends written and simulator-tested, but the first
+    real-board boot has not happened and there is no board launcher yet. USB
+    support currently has **no hub support** and mass storage uses
+    **Bulk-Only Transport (no UAS)**. Do not buy hardware expecting a
     ready-made HackintARM install today.
 
 ## Compatibility summary

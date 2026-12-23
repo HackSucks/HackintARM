@@ -361,9 +361,13 @@ int xhci_init(xhci *x, u64 base_cpu, u64 dma_offset)
         x->intr[i].used = x->intr[i].alive = 0;
         x->intr[i].ring = 0;
     }
-    x->msc.used = x->msc.alive = 0;
-    x->msc.ring_in = x->msc.ring_out = x->msc.buf = x->msc.bounce = 0;
-    x->msc.gen = 0;
+    for (u32 i = 0; i < XHCI_MAX_MSC; i++) {
+        xhci_msc *m = &x->msc[i];
+
+        m->used = m->alive = 0;
+        m->ring_in = m->ring_out = m->buf = m->bounce = 0;
+        m->gen = 0;
+    }
     for (u32 i = 0; i <= XHCI_MAX_PORTS; i++) {
         x->port_state[i] = XHCI_PORT_NONE;
         x->port_since[i] = 0;
@@ -589,9 +593,13 @@ static void dev_remove(xhci *x, xhci_dev *d)
             ie->used = 0;
         }
     }
-    if (x->msc.used && x->msc.dev == idx) {
-        x->msc.alive = 0;
-        x->msc.used = 0;
+    for (u32 i = 0; i < XHCI_MAX_MSC; i++) {
+        xhci_msc *m = &x->msc[i];
+
+        if (m->used && m->dev == idx) {
+            m->alive = 0;
+            m->used = 0;
+        }
     }
     if (d->slot) {
         cmd(x, TRB_CMD_DISABLE_SLOT, 0, (u32)d->slot << 24, 0);
@@ -610,10 +618,8 @@ static xhci_intr *intr_alloc(xhci *x)
     return 0;
 }
 
-static int msc_pages(xhci *x)
+static int msc_pages(xhci *x, xhci_msc *m)
 {
-    xhci_msc *m = &x->msc;
-
     if (!m->ring_in) {
         m->ring_in = pool_page(x);
         m->ring_out = pool_page(x);
@@ -652,6 +658,7 @@ static int setup_device(xhci *x, u32 port, u32 speed)
     u16 mps;
     xhci_hid_if hid[4];
     xhci_msc_if mi;
+    xhci_msc *msc = 0;
     u32 nh, nm, total, cfgval;
     int is_hub = 0, rc;
 
@@ -740,9 +747,16 @@ static int setup_device(xhci *x, u32 port, u32 speed)
         goto fail;
     nh = xhci_parse_hid(d->buf, total, hid, 4, &is_hub);
     nm = xhci_parse_msc(d->buf, total, &mi);
-    if (nm && x->msc.used) {
-        rpi_log("usb: second mass-storage device ignored\n");
-        nm = 0;
+    if (nm) {
+        for (u32 i = 0; i < XHCI_MAX_MSC; i++)
+            if (!x->msc[i].used) {
+                msc = &x->msc[i];
+                break;
+            }
+        if (!msc) {
+            rpi_log("usb: mass-storage slots full; device ignored\n");
+            nm = 0;
+        }
     }
     if (is_hub || d->dev_class == 9)
         rpi_log("usb: hub on a root port: not supported, ignored\n");
@@ -806,11 +820,11 @@ static int setup_device(xhci *x, u32 port, u32 speed)
             used_intr[nint++] = ie;
         }
         if (nm) {
-            xhci_msc *m = &x->msc;
+            xhci_msc *m = msc;
             u32 in_dci = ((u32)(mi.in_ep & 0x0fu) * 2u) + 1u;
             u32 out_dci = (u32)(mi.out_ep & 0x0fu) * 2u;
 
-            rc = msc_pages(x);
+            rc = msc_pages(x, m);
             if (rc != 0)
                 goto fail;
             m->dev = (u8)didx;
@@ -856,8 +870,8 @@ static int setup_device(xhci *x, u32 port, u32 speed)
             intr_arm(x, used_intr[i]);
         }
         if (nm) {
-            x->msc.alive = 1;
-            x->msc.gen++;
+            msc->alive = 1;
+            msc->gen++;
             rpi_loghex("usb: mass-storage device vid:pid : ",
                        ((u64)d->vid << 16) | d->pid);
         }
@@ -1041,20 +1055,23 @@ static int ev_wait_xfer(xhci *x, u32 slot, u32 dci, u32 timeout_us, u32 *out)
 
 #define MSC_MAX_TRBS 12u
 
-int xhci_msc_bulk(xhci *x, int in, void *buf, u32 len, u32 *actual)
+int xhci_msc_bulk(xhci *x, xhci_msc *m, int in, void *buf, u32 len,
+                  u32 *actual)
 {
-    xhci_msc *m = &x->msc;
-    u8 *ring = in ? m->ring_in : m->ring_out;
-    u32 *enq = in ? &m->enq_in : &m->enq_out;
-    u32 *cyc = in ? &m->cyc_in : &m->cyc_out;
-    u32 dci = in ? m->in_dci : m->out_dci;
+    u8 *ring;
+    u32 *enq, *cyc;
+    u32 dci;
     u64 tptr[MSC_MAX_TRBS];
     u32 tlen[MSC_MAX_TRBS], ntrb = 0, left = len, e[4], cc, got;
     u8 *p = (u8 *)buf;
     int rc;
 
-    if (!m->alive || !x->running)
+    if (!x || !m || !m->alive || !x->running)
         return XHCI_E_NODEV;
+    ring = in ? m->ring_in : m->ring_out;
+    enq = in ? &m->enq_in : &m->enq_out;
+    cyc = in ? &m->cyc_in : &m->cyc_out;
+    dci = in ? m->in_dci : m->out_dci;
     if (len == 0 || len > XHCI_MSC_BOUNCE)
         return XHCI_E_NOMEM;
     if (!in)
@@ -1115,16 +1132,15 @@ int xhci_msc_bulk(xhci *x, int in, void *buf, u32 len, u32 *actual)
     return 0;
 }
 
-int xhci_msc_clear_halt(xhci *x, int in)
+int xhci_msc_clear_halt(xhci *x, xhci_msc *m, int in)
 {
-    xhci_msc *m = &x->msc;
     xhci_dev *d;
     u32 dci = in ? m->in_dci : m->out_dci;
     u16 addr = (u16)((dci >> 1) | (in ? 0x80u : 0u));
     u8 *halted = in ? &m->in_halted : &m->out_halted;
     int rc;
 
-    if (!m->alive)
+    if (!x || !m || !m->alive)
         return XHCI_E_NODEV;
     d = &x->dev[m->dev];
     rc = ctrl_xfer(x, d, 0x02, 1, 0, addr, 0);          // CLEAR_FEATURE(HALT)
@@ -1139,20 +1155,19 @@ int xhci_msc_clear_halt(xhci *x, int in)
     return rc;
 }
 
-int xhci_msc_reset(xhci *x)
+int xhci_msc_reset(xhci *x, xhci_msc *m)
 {
-    xhci_msc *m = &x->msc;
     int rc;
 
-    if (!m->alive)
+    if (!x || !m || !m->alive)
         return XHCI_E_NODEV;
     rc = ctrl_xfer(x, &x->dev[m->dev], 0x21, 0xff, 0, m->iface, 0);
     if (rc != 0)
         return rc;
-    rc = xhci_msc_clear_halt(x, 1);
+    rc = xhci_msc_clear_halt(x, m, 1);
     if (rc != 0)
         return rc;
-    return xhci_msc_clear_halt(x, 0);
+    return xhci_msc_clear_halt(x, m, 0);
 }
 
 // ---- descriptor parsing ----------------------------------------------------

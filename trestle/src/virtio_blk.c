@@ -265,6 +265,17 @@ trestle_status trestle_virtio_blk_add(trestle_virtio_blk *blk,
     return trestle_virtio_add(host, &blk->vdev, slot);
 }
 
+void trestle_virtio_blk_update(trestle_virtio_blk *blk,
+                               const trestle_block_ops *ops, void *ctx)
+{
+    if (!blk || !ops)
+        return;
+    blk->ops = ops;
+    blk->ctx = ctx;
+    blk_le64(blk->vdev.config + 0, ops->num_blocks);
+    trestle_virtio_notify_config(&blk->vdev);
+}
+
 // ---------------------------------------------------------------------------
 // RAM-backed block backend (bring-up/tests).
 // ---------------------------------------------------------------------------

@@ -1,13 +1,16 @@
 # Supported Devices
 
 This page is the device compatibility list for HackintARM. It is split into
-**what boots today** (QEMU `virt`) and **what is planned for physical boards**.
+**what boots today** (QEMU `virt`), **bring-up code waiting for hardware
+testing** (Raspberry Pi 5) and **what is planned for physical boards**.
 
-!!! warning "QEMU only right now"
+!!! warning "QEMU is the only validated boot"
 
-    The only end-to-end bootable target is the **QEMU `virt` reference
-    machine** on an x86-64 Linux host. Physical AArch64 boards are a documented
-    porting path, not a currently supported installation target.
+    The only end-to-end bootable target today is the **QEMU `virt` reference
+    machine** on an x86-64 Linux host. The Raspberry Pi 5 machine description
+    and board backends (SD, NVMe, RP1 USB HID and USB mass storage) are
+    implemented and simulator-tested, but no physical Pi 5 boot has been
+    completed yet. The first hardware boot is bring-up work.
 
 ## Status legend
 
@@ -25,9 +28,9 @@ This page is the device compatibility list for HackintARM. It is split into
 | `qemu-virt` | QEMU `virt` with GICv3, VMApple identity | <span class="status-ok">Supported</span> | Default target. Full desktop with macOS 27.0 and 27.3. |
 | `qemu-virt-gicv2` | QEMU `virt` with GICv2 + GICv2m | <span class="status-partial">Developer test target</span> | Proves the GICv2 path before Pi 5; not selectable in the buildnrun choices. |
 | `avp` | Reference Apple virtual platform windows | <span class="status-partial">Design reference</span> | The VMApple device-tree shape Trestle emulates; not a bootable target on its own. |
-| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-planned">Planned</span> | Machine description, GICv2 and service config; board front-end and storage/GPU backends not yet. |
+| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-partial">Bring-up (untested on hardware)</span> | Machine description, GICv2, SD/NVMe, RP1 USB HID and USB mass-storage (BOT, no hubs/UAS) backends implemented and simulator-tested. No physical boot or board launcher yet. |
 | `rk3588` | Rockchip RK3588 | <span class="status-planned">Planned</span> | Heterogeneous 4×A55 + 4×A76 machine description; board front-end and backends not yet. |
-| Any physical board today | Real AArch64 hardware | <span class="status-no">Not supported</span> | First physical-board bring-up has not happened. |
+| Any physical board today | Real AArch64 hardware | <span class="status-no">Not validated</span> | First physical-board bring-up has not happened. |
 
 Machine selection is per build: one Gatehouse/Trestle binary is compiled for
 one machine description. See [Machines & Boards](../reference/machines.md).
@@ -78,8 +81,8 @@ These are the devices that make up the working QEMU boot.
 | iSC partition | <span class="status-ok">Supported</span> | Built by `tools/mkisc`; required by macOS 27 |
 | Trust cache injection | <span class="status-ok">Supported</span> | Merged static trust cache on the ESP |
 | Durable xART seed | <span class="status-ok">Supported</span> | `build/xart.img` via the service guest |
-| Physical NVMe / SATA / USB / SD backends | <span class="status-planned">Planned</span> | Implement `trestle_block_ops` behind virtio-blk |
-| External USB storage | <span class="status-no">Not validated</span> | Not part of the documented working set |
+| Physical NVMe / SATA / USB / SD backends | <span class="status-partial">Pi 5 bring-up code</span> | BCM2712 microSD and PCIe NVMe plus RP1 USB mass storage (Bulk-Only Transport only, no UAS/hubs), simulator-tested; no hardware boot yet. Other boards still planned. |
+| External USB storage | <span class="status-partial">Pi 5 bring-up code only</span> | Up to four USB drives on RP1 root ports; no hubs, no UAS; not validated on hardware. |
 
 ### Input
 
@@ -87,6 +90,7 @@ These are the devices that make up the working QEMU boot.
 |---|---|---|
 | USB HID keyboard and absolute pointer | <span class="status-ok">Supported</span> | QEMU xHCI + `usb-kbd` + `usb-tablet` |
 | Guest `AppleVirtIOInput*` front-ends | <span class="status-partial">Available via virtio-input options</span> | `INPUT=tablet`, `keyboard`, `mouse`, `both` |
+| Pi 5 RP1 USB HID | <span class="status-partial">Bring-up code</span> | Boot-protocol USB keyboard/mouse routed to virtio-input; root ports only (no hubs); simulator-tested, not yet booted on hardware |
 | Laptop PS/2 keyboard | <span class="status-no">Not supported</span> | Needs a VoodooPS2-family native kext; no virtio-PS/2 exists |
 | Laptop I2C / HID trackpad | <span class="status-no">Not supported</span> | Needs VoodooI2C/VoodooInput-family work |
 | Touchscreen / Apple multi-touch | <span class="status-no">Not supported</span> | Not part of the current input stack |

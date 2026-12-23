@@ -23,7 +23,8 @@ today="$(date -u +%Y-%m-%d)"
 # ready.  A rollup entry is a CheckRun (`conclusion`) or a StatusContext
 # (`state`); pending is not success.
 ready_filter='
-  select(.mergeable == "MERGEABLE")
+  .[]
+  | select(.mergeable == "MERGEABLE")
   | select(all(.statusCheckRollup[]?;
       (.conclusion // .state) as $s
       | $s == "SUCCESS" or $s == "NEUTRAL" or $s == "SKIPPED"))

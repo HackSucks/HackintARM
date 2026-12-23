@@ -6,16 +6,18 @@ The storage backends and board detection for the Raspberry Pi 5 family live in
 virtio-blk functions, and nothing below Gatehouse's root complex knows about
 PCI.
 
-> **Status: written against Raspberry Pi's published sources and tested against
-> register-level simulators. Never run on a board.** Section
-> [What is and is not verified](#what-is-and-is-not-verified) lists exactly
-> what that means. Treat the first boot as bring-up, not as a regression.
+> **Status: bring-up code for a real board, not just a design.** Board
+> detection, microSD, NVMe, RP1 USB HID and USB mass-storage backends exist
+> and pass host tests against register-level simulators. **Never run on a
+> board yet.** Section [What is and is not verified](#what-is-and-is-not-verified)
+> lists exactly what that means. The next step is testing on Pi 5 hardware:
+> treat the first boot as bring-up, not as a regression.
 
 ## Which boards
 
 | Board | SoC | Status |
 |---|---|---|
-| Pi 5, 2 / 4 / 8 / 16 GB | BCM2712 (C0, C1, D0), 4x Cortex-A76 | supported: `machines/pi5` |
+| Pi 5, 2 / 4 / 8 / 16 GB | BCM2712 (C0, C1, D0), 4x Cortex-A76 | bring-up: `machines/pi5` (untested on hardware) |
 | CM5, CM5 Lite, Pi 500 | BCM2712 | same SoC; storage wiring differs, not covered |
 | Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | **not supported** |
 
@@ -48,10 +50,10 @@ be told apart from the device tree and are reported as `C0/C1`.
 | `sdhci_brcm.{h,c}` | microSD as a `trestle_block_ops` (polled PIO) |
 | `brcm_pcie.{h,c}` | adopt a trained BCM2712 PCIe link, program windows, map the NVMe BAR |
 | `nvme_poll.{h,c}` | NVMe as a `trestle_block_ops` (polled, one I/O queue) |
-| `xhci_poll.{h,c}` | polled xHCI host driver: root-port enumeration, control and interrupt-IN transfers |
+| `xhci_poll.{h,c}` | polled xHCI host driver: root-port enumeration, control, interrupt-IN and multiple bulk mass-storage endpoint pairs |
 | `usb_hid.{h,c}` | HID boot-protocol keyboard and mouse reports -> Linux input events |
-| `usb_msc.{h,c}` | USB mass storage (Bulk-Only Transport + SCSI) as a `trestle_block_ops` |
-| `board_rpi.{h,c}` | detection at boot, registration into virtual slots, the input poll |
+| `usb_msc.{h,c}` | USB mass storage (Bulk-Only Transport + SCSI) as a `trestle_block_ops`, one per device |
+| `board_rpi.{h,c}` | detection at boot, registration into virtual slots, disk-slot hotplug service, the input poll |
 
 Outside `src/board/`: `trestle/src/virtio_input.c` (a virtio-input device class,
 plus a device-initiated-queue API in `virtio.c`) and the hooks below.
@@ -73,10 +75,25 @@ and the host-test build does not need it.
 | 2 | microSD (`sdio1`, 0x10_00FFF000, cfg 0x10_00FFF400) | a card |
 | 3 | USB keyboards, virtio-input (RP1 xHCI) | RP1's PCIe link trained by firmware |
 | 4 | USB mice, virtio-input (RP1 xHCI) | same |
-| 5 | a USB drive, virtio-blk (RP1 xHCI) | a drive present at boot; see [USB mass storage](#usb-mass-storage-and-hot-plug) |
+| 5–8 | up to four USB drives, virtio-blk (RP1 xHCI) | drives present at boot get slots; see [USB mass storage](#usb-mass-storage-and-hot-plug) |
 
 Either, both or neither may be present; each fails independently and logs why.
 Which one macOS boots from is a property of the volume.
+
+### USB caveats
+
+These are limits of the current USB implementation, not just missing test
+coverage:
+
+- **No hubs.** Only devices directly on the RP1 root ports are driven. A hub,
+  or a keyboard/mouse with a built-in hub, is logged and ignored.
+- **No UAS.** Mass storage uses Bulk-Only Transport (BOT) with SCSI transparent
+  commands. UAS-capable drives must offer their BOT alternate (the USB spec
+  requires it for dual-mode devices) or they will not attach. Throughput is
+  one BOT command in flight, not UAS.
+- **Root-port devices only, boot-protocol HID only.** No isochronous audio or
+  video devices, no hub topology, no HID report descriptors beyond boot
+  keyboard/mouse, and no LUNs other than LUN 0.
 
 Both init paths run from `gh_pci_init()`, before the jump, still under UEFI (MMU
 and caches on). The read/write callbacks run later in the EL2 trap path (MMU
@@ -178,10 +195,12 @@ RP1 xHCI (DWC3) -> xhci_poll -> usb_hid -> trestle virtio-input -> macOS
 - **`xhci_poll`** resets each controller, sets up the command, event and
   transfer rings, enumerates root-port devices (USB 2 port reset, USB 3 warm
   reset if it did not train), reads descriptors, and starts an interrupt-IN
-  endpoint for each *boot-protocol* HID interface. It handles 32- and 64-byte
-  contexts, EP0 resizing for full-speed devices, and recovery from the stalled
-  `SET_IDLE` many keyboards produce. For the DWC3 core it checks `GSNPSID` and
-  forces host mode in `GCTL` if firmware did not.
+  endpoint for each *boot-protocol* HID interface or a bulk endpoint pair for
+  each Bulk-Only mass-storage interface (up to four mass-storage devices per
+  controller). It handles 32- and 64-byte contexts, EP0 resizing for
+  full-speed devices, and recovery from the stalled `SET_IDLE` many keyboards
+  produce. For the DWC3 core it checks `GSNPSID` and forces host mode in
+  `GCTL` if firmware did not.
 - **`usb_hid`** decodes 8-byte keyboard and 3/4-byte mouse reports into Linux
   `KEY_*`/`BTN_*`/`REL_*` events (releases, then modifiers, then presses; a
   rollover-error report is ignored).
@@ -205,6 +224,10 @@ interrupt (RP1 MSI-X -> MIP -> a group the guest does not own).
 **Limits of the USB input path:**
 - **No hubs.** A keyboard with a built-in hub, or a hub on a port, is logged
   and ignored (a composite dongle that is one device works).
+- A **new** boot-protocol keyboard or mouse plugged in after boot works without
+  a reboot: the guest's virtio-input devices are stable and the new USB
+  device's reports route through them. Keys/buttons held by an unplugged device
+  are released first.
 - **Boot protocol only**: no report descriptors, so no wheel on mice that
   only report it in report mode, no media keys, no absolute devices.
 - No LED output (CapsLock / NumLock lights), no key-repeat (the guest does it).
@@ -239,23 +262,33 @@ Pointer) and the status read again; a phase error or a bad status block runs a
 Bulk-Only Mass Storage Reset. A drive without a write cache that rejects
 SYNCHRONIZE CACHE is treated as having nothing to flush.
 
-**What the guest sees.** The drive is registered as a virtio-blk function (slot
-5) **if one is plugged in when the machine boots**, because the guest reads the
-capacity once. Then:
-- **Unplug**: every I/O fails (the guest sees an I/O error), nothing hangs.
-- **Replug the same drive** (or one of the same size, on either controller):
-  it is re-attached and I/O works again.
-- **A different size**, or **a drive first plugged in after boot**: it is
-  logged and not exposed. Adding a disk to a running guest needs a virtio
-  configuration change the guest's driver is not known to follow; plug the
-  drive in before power-on if you want it in macOS.
+**What the guest sees.** Up to **four** USB mass-storage drives present at
+boot are registered as independent virtio-blk functions on slots 5–8, each
+with its own vendor/product/sector count and its own I/O path. Then:
+- **Unplug**: every I/O to that slot fails (the guest sees an I/O error),
+  nothing hangs, and the virtio-blk function remains registered. Other USB
+  drives keep working.
+- **Replug a drive** (same drive, a different drive of the same size, or a
+  different-sized drive): the replacement reuses the first vacant USB disk
+  slot, is re-attached, and updates the virtio-blk capacity and config
+  generation (with a config-change interrupt). The old slot is not left as a
+  dangling PCI function.
+- **A drive first plugged in after boot**: if a disk slot is free, a new
+  virtio-blk function is added to the Trestle root complex and logged. Adding
+  a *new PCI function* to a running macOS guest still requires a guest PCI
+  rescan; `AppleVirtIOBlockStorageDevice` reads capacity at probe and this
+  kernel collection has no storage config-change handler, so capacity-change
+  hotplug is best-effort. For guaranteed visibility, attach the drives before
+  power-on; a new **keyboard or mouse** has no such limitation because the
+  virtio-input devices are already present.
 
-**Limits.** One mass-storage device (the first found; a second is ignored).
-LUN 0 only. **Bulk-Only, not UAS:** UAS drives fall back to Bulk-Only, which
-the USB spec requires them to offer, but throughput is whatever BOT gives on
-one command in flight, a fraction of what the port can do. Devices that need
-Linux's `usb-storage` quirks are not handled. A drive that stops answering
-(a bulk transfer outstanding for five seconds) is marked dead until replugged.
+**Limits.** Up to four USB mass-storage devices (slots 5–8; more are logged
+and ignored). LUN 0 only. **Bulk-Only, not UAS:** UAS drives fall back to
+Bulk-Only, which the USB spec requires them to offer, but throughput is
+whatever BOT gives on one command in flight, a fraction of what the port can
+do. **No hubs**, so only root-port devices work. Devices that need Linux's
+`usb-storage` quirks are not handled. A drive that stops answering (a bulk
+transfer outstanding for five seconds) is marked dead until replugged.
 
 ## Bring-up checklist
 
@@ -278,9 +311,9 @@ Read the serial log (the 3-pin debug connector, 115200). In order:
    there tells you which step failed: `usb: device setup failed` carries the
    xHCI completion code (4 = transaction error, 6 = stall, 17 = parameter).
 6. Then the guest: `virtio-blk slot 1/2 <- ...`, `virtio-input slot 3/4 <- ...`,
-   `virtio-blk slot 5 <- USB disk` and the usual `hello, launchd`. After boot,
-   `board: USB disk removed` / `re-attached` and `usb: device removed from port`
-   mark hot-plug events.
+   `virtio-blk slot 5-8 <- USB disk` and the usual `hello, launchd`. After boot,
+   `board: USB disk removed (slot ...)` / `re-attached (slot ...)` and
+   `usb: device removed from port` mark hot-plug events.
 
 If any of the "unverified" items below turns out wrong on silicon, the failure
 should be loud and local (a code in the log), not a hang. The one exception is
@@ -327,6 +360,11 @@ Verified here, by `make -C gatehouse/tests/board` (all pass):
   left it; an unplug-and-replug between polls, a bouncing connector, a device
   that fails to configure (no retry storm, a good device afterwards works) and
   a hub that is ignored and then removed.
+- Multiple USB mass-storage devices on one controller: two independent drives
+  read and written through separate endpoint pairs; unplugging one leaves the
+  other working, and replacing it with a different-sized drive re-attaches via
+  the freed mass-storage slot. Hotplug of HID devices is also covered across
+  unplug/replug cycles.
 - Mass storage against a Bulk-Only SCSI disk model: a unit that reports unit
   attention then not-ready before it comes ready; 512 B and 4 KiB blocks; a
   more-than-2 TiB drive (READ CAPACITY 16, 16-byte CDBs) alongside ordinary
@@ -361,9 +399,15 @@ the logic and the sequencing, not the silicon:**
   non-coherent, so every buffer is cleaned/invalidated).
 - That the unrouted pcie0 ranges and the peripheral-slice gap chosen for virtual
   windows are free.
-- `make -C trestle adt-diff` was not run to completion (the test binary
-  segfaults in this sandbox on the stock QEMU machines too).
-- Whole-image link and boot: only the objects were built, not the PE.
+- Whole-image link and boot on hardware: Gatehouse builds for `MACHINE=pi5`
+  as a PE32+ image and `make -C trestle adt-diff` passes in CI, but the image
+  has not been run on a Pi 5. No board launcher exists yet.
+- **Guest hotplug visibility.** A new keyboard or mouse should work through the
+  already-present virtio-input devices. A newly plugged USB disk only appears
+  instantly if a disk slot and the guest driver cooperate; a different-sized
+  replacement updates the virtio config and raises the config-change interrupt
+  (best effort). Attach drives before boot for predictable macOS disk
+  enumeration.
 - **RP1 on real hardware.** The xHCI offsets, the DWC3 host-mode assumption and
   the state UEFI leaves RP1 in are from `rp1.dtsi` and the Linux `dwc3` driver,
   not from a board. The community UEFI lists RP1 USB as working, which makes
@@ -391,6 +435,7 @@ the logic and the sequencing, not the silicon:**
 3. SD: SDMA/ADMA2 (needs the same DMA offset story as NVMe), then UHS-I.
 4. NVMe: a PRP list for larger transfers and several in-flight commands.
 5. USB: hubs, UAS (the fast mass-storage protocol), an interrupt-driven path to
-   replace the poll triggers, and a way to add a disk after boot.
+   replace the poll triggers, and a reliable hot-add path (likely PCIe
+   hotplug or a guest helper) for a new disk after boot.
 6. A second SD/eMMC-style controller (`sdio2`, the Wi-Fi SDIO) only if wanted;
    it is not storage.

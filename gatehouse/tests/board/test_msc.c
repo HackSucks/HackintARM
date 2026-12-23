@@ -60,8 +60,8 @@ static sim_xhci *bring_up(sim_usb *u, int port, sim_disk *d, int *attach_rc)
     sim_xhci_attach_disk(sim, port, u, d);
     CHECK(xhci_init(&g_x, BASE, DMA_OFF) == 0);
     CHECK(xhci_enumerate(&g_x) == 0);                // no HID endpoints
-    CHECK(g_x.msc.alive);
-    *attach_rc = usb_msc_attach(&g_msc, &g_x);
+    CHECK(g_x.msc[0].alive);
+    *attach_rc = usb_msc_attach(&g_msc, &g_x, 0);
     return sim;
 }
 
@@ -212,7 +212,7 @@ static void t_errors(void)
     g_disk.no_sync_cache = 1;                                // invalid opcode: nothing to flush
     CHECK(usb_msc_flush(&g_msc) == 0);
 
-    CHECK(g_x.msc.alive && usb_msc_alive(&g_msc));
+    CHECK(g_x.msc[0].alive && usb_msc_alive(&g_msc));
 }
 
 static void t_not_ready(void)
@@ -260,7 +260,7 @@ static void t_hotplug(void)
 
         sim_xhci_detach(sim, 1);
         xhci_poll(&g_x, 0, 0);
-        CHECK(!g_x.msc.alive && !usb_msc_alive(&g_msc));
+        CHECK(!g_x.msc[0].alive && !usb_msc_alive(&g_msc));
         CHECK(usb_msc_read(&g_msc, 40, b, 1) != 0);
         CHECK(usb_msc_write(&g_msc, 40, b, 1) != 0);
         CHECK(usb_msc_flush(&g_msc) != 0);
@@ -269,9 +269,9 @@ static void t_hotplug(void)
         for (int i = 0; i < 6; i++) {                        // replug a few times
             sim_xhci_attach_disk(sim, 1, &u, &g_disk);
             settle(&g_x);
-            CHECK(g_x.msc.alive && g_x.msc.gen == (u32)(i + 2));
+            CHECK(g_x.msc[0].alive && g_x.msc[0].gen == (u32)(i + 2));
             CHECK(!usb_msc_alive(&g_msc) || i == 0 ? 1 : 1);
-            CHECK(usb_msc_attach(&g_msc, &g_x) == 0);
+            CHECK(usb_msc_attach(&g_msc, &g_x, 0) == 0);
             CHECK(g_msc.num_blocks == 65536);
             {
                 uint8_t r[4 * 512];
@@ -285,6 +285,68 @@ static void t_hotplug(void)
     }
 }
 
+static void t_multi_and_replace(void)
+{
+    sim_xhci *sim;
+    sim_usb ua, ub, uc;
+    sim_disk da, db, dc;
+    usb_msc ma, mb, mc;
+    uint8_t w[512], r[512];
+    u32 slot_a, slot_b;
+
+    printf("usb mass storage: two drives on one controller, then unplug and replace one\n");
+    ht_reset();
+    memset(&g_x, 0, sizeof(g_x));
+    memset(&ma, 0, sizeof(ma));
+    memset(&mb, 0, sizeof(mb));
+    memset(&mc, 0, sizeof(mc));
+    make_disk(&da, 65536, 512, 65536);       // 32 MiB
+    make_disk(&db, 32768, 512, 32768);       // 16 MiB
+    make_disk(&dc, 8192, 512, 8192);         // 4 MiB replacement
+    make_usb(&ua, 3, bot_hs, sizeof(bot_hs));
+    make_usb(&ub, 3, bot_hs, sizeof(bot_hs));
+    make_usb(&uc, 3, bot_hs, sizeof(bot_hs));
+    sim = sim_xhci_new(BASE, DMA_OFF, 32, 0, 2);
+    sim_xhci_attach_disk(sim, 1, &ua, &da);
+    sim_xhci_attach_disk(sim, 2, &ub, &db);
+    CHECK(xhci_init(&g_x, BASE, DMA_OFF) == 0);
+    CHECK(xhci_enumerate(&g_x) == 0);
+    CHECK(g_x.msc[0].alive && g_x.msc[1].alive);
+    slot_a = g_x.msc[0].gen ? 0 : 1;
+    slot_b = slot_a ? 0 : 1;
+    CHECK(usb_msc_attach(&ma, &g_x, slot_a) == 0);
+    CHECK(usb_msc_attach(&mb, &g_x, slot_b) == 0);
+    CHECK(ma.num_blocks == 65536 && mb.num_blocks == 32768);
+    fill(w, sizeof(w), 21);
+    CHECK(usb_msc_write(&ma, 10, w, 1) == 0);
+    CHECK(memcmp(da.media + 10 * 512, w, sizeof(w)) == 0);
+    fill(w, sizeof(w), 42);
+    CHECK(usb_msc_write(&mb, 10, w, 1) == 0);
+    CHECK(memcmp(db.media + 10 * 512, w, sizeof(w)) == 0);
+    CHECK(usb_msc_read(&ma, 10, r, 1) == 0 && r[0] != 0);
+    CHECK(usb_msc_read(&mb, 10, r, 1) == 0 && r[0] != 0);
+
+    // Unplug the first drive; I/O fails, the other keeps working.
+    sim_xhci_detach(sim, 1);
+    xhci_poll(&g_x, 0, 0);
+    CHECK(!g_x.msc[slot_a].alive && !usb_msc_alive(&ma));
+    CHECK(usb_msc_alive(&mb));
+    CHECK(usb_msc_read(&ma, 10, r, 1) != 0);
+    CHECK(usb_msc_read(&mb, 10, r, 1) == 0);
+
+    // Plug a different-sized drive into the same port and reattach.
+    sim_xhci_attach_disk(sim, 1, &uc, &dc);
+    settle(&g_x);
+    CHECK(g_x.msc[slot_a].alive && g_x.msc[slot_a].gen == 2);
+    CHECK(usb_msc_attach(&mc, &g_x, slot_a) == 0);
+    CHECK(mc.num_blocks == 8192 && usb_msc_alive(&mc));
+    fill(w, sizeof(w), 7);
+    CHECK(usb_msc_write(&mc, 3, w, 1) == 0);
+    CHECK(memcmp(dc.media + 3 * 512, w, sizeof(w)) == 0);
+    CHECK(usb_msc_read(&mb, 10, r, 1) == 0);
+    free(da.media); free(db.media); free(dc.media);
+}
+
 int main(void)
 {
     t_basic(3, bot_hs, sizeof(bot_hs), 1, "high speed (USB 2 port)");
@@ -294,6 +356,7 @@ int main(void)
     t_errors();
     t_not_ready();
     t_hotplug();
+    t_multi_and_replace();
     printf("%s (%d failure%s)\n", ht_failures ? "FAILED" : "ok", ht_failures, ht_failures == 1 ? "" : "s");
     return ht_failures != 0;
 }
