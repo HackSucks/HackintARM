@@ -32,12 +32,15 @@ HackintARM is **experimental**. Today it runs macOS 27 under QEMU, and the
 whole desktop works: Setup Assistant, login, the Dock, Finder, System
 Settings, graphics, and keyboard and mouse input. Both 27.0 and 27.3 boot.
 
-Next up is the same boot on a physical board. That's mostly board support and
-device drivers now, not new architecture.
+New: Raspberry Pi 5 bring-up code (SD, NVMe, USB, V3DV). Passes simulator
+tests, not yet run on a board. [Testers welcome](https://github.com/HackSucks/HackintARM/issues/1).
+
+The next step is the same boot on a physical board. That's mostly board
+support and device drivers now, not new architecture.
 
 Still to come:
 
-- Booting on real hardware (the first bring-up target)
+- Booting on real hardware (Raspberry Pi 5 is the first bring-up target)
 - Laptop keyboard and trackpad drivers
 - Audio in macOS (the bootloader can play a `startup.wav`/`startup.mp3`), WiFi and Ethernet
 
