@@ -6,7 +6,8 @@ login, keeping your stuff, and changing things without rebuilding the world.
 ## First login checklist
 
 1. Finish Setup Assistant (language, region, accessibility, account, terms).
-2. Sign in at the login screen. The reference account is `nvme` / `nvme`.
+   Choose your own username and password during account setup.
+2. Sign in at the login screen with the account you just created.
 3. Let the first login finish building the user session. Under TCG this can
    take tens of minutes — the spinner is working, not stuck.
 4. Make sure the Dock, menu bar, Finder and System Settings open and react to

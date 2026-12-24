@@ -120,7 +120,7 @@ browse the [device list](getting-started/supported-devices.md).
 | **Guest RAM** | 4, 6 or 8 GiB; 6 GiB default |
 | **Guest vCPUs** | 1–8; 6 default, 4 often faster under TCG |
 | **Display** | 1280×720 virtio-gpu scanout by default |
-| **Login** | Username `nvme`, password `nvme` |
+| **Login** | You choose your username and password in macOS Setup Assistant |
 | **License** | GPL-2.0-or-later |
 
 ## Links

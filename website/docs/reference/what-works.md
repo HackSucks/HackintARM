@@ -32,7 +32,7 @@ unsupported.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Login screen and user session | <span class="status-ok">Working</span> | Keybag unlocks; session builds under `nvme` |
+| Login screen and user session | <span class="status-ok">Working</span> | Keybag unlocks; session builds under the account you create in Setup Assistant |
 | WindowServer + Metal device | <span class="status-ok">Working</span> | Renders through the paravirtual GPU |
 | Dock, menu bar, Finder | <span class="status-ok">Working</span> | Desktop confirmed; home firmlinks resolve |
 | System Settings | <span class="status-ok">Working</span> | Part of the desktop session |

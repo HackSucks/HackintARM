@@ -296,8 +296,10 @@ Logs live in `build/run/`:
 3. Setup Assistant appears in the SDL window. Under TCG this is **slow** —
    tens of minutes is normal. A spinner or black frame is not automatically a
    hang.
-4. Finish Setup Assistant. The reference login is `nvme` / `nvme`.
-5. Login and wait for the first user session to build. Also slow under TCG.
+4. Finish Setup Assistant and create your own account with the username and
+   password you want.
+5. Log in with that account and wait for the first user session to build. Also
+   slow under TCG.
 
 ![macOS login under HackintARM](../assets/img/login.png){ .hackintarm-shot }
 
@@ -327,7 +329,8 @@ A good boot has these milestones in the serial log:
 - `launchd` reaches **Early boot complete**;
 - paravirtual GPU/display links and presents frames (`linked=1`);
 - `AppleVPKeyStore` initialises and the login keybag unlocks;
-- the `nvme` session reaches `gui/501` and WindowServer paints the desktop.
+- your newly created user session reaches `gui/501` and WindowServer paints
+  the desktop.
 
 Missing something? Head to [Troubleshooting](../reference/troubleshooting.md).
 

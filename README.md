@@ -79,7 +79,8 @@ Then run the wizard:
 It fetches the service and GPU build inputs, builds the Linux service, the
 reims-vgpu library and the injected kexts, downloads the restore image, and
 assembles the disk and ESP. Choose **Run** and it boots the result in QEMU.
-When macOS comes up, sign in with username `nvme` and password `nvme`.
+When macOS comes up, complete Setup Assistant and choose your own username and
+password like on any Mac, then sign in with those credentials.
 The standalone `lantern/host` launcher is legacy; the co-located service is
 what the wizard and default harness use.
 
