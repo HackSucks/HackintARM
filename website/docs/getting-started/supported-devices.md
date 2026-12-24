@@ -38,7 +38,7 @@ machine description. See [Machines & Boards](../reference/machines.md).
 
 | Device | Implementation | Status | Notes |
 |---|---|---|---|
-| CPU | QEMU TCG `-cpu max,sve=off,sme=off,pauth-impdef=on` | <span class="status-ok">Supported</span> | 1–8 vCPUs in the QEMU harness. Gatehouse/Trestle currently cap at 16 (`GH_MAX_CPUS`); that's a software limit, not a hardware one (18-core Snapdragon X2 Elite and 20-core NVIDIA GB10 exist). PAC emulated; SVE/SME hidden. |
+| CPU | QEMU TCG `-cpu max,sve=off,sme=off,pauth-impdef=on` | <span class="status-ok">Supported</span> | 1–8 vCPUs in the QEMU harness; the machine table limit is 32 physical cores. PAC emulated; SVE/SME hidden. |
 | Interrupt controller | GICv3 / GICv2+v2m | <span class="status-ok">Supported</span> | XNU uses `AppleARMGICv3` or `AppleARMGICv2` |
 | Firmware | EDK2 AAVMF | <span class="status-ok">Supported</span> | Starts Gatehouse as a UEFI app |
 | Serial console | PL011 UART | <span class="status-ok">Supported</span> | Logs go to `build/run/serial-<tag>.log` |

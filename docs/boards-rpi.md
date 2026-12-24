@@ -50,7 +50,7 @@ board's firmware device tree is authoritative at boot. `rpi_detect.c` reads the
 groups them by affinity level 1 into clusters. Gatehouse's runtime resolver
 (`gatehouse/src/main.c`) prefers an explicit `cpus=N` from
 `\gatehouse\config.txt`, then the firmware topology, then the template count,
-and clamps the result to 1..16. `adt_cpu.c` rewrites the ADT's `/cpus`
+and clamps the result to 1..32. `adt_cpu.c` rewrites the ADT's `/cpus`
 children, GIC geometry (GICv3 redistributor run size; GICv2 geometry is fixed)
 and `/chosen/boot-args` `cpus=N` before XNU sees the tree. A heterogeneous SoC
 keeps its cluster properties and clock information.

@@ -13,6 +13,53 @@
  * gh_secondary_count comes from the machine description (main.c). */
 struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
 u32 gh_secondary_count = 1;
+u32 gh_cpu_mpidr[GH_MAX_CPUS];
+u32 gh_cpu_mpidr_count;
+
+/* Find the linear CPU index whose ADT /cpus/cpuN/reg equals `mpidr`
+ * (AFF1:AFF0).  Returns 1 and fills *out when present. */
+int gh_cpu_find_index(u32 mpidr, unsigned *out)
+{
+	u32 m = mpidr & 0xffffu;
+	u32 n = __atomic_load_n(&gh_cpu_mpidr_count, __ATOMIC_ACQUIRE);
+	u32 i;
+
+	if (n > GH_MAX_CPUS)
+		n = GH_MAX_CPUS;
+	for (i = 0; i < n; i++)
+		if (gh_cpu_mpidr[i] == m) {
+			if (out)
+				*out = i;
+			return 1;
+		}
+	return 0;
+}
+
+unsigned gh_core_index_of_mpidr(u32 mpidr)
+{
+	unsigned idx;
+
+	if (gh_cpu_find_index(mpidr, &idx))
+		return idx;
+	/* Before the topology is published only the boot CPU runs.  On QEMU
+	 * (and the dedicated service core) MPIDR is also the linear index, so
+	 * keep that fallback for an index not in the XNU topology. */
+	if (!__atomic_load_n(&gh_cpu_mpidr_count, __ATOMIC_ACQUIRE))
+		return 0;
+	{
+		u32 m = mpidr & 0xffffu;
+
+		return m < GH_MAX_CPUS ? (unsigned)m : 0;
+	}
+}
+
+u32 gh_core_mpidr_for_index(unsigned index)
+{
+	if (index < GH_MAX_CPUS &&
+	    index < __atomic_load_n(&gh_cpu_mpidr_count, __ATOMIC_ACQUIRE))
+		return gh_cpu_mpidr[index];
+	return (u32)index;
+}
 u64 gh_pac_keys[10];
 int gh_has_pauth;
 u64 gh_smc_resume;		/* set by gh_el1_smc, read by gh_el2_sync */
@@ -641,21 +688,25 @@ static i64 gh_psci(u64 *regs)
 			return -1;
 		}
 	case 0x84000004u:{			/* AFFINITY_INFO */
-		u32 idx = (u32)(arg0 & 0xffu);
+		unsigned idx;
 
 		if (arg0 == 0)
 			return 0;		/* the boot CPU is always on */
-		if (idx >= GH_MAX_CPUS)
+		if ((arg0 & ~0xffffull) ||
+		    !gh_cpu_find_index((u32)arg0, &idx) || idx == 0 ||
+		    idx >= GH_MAX_CPUS)
 			return 1;		/* off, as far as we know */
 		return __atomic_load_n(&gh_secondary_args[idx].go,
 		    __ATOMIC_ACQUIRE) ? 0 : 1;
 	}
 	case 0x84000003u:{			/* CPU_ON */
-		u32 idx = (u32)(arg0 & 0xffu);
+		unsigned idx;
 
 		if (arg0 == 0)
 			return -4;		/* ALREADY_ON */
-		if (idx == 0 || idx >= GH_MAX_CPUS || (arg0 >> 8) != 0)
+		if ((arg0 & ~0xffffull) ||
+		    !gh_cpu_find_index((u32)arg0, &idx) || idx == 0 ||
+		    idx >= GH_MAX_CPUS)
 			return -2;		/* INVALID_PARAMETERS */
 		if (arg1 == 0)
 			return -2;
@@ -701,10 +752,14 @@ void gh_psci_bringup_secondaries(void)
 	u32 idx;
 
 	for (idx = 1; idx < gh_secondary_count && idx < GH_MAX_CPUS; idx++) {
-		u64 ret = gh_el1_smc(0xc4000003ull, idx,
+		/* PSCI CPU_ON takes the target's MPIDR; the context we get
+		 * back at EL2 is the linear index used by our tables. */
+		u64 mpidr = gh_core_mpidr_for_index(idx);
+		u64 ret = gh_el1_smc(0xc4000003ull, mpidr,
 		    (u64)gh_secondary_park, idx);
 
 		gh_loghex("psci: cpu up   ", idx);
+		gh_loghex("psci: cpu mpidr ", mpidr);
 		gh_loghex("psci: cpu ret  ", ret);
 	}
 }
@@ -729,7 +784,8 @@ void gh_service_bringup(void)
 			gh_loghex("psci: service core past GH_MAX_CPUS ", core);
 			break;
 		}
-		ret = gh_el1_smc(0xc4000003ull, core,
+		ret = gh_el1_smc(0xc4000003ull,
+		    gh_core_mpidr_for_index((unsigned)core),
 		    (u64)gh_service_park, core);
 		gh_loghex("psci: service up  ", core);
 		gh_loghex("psci: service ret ", ret);

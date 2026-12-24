@@ -116,7 +116,7 @@ AAVMF path.
 | Resource | Supported | Notes |
 |---|---|---|
 | RAM | 4G, 6G, 8G | `run.mem`; default **6G** |
-| vCPUs | 1–8 in QEMU | `run.cpus`; default **6**. Gatehouse/Trestle currently cap at 16 (`GH_MAX_CPUS`), which is a software limit rather than a hardware ceiling — 18-core Snapdragon X2 Elite and 20-core NVIDIA GB10 SoCs already exist. Under TCG, 4 is often fastest for first boot. |
+| vCPUs | 1–8 in QEMU | `run.cpus`; default **6**. The SoC/machine table ceiling is 32 physical cores (`GH_MAX_CPUS`), enough for 18–24 core consumer SoCs. Under TCG, 4 is often fastest for first boot. |
 | Root disk | Raw GPT image from **Build** | `build/bnr/combined.img` |
 | ESP | 512 MiB FAT32 | `build/esp.img` |
 | Display | virtio-gpu on virtio-mmio, 1280×720 | One SDL window by default |

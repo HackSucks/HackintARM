@@ -14,9 +14,9 @@
 
 #include "trestle.h"
 
-// GH_MAX_CPUS in include/gh.h is 16; keep this header independent of gh.h so
+// GH_MAX_CPUS in include/gh.h is 32; keep this header independent of gh.h so
 // the host board tests can include it directly.  The two limits must agree.
-#define GH_CPU_MAX          16
+#define GH_CPU_MAX          32
 
 // FDT compatible strings on a CPU node are a NUL-separated list.  ARM CPUs
 // normally have one ("arm,cortex-a76"), but preserve the whole list.

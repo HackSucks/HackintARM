@@ -1284,6 +1284,21 @@ static int resolve_cpu_topology(const struct gh_config *cfg, u32 fallback,
 	}
 	gh_cpu_topology_recluster(out);
 
+	/* Publish the MPIDR -> linear index table before any secondary or the
+	 * service starts.  The secondaries run with caches off, so clean it to
+	 * the point of coherency as well. */
+	{
+		u32 n = out->count < GH_MAX_CPUS ? out->count : GH_MAX_CPUS;
+		u32 i;
+
+		for (i = 0; i < n; i++)
+			gh_cpu_mpidr[i] = out->cpus[i].mpidr & 0xffffu;
+		gh_cpu_mpidr_count = n;
+		gh_flush_range((u64)gh_cpu_mpidr, sizeof(gh_cpu_mpidr));
+		gh_flush_range((u64)&gh_cpu_mpidr_count,
+		    sizeof(gh_cpu_mpidr_count));
+	}
+
 	gh_log("cpus            : ");
 	gh_uart_putdec(out->count);
 	gh_log(" (");

@@ -253,6 +253,10 @@ class Machine:
                                     self.soc_base, self.soc_base + self.soc_size))
         if self.cpus < 1:
             raise MachineError("%s: the machine has no CPUs" % self.id)
+        if self.cpus > 32:
+            raise MachineError(
+                "%s: %d CPUs exceeds Gatehouse's GH_MAX_CPUS table (32)"
+                % (self.id, self.cpus))
         if self.audio_kind not in ("none", "hda", "dw-i2s", "dw-tdm"):
             raise MachineError(
                 "%s: audio.kind %r (expected none, hda, dw-i2s or dw-tdm)"

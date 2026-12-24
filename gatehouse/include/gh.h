@@ -244,7 +244,18 @@ extern u64 gh_fb_off_flag;
  * CPU's key set, sampled when XNU asks for a secondary so the secondary can
  * authenticate what the boot CPU signed before XNU reprograms it.
  */
-#define GH_MAX_CPUS             16
+/*
+ * Per-CPU table capacity.  This is a Gatehouse/Trestle software limit, not an
+ * architectural one: modern SoCs can have 18-24+ cores (Snapdragon X2 Elite,
+ * GB10, ...), and the tables below have to cover them.  MPIDR affinity values
+ * are mapped to the linear 0..GH_MAX_CPUS-1 indices XNU and the ADT use.
+ */
+#define GH_MAX_CPUS             32
+extern u32 gh_cpu_mpidr[GH_MAX_CPUS];   /* linear index -> MPIDR AFF1:AFF0 */
+extern u32 gh_cpu_mpidr_count;          /* valid entries in gh_cpu_mpidr */
+int  gh_cpu_find_index(u32 mpidr, unsigned *out);
+unsigned gh_core_index_of_mpidr(u32 mpidr);
+u32  gh_core_mpidr_for_index(unsigned index);
 struct gh_secondary_arg {
 	u64 entry;
 	u64 context;
@@ -486,12 +497,21 @@ int gh_lantern_host_ready(void);
  * retries its own access, and the service lock decides which core runs the
  * service. */
 extern int gh_lantern_need_yield[GH_MAX_CPUS];
-static inline unsigned gh_core_index(void)
+/* The CPU's masked MPIDR_EL1 (AFF1:AFF0), the same value the ADT publishes as
+ * /cpus/cpuN/reg. */
+static inline u32 gh_core_mpidr_self(void)
 {
 	u64 mpidr;
 
 	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-	return (unsigned)(mpidr & (GH_MAX_CPUS - 1));
+	return (u32)(mpidr & 0xffffu);
+}
+/* Linear CPU index for this core.  Uses the topology table, so clustered
+ * MPIDRs such as 0x100 (cluster 1, core 0) map to their own slot instead of
+ * colliding with cluster 0 core 0. */
+static inline unsigned gh_core_index(void)
+{
+	return gh_core_index_of_mpidr(gh_core_mpidr_self());
 }
 void gh_lantern_deliver_irqs(void);
 

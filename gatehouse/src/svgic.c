@@ -290,7 +290,7 @@ static void svgic_phys_cfg(u32 id)
 	if (id >= 32) {
 #if GH_GIC_VERSION >= 3
 		((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
-		    (u64)gh_core_index();
+		    (u64)gh_core_mpidr_self();
 #else
 		/*
 		 * GICv2 targets an SPI with ITARGETSR, one byte per SPI
@@ -309,7 +309,7 @@ void gh_svgic_route_self(u32 id)
 		return;
 #if GH_GIC_VERSION >= 3
 	((volatile u64 *)(u64)GH_GICD_BASE)[(0x6000 / 8) + (id - 32)] =
-	    (u64)gh_core_index();
+	    (u64)gh_core_mpidr_self();
 #else
 	((volatile u8 *)(u64)GH_GICD_BASE)[0x800 + id] =
 	    (u8)(1u << gh_core_index());

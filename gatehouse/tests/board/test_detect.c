@@ -10,7 +10,7 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
 // ---- a tiny FDT writer ----
-typedef struct { uint8_t st[4096]; int sl; char str[1024]; int strl; } fdt_b;
+typedef struct { uint8_t st[16384]; int sl; char str[4096]; int strl; } fdt_b;
 
 static void put32(uint8_t *p, uint32_t v) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p[3]=v; }
 static void st32(fdt_b *b, uint32_t v) { put32(b->st + b->sl, v); b->sl += 4; }
@@ -242,7 +242,7 @@ static void t_topology(void)
         { "cpu@100", 0x100, 0, "arm,cortex-a76", 0, 1 },
         { "cpu-map", 0x200, 0, "arm,cortex-a76", 0, 0 },
     };
-    tcpu many[20];
+    tcpu many[40];
 
     printf("CPU topology from firmware FDT\n");
 
@@ -302,17 +302,17 @@ static void t_topology(void)
     CHECK(b.cpu_topology.clusters[1].first == 2 && b.cpu_topology.clusters[1].count == 1);
     free(f);
 
-    // More than GH_CPU_MAX CPU nodes: capped at 16.
-    for (int i = 0; i < 20; i++) {
+    // More than GH_CPU_MAX CPU nodes: capped at 32.
+    for (int i = 0; i < 40; i++) {
         char *name = malloc(16);
         snprintf(name, 16, "cpu@%x", i * 0x100);
         many[i] = (tcpu){ name, (uint32_t)(i * 0x100), 0, "arm,cortex-a76", 0, 0 };
     }
-    f = make_topology(many, 20, 0, &n);
+    f = make_topology(many, 40, 0, &n);
     CHECK(rpi_detect_fdt(f, n, &b) == 0);
-    CHECK(b.cpu_topology.count == 16 && b.cpu_topology.cluster_count == 16);
+    CHECK(b.cpu_topology.count == 32 && b.cpu_topology.cluster_count == 32);
     free(f);
-    for (int i = 0; i < 20; i++)
+    for (int i = 0; i < 40; i++)
         free((char *)many[i].name);
 }
 

@@ -53,7 +53,7 @@ unsupported.
 |---|---|---|
 | USB HID keyboard and mouse | <span class="status-ok">Working</span> | QEMU xHCI + `usb-kbd` + `usb-tablet` |
 | Serial console | <span class="status-ok">Working</span> | PL011; `build/run/serial-latest.log` |
-| SMP / multiple vCPUs | <span class="status-ok">Working</span> | 1–8 vCPUs in the QEMU harness; current Gatehouse/Trestle implementation caps at 16 cores (`GH_MAX_CPUS`), a software limit rather than a hardware ceiling. 4–6 recommended under TCG. |
+| SMP / multiple vCPUs | <span class="status-ok">Working</span> | 1–8 vCPUs in the QEMU harness; machine table ceiling is 32 physical cores. 4–6 recommended under TCG. |
 | GICv3 (QEMU `virt`) | <span class="status-ok">Working</span> | Default machine |
 | GICv2 path | <span class="status-partial">Developer target</span> | `qemu-virt-gicv2` |
 | PAC compatibility | <span class="status-ok">Working</span> | Identity PAC rewriter for non-PAuth CPUs |

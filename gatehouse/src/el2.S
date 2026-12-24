@@ -218,8 +218,9 @@ gh_el2_sync:
 	 * frame, ELR_EL2 and SPSR_EL2 with the other's; the restore below then
 	 * returns into it.
 	 */
-	mrs	x2, mpidr_el1
-	and	x2, x2, #0xff
+	mrs	x0, mpidr_el1
+	bl	gh_core_index_of_mpidr
+	mov	x2, x0
 	adrp	x1, gh_switch_next
 	add	x1, x1, :lo12:gh_switch_next
 	ldr	x1, [x1, x2, lsl #3]
@@ -399,9 +400,9 @@ gh_el1_smc:
 gh_secondary_park:				/* x0 = CPU index */
 	mov	x19, x0
 
-	/* Per-CPU EL2 stack, indexed by MPIDR_EL1.Aff0. */
-	mrs	x1, mpidr_el1
-	and	x1, x1, #0xff
+	/* Per-CPU EL2 stack, indexed by the linear core index in x19 (the
+	 * PSCI context), not MPIDR: clustered MPIDRs repeat Aff0. */
+	mov	x1, x19
 	adrp	x2, gh_el2_stacks
 	add	x2, x2, :lo12:gh_el2_stacks
 	mov	x3, #(16 * 1024)
@@ -709,11 +710,11 @@ gh_cache_cold_reset:
 gh_el2_stack:
 	.space	16 * 1024
 
-/* One 16 KiB EL2 stack per possible secondary (indexed by MPIDR aff0). */
+/* One 16 KiB EL2 stack per core, indexed by the linear core index. */
 	.p2align 4
 	.globl gh_el2_stacks
 gh_el2_stacks:
-	.space	16 * 16 * 1024
+	.space	32 * 16 * 1024
 
 /*
  * The service guest's PSCI CPU_ON entry, at EL2.  The platform starts the
@@ -739,9 +740,8 @@ gh_el2_stacks:
 gh_service_park:				/* x0 = core index */
 	mov	x19, x0
 
-	/* Per-CPU EL2 stack, indexed by MPIDR_EL1.Aff0. */
-	mrs	x1, mpidr_el1
-	and	x1, x1, #0xff
+	/* Per-CPU EL2 stack, indexed by the linear core index in x19. */
+	mov	x1, x19
 	adrp	x2, gh_el2_stacks
 	add	x2, x2, :lo12:gh_el2_stacks
 	mov	x3, #(16 * 1024)

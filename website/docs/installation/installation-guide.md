@@ -264,7 +264,7 @@ The `run` stage defaults are tuned for the reference target.
 | `target` | `qemu` | `qemu` or `bare` (Pi 5 install hand-off) |
 | `machine` | `auto` | Follows the last Build machine, or pick `qemu-virt`/`pi5`/`rk3588` |
 | `image` | last build output | Root disk image to attach |
-| `cpus` | `6` | vCPUs, 1–8 in QEMU (Gatehouse/Trestle currently cap at 16 cores, `GH_MAX_CPUS`) |
+| `cpus` | `6` | vCPUs, 1–8 in QEMU (the machine table ceiling is 32 physical cores) |
 | `mem` | `6G` | Guest RAM: `4G`, `6G` or `8G` |
 | `mode` | `1280x720` | virtio-gpu / service scanout mode |
 | `display` | `sdl` | SDL window or `none` for headless |

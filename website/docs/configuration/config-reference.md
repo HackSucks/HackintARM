@@ -50,7 +50,7 @@ The template lives at
 | `audio` | `auto` | string | Startup-sound backend: `auto`, `hda`, `i2s`, `tdm` or `none`. |
 | `serial` | `3` | int 0–3 | XNU `serial=` console mode: `0` none, `1` out, `2` in, `3` out+in. Only `3` exposes `hw.serialdebugmode`. |
 | `debug` | `0x14e` | hex | XNU `debug=` flags. `0x14e` enables early print log + KDP bits; `0` silences it. |
-| `cpus` | machine description | int 1–256 | Override CPU count in the ADT and command line. On QEMU it must match `-smp`; prefer `run.cpus` or `CPUS=`. On boards Gatehouse otherwise discovers topology from firmware. |
+| `cpus` | machine description | int 1–32 | Override CPU count in the ADT and command line. On QEMU it must match `-smp`; prefer `run.cpus` or `CPUS=`. On boards Gatehouse otherwise discovers topology from firmware. |
 | `service` | `0` | bool | `1` boots the co-located `lantern-service` as a second EL1 guest beside XNU. The harness sets this when `SVC=1`. |
 | `overcommit` | `0` | bool | With `service=1`, time-share the service on XNU's core 0 instead of reserving a core. The harness sets this when `OCC=1`. |
 | `svc-quantum` | `2` | int 0–1000 | Maximum service slice in milliseconds before returning the core to XNU. `0` disables the service timer once XNU is up. Alias: `svc_quantum`. |

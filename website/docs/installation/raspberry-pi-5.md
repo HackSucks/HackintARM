@@ -60,7 +60,7 @@ without the service. You can pass `SERVICE_DTB=/path/to/service.dtb` to
 The build-time ADT uses `machines/pi5` as a template. At boot, Gatehouse reads
 firmware's device tree, discovers CPUs/clusters, rewrites `/cpus`, the GIC
 geometry and `cpus=` in `/chosen/boot-args`, and logs the result on serial. A
-`cpus=N` in `\gatehouse\config.txt` overrides the count (clamped 1–16).
+`cpus=N` in `\gatehouse\config.txt` overrides the count (clamped 1–32).
 
 ## Write the images
 
