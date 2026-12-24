@@ -38,9 +38,10 @@ time.
 EDK2 with guest RAM in `/tmp/lantern.shm` (`memory-backend-file,share=on`) and
 the co-located lantern-service owning the Lantern mailbox by default
 (`SVC=1 OCC=1 HOST=0`): the service runs as a second EL1 guest time-shared on
-XNU's core 0, with no host process. `HOST=1` starts the standalone
-`lantern-host` consumer on the same RAM object instead (the older bring-up
-shape); the older `qemu/run.sh` stages `build/esp` and uses that host path.
+XNU's core 0, with no host process. `HOST=1` still starts the standalone
+`lantern-host` consumer on the same RAM object as a legacy diagnostic path;
+the older `qemu/run.sh` script stages `build/esp` and uses that legacy host
+path.
 
 ---
 

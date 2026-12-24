@@ -177,10 +177,19 @@ int gh_config_parse(struct gh_config *c, const char *buf, u64 len)
 		while (start < end && cfg_isspace(buf[start])) {
 			start++;
 		}
+		/* A '#' at the start of the line or after whitespace begins a
+		 * comment; keep a '#' inside a token (e.g. bootargs=foo#bar). */
+		for (eq = start; eq < end; eq++) {
+			if (buf[eq] == '#' &&
+			    (eq == start || cfg_isspace(buf[eq - 1]))) {
+				end = eq;
+				break;
+			}
+		}
 		while (end > start && cfg_isspace(buf[end - 1])) {
 			end--;
 		}
-		if (start == end || buf[start] == '#') {
+		if (start == end) {
 			continue;
 		}
 		for (eq = start; eq < end && buf[eq] != '='; eq++) {

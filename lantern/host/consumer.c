@@ -87,16 +87,29 @@ sink_new_frame(void *ctx)
 	if (st != RVG_OK)
 		return;
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", s->path);
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", s->path) >= (int)sizeof(tmp))
+		return;
 	f = fopen(tmp, "wb");
 	if (!f)
 		return;
-	fprintf(f, "P6\n%u %u\n255\n", s->width, s->height);
+	if (fprintf(f, "P6\n%u %u\n255\n", s->width, s->height) < 0) {
+		fclose(f);
+		remove(tmp);
+		return;
+	}
 	{
 		size_t npix = (size_t)s->width * s->height;
-		unsigned char *rgb = malloc(npix * 3);
+		size_t bytes = npix * 3;
+		unsigned char *rgb;
 		size_t i, wrote = 0;
+		int ok = 1;
 
+		if (npix == 0 || bytes / 3 != npix) {
+			fclose(f);
+			remove(tmp);
+			return;
+		}
+		rgb = malloc(bytes);
 		if (!rgb) {
 			fclose(f);
 			remove(tmp);
@@ -107,16 +120,28 @@ sink_new_frame(void *ctx)
 			rgb[i * 3 + 1] = s->pixels[i * 4 + 1]; /* G */
 			rgb[i * 3 + 2] = s->pixels[i * 4 + 0]; /* B */
 		}
-		wrote = fwrite(rgb, 1, npix * 3, f);
+		wrote = fwrite(rgb, 1, bytes, f);
 		free(rgb);
-		fflush(f);
-		fsync(fileno(f));
-		fclose(f);
-		if (wrote != npix * 3)
+		if (wrote != bytes) {
 			fprintf(stderr,
 			    "lantern-host: sink short write %zu/%zu (%ux%u)\n",
-			    wrote, npix * 3, s->width, s->height);
-		rename(tmp, s->path);
+			    wrote, bytes, s->width, s->height);
+			ok = 0;
+		}
+		if (fflush(f) != 0)
+			ok = 0;
+		if (fsync(fileno(f)) != 0)
+			ok = 0;
+		if (fclose(f) != 0)
+			ok = 0;
+		if (!ok) {
+			remove(tmp);
+			return;
+		}
+		if (rename(tmp, s->path) != 0) {
+			perror("lantern-host: sink rename");
+			remove(tmp);
+		}
 	}
 }
 

@@ -13,7 +13,8 @@
 #   TB_SIZE   TCG translation cache in MiB (default 2048)
 #   SVC       1 = boot the co-located service (default), 0 = XNU only
 #   OCC       1 = time-share the service under overcommit (default)
-#   HOST      1 = start lantern-host instead of the service consumer (default 0)
+#   HOST      1 = legacy diagnostic: start standalone lantern-host (default 0;
+#                 the co-located service is the supported path)
 #   MODE      WxH display mode (default 1280x720, cheap under TCG).  Sets the
 #             virtio-gpu's size and tells the service to use it; on a board the
 #             service follows the panel's preferred mode instead.
@@ -284,6 +285,8 @@ echo "Starting lantern-host (log: $LLOG)"
 # HOST=0 leaves the Lantern mailbox to the co-located service: the service
 # maps it via /dev/mem and drives the PVG itself.  HOST=1 uses lantern-host.
 if [ "$HOST" = 1 ]; then
+	echo "warning: HOST=1 (standalone lantern-host) is a legacy diagnostic path;" >&2
+	echo "         the supported path is the co-located service (HOST=0, the default)." >&2
 	export LD_LIBRARY_PATH="$ROOT/build/reims-dist-2/lib:${LD_LIBRARY_PATH:-}"
 	QMP_SOCK="$QMP" $ROOT/lantern/host/lantern-host "$SHM_FILE" \
 		>"$LLOG" 2>&1 &

@@ -108,7 +108,7 @@ LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
            /base:0x40200000 /map:$(TARGET).map
 
-.PHONY: all clean trestle-coff test-shadow
+.PHONY: all clean trestle-coff test-shadow test-core
 all: $(TARGET)
 
 # Host unit test for the pure 16K walker / 4K shadow emitter (no EL2, no
@@ -119,6 +119,15 @@ test-shadow:
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I src \
 		src/shadow_core.c tests/shadow_test.c -o build/shadow_test
 	./build/shadow_test
+
+# Host unit tests for the freestanding config/FDT/Mach-O/ADT/boot_args code.
+test-core: $(GH_MACHINE_H)
+	@mkdir -p build
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I include -I build \
+		-I../trestle/include -I../lantern/include \
+		tests/core_test.c src/config.c src/fdt.c src/macho.c src/adt.c \
+		src/bootargs.c -o build/core_test
+	./build/core_test
 
 $(TARGET): $(OBJS) $(TRESTLE_LIB)
 	$(LD) $(LDFLAGS) $(OBJS) $(TRESTLE_LIB)

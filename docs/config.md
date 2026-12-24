@@ -13,9 +13,11 @@ boots exactly as before.
 
 ## Format
 
-One `key=value` per line. `#` starts a comment. Keys and the `true/false`,
-`yes/no`, `on/off` and `1/0` forms of booleans are case-insensitive.
-Unknown keys are ignored.
+One `key=value` per line. `#` starts a comment when it is the first
+non-space character on the line or follows whitespace; a `#` inside a value
+(such as `bootargs=foo#bar`) is kept as part of the value. Keys and the
+`true/false`, `yes/no`, `on/off` and `1/0` forms of booleans are
+case-insensitive. Unknown keys are ignored.
 
 | Key | Default | Meaning |
 |---|---|---|

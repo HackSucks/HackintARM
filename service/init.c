@@ -34,6 +34,7 @@
 #include <pthread.h>
 
 #include "counters.h"
+#include "scale.h"
 #include <reims_vgpu.h>
 #include <stdbool.h>
 #include "transport.h"
@@ -85,6 +86,14 @@ static volatile int g_gpu_presented;
  * live, because a plug before XNU exists has no interrupt to deliver it on. */
 static RvgDisplayMode g_mode;
 
+/* Display composition options (kernel command line):
+ *   lantern_scale=fit|stretch  preserve aspect (default) or fill the scanout
+ *   lantern_bg=RRGGBB          colour of the letterbox/pillarbox bars
+ */
+static int g_scale_fit = 1;
+static uint32_t g_letterbox;
+static pthread_mutex_t g_kms_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Flush the whole KMS framebuffer.  DIRTYFB takes drm_mode_fb_dirty_cmd,
  * not the drm_mode_fb_cmd that created the fb: passing the latter made
  * num_clips = pitch and clips_ptr the handle, so the flush was rejected and
@@ -100,44 +109,86 @@ kms_dirty(void)
 	dr_ioctl(DRM_IOCTL_MODE_DIRTYFB, &dirty);
 }
 
-/* Blit a BGRA8 frame (what reims' frame target reads back) into the scanout. */
-static void
-kms_present_bgra(const uint8_t *src, unsigned w, unsigned h)
+/* Copy/scale one frame into the scanout; caller holds g_kms_lock. */
+static int
+kms_blit_locked(const uint8_t *src, unsigned sw, unsigned sh,
+    size_t src_pitch)
 {
-	unsigned y;
-
-	if (!g_kms.valid || w != g_kms.w || h != g_kms.h)
-		return;
-	for (y = 0; y < h; y++)
-		memcpy(g_kms.mem + (size_t)y * g_kms.pitch,
-		    src + (size_t)y * w * 4, (size_t)w * 4);
+	if (!g_kms.valid || !src || !g_kms.mem)
+		return -1;
+	if (scale_bgra(src, sw, sh, src_pitch, g_kms.mem, g_kms.w, g_kms.h,
+	    g_kms.pitch, g_scale_fit, g_letterbox) != 0)
+		return -1;
 	kms_dirty();
+	return 0;
+}
+
+/* Present a guest frame.  The presented flag is set under the same lock the
+ * boot mirror uses, so the mirror can never overwrite the first real frame. */
+static int
+kms_present_guest(const uint8_t *src, unsigned w, unsigned h)
+{
+	int rc;
+
+	pthread_mutex_lock(&g_kms_lock);
+	rc = kms_blit_locked(src, w, h, (size_t)w * 4);
+	if (rc == 0)
+		__atomic_store_n(&g_gpu_presented, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&g_kms_lock);
+	return rc;
+}
+
+/* Present the pre-present boot framebuffer unless the guest already did. */
+static int
+kms_present_early(const uint8_t *src, unsigned w, unsigned h, size_t pitch)
+{
+	int rc = 1;
+
+	pthread_mutex_lock(&g_kms_lock);
+	if (!__atomic_load_n(&g_gpu_presented, __ATOMIC_ACQUIRE))
+		rc = kms_blit_locked(src, w, h, pitch);
+	pthread_mutex_unlock(&g_kms_lock);
+	return rc;
 }
 
 /*
  * Until the guest's own display presents, push the pre-present framebuffer (the one Gatehouse
  * handed XNU) into the KMS scanout.  reims owns the gate: its boundary is monotonic, so once a
  * product present has happened this feed never re-arms, and an idle service stops it for good.
- * The read is reims's (it bounds the copy by the framebuffer's geometry); this thread only
- * throttles it and flushes the scanout.  It exits at the boundary.
+ * The early framebuffer may not have the scanout's geometry (firmware often picks a different
+ * resolution), so read it at its own size and let the scaler fit it instead of cropping it and
+ * leaving stale pixels around the edges.  It exits at the boundary.
  */
 static void *
 boot_mirror_thread(void *arg)
 {
 	RvgDisplay *disp = arg;
+	unsigned bw = g_boot_fb_w, bh = g_boot_fb_h;
+	size_t len;
+	uint8_t *scratch;
 
+	if (!bw || !bh || bw > 16384 || bh > 16384 ||
+	    (size_t)bw > (SIZE_MAX / 4) / bh)
+		return NULL;
+	len = (size_t)bw * bh * 4;
+	scratch = malloc(len);
+	if (!scratch) {
+		fprintf(stderr, "lantern: boot mirror scratch alloc failed\n");
+		return NULL;
+	}
 	while (!__atomic_load_n(&g_gpu_presented, __ATOMIC_ACQUIRE) &&
 	    rvg_display_early_console_visible(disp)) {
 		if (!g_kms.valid) {
 			usleep(50000);
 			continue;
 		}
-		if (rvg_display_read_early_frame(disp, g_kms.mem,
-		    (size_t)g_kms.h * g_kms.pitch, g_kms.pitch,
-		    g_kms.w, g_kms.h))
-			kms_dirty();
+		if (rvg_display_read_early_frame(disp, scratch, len,
+		    (size_t)bw * 4, bw, bh))
+			(void)kms_present_early(scratch, bw, bh,
+			    (size_t)bw * 4);
 		usleep(50000);
 	}
+	free(scratch);
 	fprintf(stderr, "lantern: boot mirror stopped (presented=%d boundary=%d)\n",
 	    __atomic_load_n(&g_gpu_presented, __ATOMIC_ACQUIRE),
 	    (int)rvg_display_present_boundary_seen(disp));
@@ -186,25 +237,61 @@ paint(uint8_t *fb, unsigned w, unsigned h, unsigned pitch)
 	}
 }
 
+/* Read /proc/cmdline into buf (NUL-terminated); returns 0 on success. */
+static int
+read_cmdline(char *buf, size_t cap)
+{
+	int fd, n;
+
+	if (cap < 2)
+		return -1;
+	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, cap - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	return 0;
+}
+
+/* Find `name` as a whole command-line token, optionally followed by `=`. */
+static char *
+cmdline_token(char *buf, const char *name, int want_value)
+{
+	size_t n = strlen(name);
+	char *p = buf;
+
+	while ((p = strstr(p, name)) != NULL) {
+		int left = p == buf || p[-1] == ' ' || p[-1] == '\t' ||
+		    p[-1] == '\n';
+		char c = p[n];
+		int right = c == 0 || c == ' ' || c == '\t' || c == '\n' ||
+		    (want_value && c == '=');
+
+		if (left && right)
+			return p;
+		p += n;
+	}
+	return NULL;
+}
+
 /* `lantern_mode=WxH` on the kernel command line: the mode the harness or a
  * board asks for.  Returns 1 and fills w/h when present and well-formed. */
 static int
 cmdline_mode(unsigned *w, unsigned *h)
 {
 	char buf[512], *p;
-	int fd, n;
 	unsigned a, b;
 
-	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (read_cmdline(buf, sizeof(buf)) != 0)
 		return 0;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
+	p = cmdline_token(buf, "lantern_mode", 1);
+	if (!p || p[strlen("lantern_mode")] != '=')
 		return 0;
-	buf[n] = 0;
-	p = strstr(buf, "lantern_mode=");
-	if (!p || sscanf(p + 13, "%ux%u", &a, &b) != 2 || !a || !b)
+	p += strlen("lantern_mode") + 1;
+	if (sscanf(p, "%ux%u", &a, &b) != 2 || !a || !b)
 		return 0;
 	*w = a;
 	*h = b;
@@ -360,6 +447,12 @@ modeset_pattern(void)
 			perror("CREATE_DUMB");
 			continue;
 		}
+		if (dumb.pitch < (uint64_t)dumb.width * 4 ||
+		    dumb.width > 16384 || dumb.height > 16384) {
+			fprintf(stderr, "init: unusable dumb buffer %ux%u pitch %u\n",
+			    dumb.width, dumb.height, dumb.pitch);
+			continue;
+		}
 		memset(&fbc, 0, sizeof(fbc));
 		fbc.width = dumb.width;
 		fbc.height = dumb.height;
@@ -436,17 +529,23 @@ static int
 cmdline_has(const char *want)
 {
 	char buf[512];
-	int fd, n;
+	char *p;
 
-	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (read_cmdline(buf, sizeof(buf)) != 0)
 		return 0;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return 0;
-	buf[n] = 0;
-	return strstr(buf, want) != NULL;
+	p = buf;
+	while ((p = strstr(p, want)) != NULL) {
+		size_t n = strlen(want);
+		int left = p == buf || p[-1] == ' ' || p[-1] == '\t' ||
+		    p[-1] == '\n';
+		char c = p[n];
+		int right = c == 0 || c == ' ' || c == '\t' || c == '\n';
+
+		if (left && right)
+			return 1;
+		p += n;
+	}
+	return 0;
 }
 
 static int
@@ -460,23 +559,77 @@ static unsigned
 cmdline_u32(const char *name, unsigned dflt)
 {
 	char buf[512], *p;
-	int fd, n;
 
-	fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (read_cmdline(buf, sizeof(buf)) != 0)
 		return dflt;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return dflt;
-	buf[n] = 0;
-	p = strstr(buf, name);
+	p = cmdline_token(buf, name, 1);
 	if (!p)
 		return dflt;
 	p += strlen(name);
 	if (*p != '=')
 		return dflt;
 	return (unsigned)strtoul(p + 1, NULL, 10);
+}
+
+/* Copy a `<name>=value` token's value into out; returns 1 when present. */
+static int
+cmdline_value(const char *name, char *out, size_t cap)
+{
+	char buf[512], *p, *end;
+	size_t n;
+
+	if (!cap || read_cmdline(buf, sizeof(buf)) != 0)
+		return 0;
+	p = cmdline_token(buf, name, 1);
+	if (!p || p[strlen(name)] != '=')
+		return 0;
+	p += strlen(name) + 1;
+	end = p;
+	while (*end && *end != ' ' && *end != '\t' && *end != '\n')
+		end++;
+	n = (size_t)(end - p);
+	if (n >= cap)
+		n = cap - 1;
+	memcpy(out, p, n);
+	out[n] = 0;
+	return 1;
+}
+
+/* Parse the display composition options once, before the scanout starts. */
+static void
+parse_display_options(void)
+{
+	char buf[512], *p, *end;
+	unsigned long v;
+
+	if (read_cmdline(buf, sizeof(buf)) != 0)
+		return;
+	p = cmdline_token(buf, "lantern_scale", 1);
+	if (p && p[strlen("lantern_scale")] == '=') {
+		p += strlen("lantern_scale") + 1;
+		if (strncmp(p, "stretch", 7) == 0 &&
+		    (p[7] == 0 || p[7] == ' ' || p[7] == '\t' ||
+		    p[7] == '\n'))
+			g_scale_fit = 0;
+		else if (strncmp(p, "fit", 3) == 0 &&
+		    (p[3] == 0 || p[3] == ' ' || p[3] == '\t' ||
+		    p[3] == '\n'))
+			g_scale_fit = 1;
+		else
+			fprintf(stderr, "init: unknown lantern_scale; using fit\n");
+	}
+	p = cmdline_token(buf, "lantern_bg", 1);
+	if (p && p[strlen("lantern_bg")] == '=') {
+		p += strlen("lantern_bg") + 1;
+		if (*p == '#')
+			p++;
+		errno = 0;
+		v = strtoul(p, &end, 16);
+		if (!errno && end != p && v <= 0xffffffu &&
+		    (*end == 0 || *end == ' ' || *end == '\t' ||
+		    *end == '\n'))
+			g_letterbox = (uint32_t)v;
+	}
 }
 
 /*
@@ -755,33 +908,78 @@ vk_setup_env(void)
 	    SERVICE_VK_DRIVER, SERVICE_VK_ICD);
 }
 
-/* The physical size reported to the guest.  macOS derives pixel density from
- * it, so it must match the mode's aspect: use the panel's own size when the
- * connector reports one, else assume square pixels at 96 dpi. */
+/* The physical size reported to the guest.  macOS derives pixel density and
+ * desktop scaling from it, so it has to match the mode's aspect.  Keep the
+ * panel's physical diagonal when the connector reports one, but reshape the
+ * width/height to the chosen mode; otherwise assume square pixels at 96 dpi. */
 static void
 display_size_mm(double *w, double *h)
 {
 	unsigned pw = g_kms.valid ? g_kms.w : 1280;
 	unsigned ph = g_kms.valid ? g_kms.h : 720;
 
-	if (g_kms.mm_w && g_kms.mm_h) {
-		*w = g_kms.mm_w;
-		*h = g_kms.mm_h;
-	} else {
-		*w = pw * 25.4 / 96.0;
-		*h = ph * 25.4 / 96.0;
-	}
+	display_size_for_mode(pw, ph, g_kms.mm_w, g_kms.mm_h, w, h);
 }
 
 /* The reims frame sink: on each guest present, encode the display into a frame
- * target, read it back and blit it to the KMS scanout. */
+ * target, read it back and blit/scale it to the KMS scanout.  The target
+ * tracks the guest's mode so a mode change does not freeze or stretch the
+ * output; the service's scaler fits it into the scanout. */
 struct rvg_sink {
 	RvgDisplay *display;
+	RvgDevice *device;
 	RvgFrameTarget *target;
 	uint32_t w, h;
 	unsigned char *pixels;
 	int ready;
 };
+
+static void
+sink_mode_change(void *ctx, uint16_t width, uint16_t height,
+    uint32_t pixel_format)
+{
+	struct rvg_sink *s = ctx;
+	RvgFrameTargetConfig tcfg;
+	RvgFrameTarget *target = NULL;
+	uint8_t *pixels;
+	size_t len;
+	RvgStatus st;
+
+	(void)pixel_format;
+	if (!s->device || !__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) ||
+	    !width || !height || width > 16384 || height > 16384)
+		return;
+	if (s->w == width && s->h == height)
+		return;
+	if ((size_t)width > (SIZE_MAX / 4) / height)
+		return;
+	len = (size_t)width * height * 4;
+	pixels = malloc(len);
+	if (!pixels)
+		return;
+	memset(&tcfg, 0, sizeof(tcfg));
+	tcfg.struct_size = sizeof(tcfg);
+	tcfg.width = width;
+	tcfg.height = height;
+	tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
+	st = rvg_frame_target_create(s->device, &tcfg, &target);
+	if (st != RVG_OK) {
+		fprintf(stderr, "lantern: mode %ux%u frame target failed: %d (%s)\n",
+		    width, height, (int)st, rvg_status_message(st));
+		free(pixels);
+		return;
+	}
+	if (s->target)
+		rvg_frame_target_release(s->target);
+	free(s->pixels);
+	s->target = target;
+	s->pixels = pixels;
+	s->w = width;
+	s->h = height;
+	fprintf(stderr, "lantern: guest mode %ux%u -> KMS %ux%u (%s)\n",
+	    width, height, g_kms.valid ? g_kms.w : 0,
+	    g_kms.valid ? g_kms.h : 0, g_scale_fit ? "fit" : "stretch");
+}
 
 static void
 sink_new_frame(void *ctx)
@@ -790,9 +988,14 @@ sink_new_frame(void *ctx)
 	RvgFrame *frame = NULL;
 	RvgStatus st;
 	static unsigned long npresent;
+	size_t row, len;
 
-	if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) || !s->pixels)
 		return;
+	if ((size_t)s->w > (SIZE_MAX / 4) / s->h)
+		return;
+	row = (size_t)s->w * 4;
+	len = row * s->h;
 	st = rvg_display_encode_frame(s->display, s->target, NULL, &frame);
 	if (st != RVG_OK)
 		return;
@@ -801,15 +1004,16 @@ sink_new_frame(void *ctx)
 		st = rvg_frame_wait(frame);
 	if (st == RVG_OK)
 		st = rvg_frame_target_read_pixels(s->target, s->pixels,
-		    (size_t)s->w * 4, (size_t)s->w * s->h * 4);
+		    row, len);
 	rvg_frame_release(frame);
 	if (st != RVG_OK)
 		return;
-	kms_present_bgra(s->pixels, s->w, s->h);
-	__atomic_store_n(&g_gpu_presented, 1, __ATOMIC_RELEASE);
+	if (kms_present_guest(s->pixels, s->w, s->h) != 0)
+		return;
 	if (npresent++ < 8 || (npresent % 512) == 0)
-		fprintf(stderr, "reims: present #%lu %ux%u -> KMS\n",
-		    npresent, s->w, s->h);
+		fprintf(stderr, "reims: present #%lu %ux%u -> KMS %ux%u\n",
+		    npresent, s->w, s->h,
+		    g_kms.valid ? g_kms.w : 0, g_kms.valid ? g_kms.h : 0);
 }
 
 static void
@@ -853,6 +1057,7 @@ reims_probe(void)
 		    &dcfg.height_millimeters);
 		dcb.struct_size = sizeof(dcb);
 		dcb.ctx = &sink;
+		dcb.mode_change = sink_mode_change;
 		dcb.new_frame = sink_new_frame;
 		dcfg.callbacks = &dcb;
 		st = rvg_display_create(dev, &dcfg, &disp);
@@ -865,6 +1070,7 @@ reims_probe(void)
 		tcfg.height = g_kms.valid ? g_kms.h : 720;
 		tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
 		sink.display = disp;
+		sink.device = dev;
 		sink.w = tcfg.width;
 		sink.h = tcfg.height;
 		sink.pixels = malloc((size_t)sink.w * sink.h * 4);
@@ -982,6 +1188,9 @@ boot_fb_init(void)
 		return -1;
 	g_boot_fb_pa = ((uint64_t)c[0] << 32) | c[1];
 	if (!g_boot_fb_pa || !c[2] || !c[3] || !c[4])
+		return -1;
+	if (c[2] > 16384 || c[3] > 16384 || c[4] < (uint64_t)c[2] * 4 ||
+	    (uint64_t)c[3] * c[4] > (uint64_t)1 << 32)
 		return -1;
 	g_boot_fb_w = c[2];
 	g_boot_fb_h = c[3];
@@ -1233,7 +1442,8 @@ lantern_consumer_run(void)
 	fprintf(stderr, "lantern: ram at %p..%p (16k host=%d len=%d)\n", ram,
 	    (void *)((uint8_t *)ram + ram_top),
 	    ((uintptr_t)ram & 0x3fffu) == 0, (ram_top & 0x3fffu) == 0);
-	if (mb_pa >= ram_top) {
+	if (mb_pa >= ram_top ||
+	    (uint64_t)sizeof(struct lantern_mailbox) > ram_top - mb_pa) {
 		fprintf(stderr, "lantern: mailbox outside RAM\n");
 		return -1;
 	}
@@ -1359,6 +1569,7 @@ lantern_consumer_run(void)
 		    &dcfg.height_millimeters);
 		dcb.struct_size = sizeof(dcb);
 		dcb.ctx = &sink;
+		dcb.mode_change = sink_mode_change;
 		dcb.new_frame = sink_new_frame;
 		dcfg.callbacks = &dcb;
 		st = rvg_display_create(gfx, &dcfg, &disp);
@@ -1366,20 +1577,20 @@ lantern_consumer_run(void)
 		    rvg_status_message(st));
 		if (st == RVG_OK) {
 			/*
-			 * Offer the guest exactly the mode the KMS scanout is
-			 * at.  The sink blits a frame only when its size
-			 * matches the scanout, so the guest's mode and the
-			 * scanout have to be the same one: with the default
-			 * 1920x1080 the guest paints at a size the scanout
-			 * never shows.
+			 * Offer the guest the mode the KMS scanout is at.
+			 * A guest that picks another size is still handled:
+			 * the mode callback retargets the sink and the scaler
+			 * fits it into the scanout (lantern_scale=fit) or
+			 * stretches it (lantern_scale=stretch).
 			 */
 			mode.width = (uint16_t)(g_kms.valid ? g_kms.w : 1280);
 			mode.height = (uint16_t)(g_kms.valid ? g_kms.h : 720);
 			mode.refresh_rate_hz = 60.0;
 			g_mode = mode;
 			rvg_display_set_modes(disp, &mode, 1);
-			fprintf(stderr, "lantern: offered mode %ux%u\n",
-			    mode.width, mode.height);
+			fprintf(stderr, "lantern: offered mode %ux%u (%s)\n",
+			    mode.width, mode.height,
+			    g_scale_fit ? "fit" : "stretch");
 			/*
 			 * Hand reims the pre-present framebuffer (the one
 			 * Gatehouse gave XNU): its early-console gate decides
@@ -1409,6 +1620,7 @@ lantern_consumer_run(void)
 			tcfg.height = mode.height;
 			tcfg.format = RVG_PIXEL_FORMAT_BGRA8_UNORM;
 			sink.display = disp;
+			sink.device = gfx;
 			sink.w = tcfg.width;
 			sink.h = tcfg.height;
 			sink.pixels = malloc((size_t)sink.w * sink.h * 4);
@@ -1590,11 +1802,12 @@ now_ns(void)
 	    (unsigned long long)ts.tv_nsec;
 }
 
-static void
-counters_run(void)
+static void *
+counters_thread(void *arg)
 {
 	struct service_counters c;
 
+	(void)arg;
 	memset(&c, 0, sizeof(c));
 	c.magic = SERVICE_COUNTERS_MAGIC;
 	c.version = SERVICE_COUNTERS_VERSION;
@@ -1615,6 +1828,20 @@ counters_run(void)
 		    (unsigned long long)c.magic);
 		sleep(1);
 	}
+	return NULL;
+}
+
+/* Start the counters reporter in the background so enabling counters does
+ * not stop the GPU consumer from running. */
+static void
+counters_start(void)
+{
+	pthread_t t;
+
+	if (pthread_create(&t, NULL, counters_thread, NULL) == 0)
+		pthread_detach(t);
+	else
+		fprintf(stderr, "init: counters thread failed\n");
 }
 
 /* reims maps guest memory in 4 KiB views; the kernel's default
@@ -1643,20 +1870,6 @@ main(void)
 
 	fprintf(stderr, "init: service starting\n");
 
-	/*
-	 * metal2vulkan's default pipeline wait is bounded: when its deadline
-	 * passes, a draw or dispatch whose pipeline the driver is still making
-	 * is dropped, and the frame it was part of reaches the scanout with
-	 * holes where those draws should be.  Under lavapipe (and under TCG on
-	 * a share of a core) a pipeline can still be compiling long after that
-	 * deadline, so the service asks the runtime for its exact wait: every
-	 * draw waits for its pipeline, and a presented frame is whole.  The
-	 * cost is that the guest's FIFO waits with it, which is the right
-	 * trade for a boot that must not show torn output.
-	 */
-	if (!getenv("REIMS_VGPU_EXACT"))
-		setenv("REIMS_VGPU_EXACT", "pipeline_waits", 1);
-
 	// devtmpfs: the kernel mounts it itself when CONFIG_DEVTMPFS_MOUNT=y, but
 	// mount it here too so the service does not depend on the initramfs
 	// carrying a /dev directory.
@@ -1675,6 +1888,29 @@ main(void)
 	// the reason the consumer used to report "no mailbox published".
 	mkdir("/sys", 0755);
 	mount("sysfs", "/sys", "sysfs", 0, "");
+	parse_display_options();
+
+	/*
+	 * metal2vulkan's default pipeline wait is bounded: when its deadline
+	 * passes, a draw or dispatch whose pipeline the driver is still making
+	 * is dropped, and the frame it was part of reaches the scanout with
+	 * holes where those draws should be.  Under lavapipe (and under TCG on
+	 * a share of a core) a pipeline can still be compiling long after that
+	 * deadline, so the service asks the runtime for its exact wait: every
+	 * draw waits for its pipeline, and a presented frame is whole.  The
+	 * cost is that the guest's FIFO waits with it, which is the right
+	 * trade for a boot that must not show torn output.  `service_exact=`
+	 * overrides this (for example `all`) for software-driver diagnosis.
+	 */
+	if (!getenv("REIMS_VGPU_EXACT")) {
+		char exact[64];
+
+		if (cmdline_value("service_exact", exact, sizeof(exact)) &&
+		    exact[0])
+			setenv("REIMS_VGPU_EXACT", exact, 1);
+		else
+			setenv("REIMS_VGPU_EXACT", "pipeline_waits", 1);
+	}
 
 	/*
 	 * The service always owns the KMS scanout.  If Gatehouse published the
@@ -1716,7 +1952,7 @@ main(void)
 	}
 
 	if (counters_enabled())
-		counters_run();	/* never returns; prints the gate line */
+		counters_start();
 
 	/*
 	 * Slice B: when Gatehouse published Lantern's mailbox in /chosen and

@@ -1,11 +1,10 @@
 # Identity & Serial
 
-macOS reads its machine identity from the device tree (`/product`), not from
-SMBIOS as on x86. HackintARM's machine description supplies a default VMApple
-identity; you can override the user-visible model, chip and serial in
-`config.txt`.
+macOS gets its machine identity from the device tree (`/product`), not SMBIOS
+like on x86. HackintARM's machine description ships a default VMApple identity;
+you can change the model name, chip name and serial in `config.txt`.
 
-## The identity keys
+## The keys
 
 In `gatehouse/config.txt`:
 
@@ -15,20 +14,19 @@ chip=
 serial-number=
 ```
 
-| Key | Default in template | What it changes |
+| Key | Template default | What it changes |
 |---|---|---|
-| `model` | `HackintARM` | The computer name shown in About This Mac and related UI (`/product` model config) |
-| `chip` | *(empty)* | Processor name shown in About This Mac. Empty uses the host CPU model name |
-| `serial-number` | *(empty)* | `IOPlatformSerialNumber`-style platform serial. Empty keeps the machine description's default (`HACKINTARM0001` for `qemu-virt`) |
+| `model` | `HackintARM` | Computer name in About This Mac and related UI (`/product` model config) |
+| `chip` | *(empty)* | Processor name in About This Mac. Empty uses the host CPU model name |
+| `serial-number` | *(empty)* | Platform serial. Empty keeps the machine description default (`HACKINTARM0001` on `qemu-virt`) |
 
-`boot_lantern.sh` reads these keys from `gatehouse/config.txt` (or from
-`CONFIG=/path/to/config.txt`) and rebuilds `gatehouse.adt` with
-`gatehouse/dt/build_adt.py` before booting. The **Run** stage in `buildnrun`
-does this automatically.
+`boot_lantern.sh` reads these from `gatehouse/config.txt` (or `CONFIG=`) and
+rebuilds `gatehouse.adt` with `gatehouse/dt/build_adt.py` before booting. The
+wizard's **Run** stage does this for you.
 
-## Generating an Apple Silicon identity
+## Generate an Apple Silicon identity
 
-The repository includes a GenSMBIOS-style helper for Apple Silicon:
+There's a GenSMBIOS-style helper in the repo:
 
 ```bash
 # List supported model identifiers
@@ -42,21 +40,20 @@ tools/gensmbios-silicon --model MacBookPro18,3 --chip auto \
   --out gatehouse/config.txt
 ```
 
-Supported model identifiers include M1, M1 Pro/Max, M2/M2 Pro/Max and Mac
-Studio/Mac Pro examples, such as `MacBookAir10,1`, `MacBookPro18,3`,
-`Macmini9,1`, `Mac13,1`, `Mac14,2` and `Mac14,8`.
+Supported IDs include M1, M1 Pro/Max, M2/M2 Pro/Max and Mac Studio/Mac Pro
+examples: `MacBookAir10,1`, `MacBookPro18,3`, `Macmini9,1`, `Mac13,1`,
+`Mac14,2`, `Mac14,8` and friends.
 
-The tool generates a plausible serial in the appropriate format:
+It generates a plausible serial:
 
-- **Randomized 10-character serials** for Apple Silicon Macs launched from
-  April 2021 onward;
+- **Random 10-character serials** for Apple Silicon Macs launched from April
+  2021 onward;
 - **Legacy 12-character serials** for the November 2020 M1 trio
   (`MacBookAir10,1`, `MacBookPro17,1`, `Macmini9,1`).
 
 Without `--out`, it prints the `model=`, `chip=` and `serial-number=` keys (or
 JSON with `--json`, or multiple candidates with `--count`). With `--out` it
-rewrites those keys in place in an existing file (it must already exist — point
-it at `gatehouse/config.txt`).
+rewrites those keys in an existing file (point it at `gatehouse/config.txt`).
 
 ## Applying an identity
 
@@ -64,27 +61,26 @@ it at `gatehouse/config.txt`).
 2. Boot with `./buildnrun` → **Run**, or run `./boot_lantern.sh` directly.
 3. Check **About This Mac** and the serial in System Settings.
 
-For a one-off boot without editing the in-tree file:
+One-off boot without editing the repo file:
 
 ```bash
 tools/gensmbios-silicon --model Mac14,2 > /tmp/hackintarm-config.txt
-# append the rest of your config.txt keys to /tmp/hackintarm-config.txt
+# append your other config.txt keys to /tmp/hackintarm-config.txt
 CONFIG=/tmp/hackintarm-config.txt ./boot_lantern.sh
 ```
 
-!!! warning "A generated identity is cosmetic, not activation"
+!!! warning "Cosmetic, not activation"
 
-    The serial and model make the desktop and System Information look
-    consistent. They do **not** create a real Apple device identity or a
-    SEP-backed device attestation chain. `mobileactivationd` and SEP-gated
+    The serial/model make the UI look consistent. They do **not** create a real
+    Apple identity or SEP-backed attestation. `mobileactivationd` and SEP-gated
     services fail with `Invalid UIK/UCRT`, so iCloud, iMessage and App Store
-    activation are not expected to work. Genuine Apple Silicon VMs also cannot
-    use iCloud/iMessage.
+    activation aren't expected to work. (Real Apple Silicon VMs can't do
+    iCloud/iMessage either.)
 
-## Keeping the default identity
+## Keeping the default
 
-If you leave `serial-number=` and `chip=` empty, Gatehouse uses the identity
-from `machines/qemu-virt/machine.toml`:
+Leave `serial-number=` and `chip=` empty and Gatehouse uses
+`machines/qemu-virt/machine.toml`:
 
 ```text
 model=HackintARM
@@ -92,6 +88,5 @@ serial=HACKINTARM0001
 MLB=HACKINTARM0001MLB
 ```
 
-That is the reference identity used by the documented boot. Changing it is
-optional and mainly useful if you want About This Mac to display a specific
-Apple model.
+That's the reference identity used by the documented boot. Changing it is
+optional.

@@ -211,7 +211,7 @@ int gh_adt_add_property(u8 *dt, u64 cap, const char *path, const char *name,
 		return -1;
 
 	node = adt_find_path(dt, *size, path);
-	if (!node)
+	if (!node && *path)
 		return -1;
 	if (adt_get_prop(dt, *size, node, name, 0, 0) == 0)
 		return 0;                       /* already published */
@@ -285,7 +285,7 @@ int gh_adt_set_property(u8 *dt, u64 cap, const char *path, const char *name,
 		return -1;
 
 	node = adt_find_path(dt, *size, path);
-	if (!node)
+	if (!node && *path)
 		return -1;
 
 	p = adt_find_prop(dt, *size, node, name, &plen);
@@ -312,7 +312,7 @@ int gh_adt_get_property(const u8 *dt, u64 size, const char *path,
 	if (!dt || !path || !name)
 		return -1;
 	node = adt_find_path(dt, size, path);
-	if (!node)
+	if (!node && *path)
 		return -1;
 	return adt_get_prop(dt, size, node, name, value, len);
 }
@@ -336,7 +336,7 @@ int gh_adt_count_children(const u8 *dt, u64 size, const char *path)
 	if (adt_node_end(dt, size, 0, 0) != size)
 		return -1;
 	node = adt_find_path(dt, size, path);
-	if (!node)
+	if (!node && *path)
 		return -1;
 	return (int)adt_rd32(dt + node + 4);
 }

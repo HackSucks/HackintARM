@@ -56,6 +56,8 @@ if command -v mtype >/dev/null 2>&1; then
 		die "ESP image has no \\EFI\\BOOT\\BOOTAA64.EFI: $ESP_IMG"
 	mtype -i "$ESP_IMG" ::/gatehouse/kernel >/dev/null 2>&1 || \
 		die "ESP image has no \\gatehouse\\kernel: $ESP_IMG"
+else
+	echo "pi5-install: mtype not found; skipping ESP content check" >&2
 fi
 
 echo "Pi 5 macOS disk : $DISK_IMG ($(stat -c %s "$DISK_IMG") bytes)"
@@ -96,13 +98,29 @@ if [ "$CONFIRM" != 1 ]; then
 	die "refusing to write block devices without --yes"
 fi
 
+canon_dev() {
+	readlink -f -- "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+if [ -n "$DISK_DEV" ] && [ -n "$ESP_DEV" ] && \
+   [ "$(canon_dev "$DISK_DEV")" = "$(canon_dev "$ESP_DEV")" ]; then
+	die "macOS disk and ESP must be different devices: $DISK_DEV"
+fi
+
 write_dev() { # write_dev IMAGE DEV LABEL
-	local image=$1 dev=$2 label=$3
+	local image=$1 dev=$2 label=$3 img_bytes dev_bytes
 	case "$dev" in
 		/dev/*) ;;
 		*) die "$label device must be under /dev: $dev" ;;
 	esac
 	[ -b "$dev" ] || die "$label is not a block device: $dev"
+	img_bytes=$(stat -c %s "$image")
+	if command -v blockdev >/dev/null 2>&1; then
+		dev_bytes=$(blockdev --getsize64 "$dev" 2>/dev/null || true)
+		if [ -n "$dev_bytes" ] && [ "$dev_bytes" -lt "$img_bytes" ]; then
+			die "$label device is too small: $dev has $dev_bytes bytes, image needs $img_bytes"
+		fi
+	fi
 	echo "== writing $label: $image -> $dev =="
 	dd if="$image" of="$dev" bs=4M conv=fsync status=progress
 	echo "wrote $dev"

@@ -7,8 +7,8 @@ needs = build
 
 [doc]
 For a file, the image is copied sparse. For a physical block device, the device
-path must be under /dev and the copy is fsync'd. This is the irreversible step:
-check the path twice.
+path must be under /dev, its size is checked against the image, and the copy is
+fsync'd. This is the irreversible step: check the path twice.
 
 QEMU virt uses one ESP image (build/esp.img) and one macOS disk
 (build/bnr/combined.img).  Raspberry Pi 5 also boots from the separate FAT32
@@ -44,6 +44,7 @@ default = file
 type = path
 label = Destination path
 default = build/bnr/combined.copy.img
+help = For which=esp the default combined.copy.img becomes build/esp.copy.img.
 
 [option confirm]
 type = bool
@@ -54,22 +55,38 @@ default = no
 title = Write image
 when = confirm
 run:
-    if [ "$OPT_WHICH" = esp ]; then src_img="$OPT_ESP_IMAGE"; else src_img="$OPT_IMAGE"; fi
+    if [ "$OPT_WHICH" = esp ]; then src_img="$OPT_ESP_IMAGE"; else
+      src_img="$OPT_IMAGE"
+      if [ "$src_img" = build/bnr/combined.img ] && [ -s build/bnr/out ]; then
+        src_img=$(cat build/bnr/out)
+      fi
+    fi
     [ -f "$src_img" ] || bnr_die "no image: $src_img"
+    dst_path="$OPT_PATH"
+    if [ "$OPT_WHICH" = esp ] && [ "$dst_path" = build/bnr/combined.copy.img ]; then
+      dst_path=build/esp.copy.img
+    fi
     if [ "$OPT_DEST" = blockdev ]; then
-      case "$OPT_PATH" in
+      case "$dst_path" in
         /dev/*) ;;
         *) bnr_die "a physical block device must be under /dev" ;;
       esac
-      [ -b "$OPT_PATH" ] || bnr_die "not a block device: $OPT_PATH"
-      bnr_log "writing $src_img to $OPT_PATH"
-      dd if="$src_img" of="$OPT_PATH" bs=4M conv=fsync status=progress
+      [ -b "$dst_path" ] || bnr_die "not a block device: $dst_path"
+      img_bytes=$(stat -c %s "$src_img")
+      if command -v blockdev >/dev/null 2>&1; then
+        dev_bytes=$(blockdev --getsize64 "$dst_path" 2>/dev/null || true)
+        if [ -n "$dev_bytes" ] && [ "$dev_bytes" -lt "$img_bytes" ]; then
+          bnr_die "device too small: $dst_path has $dev_bytes bytes, image needs $img_bytes"
+        fi
+      fi
+      bnr_log "writing $src_img to $dst_path"
+      dd if="$src_img" of="$dst_path" bs=4M conv=fsync status=progress
     else
       src=$(readlink -f "$src_img" 2>/dev/null || printf '%s' "$src_img")
-      dst=$(readlink -f "$OPT_PATH" 2>/dev/null || printf '%s' "$OPT_PATH")
-      [ "$src" != "$dst" ] || bnr_die "source and destination are the same file: $OPT_PATH"
-      mkdir -p "$(dirname "$OPT_PATH")"
-      bnr_log "copying $src_img to $OPT_PATH"
-      cp --sparse=always "$src_img" "$OPT_PATH"
+      dst=$(readlink -f "$dst_path" 2>/dev/null || printf '%s' "$dst_path")
+      [ "$src" != "$dst" ] || bnr_die "source and destination are the same file: $dst_path"
+      mkdir -p "$(dirname "$dst_path")"
+      bnr_log "copying $src_img to $dst_path"
+      cp --sparse=always "$src_img" "$dst_path"
     fi
-    bnr_log "wrote $OPT_PATH"
+    bnr_log "wrote $dst_path"

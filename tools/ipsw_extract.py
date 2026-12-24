@@ -63,7 +63,10 @@ def fetch(url, start, end):
             req = urllib.request.Request(
                 url, headers={"Range": "bytes=%d-%d" % (start, end)})
             with urllib.request.urlopen(req, timeout=180) as r:
+                status = getattr(r, "status", None)
                 data = r.read()
+            if status is not None and status not in (200, 206):
+                raise IOError("HTTP %d for range %d-%d" % (status, start, end))
             if len(data) != want:
                 raise IOError("range %d-%d returned %d bytes, wanted %d"
                               % (start, end, len(data), want))
@@ -76,6 +79,8 @@ def fetch(url, start, end):
 
 def zip64_directory(url, size):
     """Return (cd_offset, cd_size, entry_count)."""
+    if size < 56:
+        raise SystemExit("archive too small to be a zip64 file")
     tail = fetch(url, max(0, size - BLOCK), size - 1)
 
     # zip64 end of central directory locator
@@ -83,45 +88,71 @@ def zip64_directory(url, size):
     if i < 0:
         raise SystemExit("no zip64 EOCD locator (not a zip64 archive?)")
     rec_off = struct.unpack_from("<Q", tail, i + 8)[0]
+    if rec_off > size - 56:
+        raise SystemExit("zip64 EOCD record offset outside archive")
 
     rec = fetch(url, rec_off, rec_off + 55)
     if rec[:4] != b"PK\x06\x06":
         raise SystemExit("bad zip64 EOCD record signature")
     count, cd_size, cd_off = struct.unpack_from("<QQQ", rec, 32)
+    if cd_off > size or cd_size > size - cd_off:
+        raise SystemExit("central directory outside archive")
     return cd_off, cd_size, count
 
 
 def parse_central_directory(cd):
     """Yield dicts describing each member."""
     off = 0
-    while off + 46 <= len(cd) and cd[off:off + 4] == b"PK\x01\x02":
+    n = len(cd)
+    while off < n:
+        if off + 46 > n or cd[off:off + 4] != b"PK\x01\x02":
+            raise ValueError("bad central directory entry at offset %d" % off)
         # sig(4) madeby(2) need(2) flags(2) method(2) time(2) date(2)
         # crc(4) csize(4) usize(4) nlen(2) elen(2) clen(2) disk(2) iattr(2)
         # eattr(4) lho(4), then name
         method = struct.unpack_from("<H", cd, off + 10)[0]
+        crc = struct.unpack_from("<I", cd, off + 16)[0]
         csize, usize = struct.unpack_from("<II", cd, off + 20)
         nlen, elen, clen = struct.unpack_from("<HHH", cd, off + 28)
         lho = struct.unpack_from("<I", cd, off + 42)[0]
+        end = off + 46 + nlen + elen + clen
+        if end > n:
+            raise ValueError("truncated central directory entry at offset %d" % off)
         name = cd[off + 46:off + 46 + nlen].decode("utf-8", "replace")
         extra = cd[off + 46 + nlen:off + 46 + nlen + elen]
 
         # zip64 extra: fields are present only where the 32-bit slot was 0xffffffff
         if 0xFFFFFFFF in (csize, usize, lho):
             e = 0
+            found = False
             while e + 4 <= len(extra):
                 eid, esz = struct.unpack_from("<HH", extra, e)
+                if e + 4 + esz > len(extra):
+                    raise ValueError("truncated extra field for %s" % name)
                 if eid == 0x0001:
                     p = e + 4
+                    q = p + esz
                     if usize == 0xFFFFFFFF:
+                        if p + 8 > q:
+                            raise ValueError("short zip64 extra for %s" % name)
                         usize = struct.unpack_from("<Q", extra, p)[0]; p += 8
                     if csize == 0xFFFFFFFF:
+                        if p + 8 > q:
+                            raise ValueError("short zip64 extra for %s" % name)
                         csize = struct.unpack_from("<Q", extra, p)[0]; p += 8
                     if lho == 0xFFFFFFFF:
+                        if p + 8 > q:
+                            raise ValueError("short zip64 extra for %s" % name)
                         lho = struct.unpack_from("<Q", extra, p)[0]; p += 8
+                    found = True
+                    break
                 e += 4 + esz
+            if not found:
+                raise ValueError("missing zip64 extra field for %s" % name)
 
-        yield dict(name=name, method=method, csize=csize, usize=usize, lho=lho)
-        off += 46 + nlen + elen + clen
+        yield dict(name=name, method=method, crc=crc, csize=csize,
+                   usize=usize, lho=lho)
+        off = end
 
 
 def data_offset(url, member):
@@ -140,6 +171,7 @@ def extract(url, member, out_path, resume=True):
           % (member["name"], csize, usize, member["method"]), flush=True)
     t0 = time.time()
 
+    crc = 0
     if member["method"] == 0:
         # stored: the archive bytes are the file, so resume a partial output.
         have = os.path.getsize(out_path) if (resume and os.path.exists(out_path)) else 0
@@ -148,12 +180,22 @@ def extract(url, member, out_path, resume=True):
         if have:
             print("  resuming at %d/%d (%.1f%%)" % (have, csize, 100.0 * have / csize),
                   flush=True)
+            with open(out_path, "rb") as rf:
+                left = have
+                while left:
+                    chunk = rf.read(min(CHUNK, left))
+                    if not chunk:
+                        break
+                    crc = zlib.crc32(chunk, crc)
+                    left -= len(chunk)
         with open(out_path, "r+b" if have else "wb") as f:
             f.seek(have)
             pos = have
             while pos < csize:
                 n = min(CHUNK, csize - pos)
-                f.write(fetch(url, doff + pos, doff + pos + n - 1))
+                chunk = fetch(url, doff + pos, doff + pos + n - 1)
+                f.write(chunk)
+                crc = zlib.crc32(chunk, crc)
                 pos += n
                 mb = (pos - have) / (1 << 20)
                 rate = mb / max(time.time() - t0, 1e-6)
@@ -168,14 +210,23 @@ def extract(url, member, out_path, resume=True):
         with open(out_path, "wb") as f:
             while pos < csize:
                 n = min(CHUNK, csize - pos)
-                f.write(d.decompress(fetch(url, doff + pos, doff + pos + n - 1)))
+                out = d.decompress(fetch(url, doff + pos, doff + pos + n - 1))
+                f.write(out)
+                crc = zlib.crc32(out, crc)
                 pos += n
                 print("  %6.2f%%" % (100.0 * pos / csize), end="\r", flush=True)
-            f.write(d.flush())
+            out = d.flush()
+            f.write(out)
+            crc = zlib.crc32(out, crc)
+            if not d.eof:
+                raise SystemExit("truncated deflate stream for %s" % member["name"])
         print()
     else:
         raise SystemExit("unsupported compression method %d" % member["method"])
 
+    if (crc & 0xFFFFFFFF) != member["crc"]:
+        raise SystemExit("CRC mismatch for %s: got %08x want %08x"
+                         % (member["name"], crc & 0xFFFFFFFF, member["crc"]))
     got = os.path.getsize(out_path)
     if got != usize:
         raise SystemExit("size mismatch: got %d want %d" % (got, usize))
@@ -198,6 +249,9 @@ def main():
           % (size, count, cd_off, cd_size))
     cd = fetch(args.url, cd_off, cd_off + cd_size - 1)
     members = list(parse_central_directory(cd))
+    if len(members) != count:
+        raise SystemExit("central directory has %d entries, expected %d"
+                         % (len(members), count))
 
     if args.extract:
         hits = [m for m in members if m["name"] == args.extract]

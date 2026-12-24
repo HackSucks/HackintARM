@@ -174,8 +174,14 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 	}
 
 	for (i = 0; i < mh->ncmds; i++) {
-		const u32 cmd = *(const u32 *)p;
-		const u32 cmdsize = *(const u32 *)(p + 4);
+		u32 cmd, cmdsize;
+
+		if (end - p < 8) {
+			gh_log("macho: load commands truncated\n");
+			return -4;
+		}
+		cmd = *(const u32 *)p;
+		cmdsize = *(const u32 *)(p + 4);
 		if (cmdsize < 8 || p + cmdsize > end) {
 			gh_log("macho: malformed load command\n");
 			return -4;
@@ -184,6 +190,11 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 			const segment_command_64 *sg = (const segment_command_64 *)p;
 			gh_segment *s = &m->segs[m->nsegs];
 			int j;
+
+			if (cmdsize < sizeof(*sg)) {
+				gh_log("macho: truncated segment command\n");
+				return -4;
+			}
 			gh_memset(s, 0, sizeof(*s));
 			for (j = 0; j < 16; j++) {
 				s->segname[j] = sg->segname[j];
@@ -196,7 +207,13 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 			s->maxprot = sg->maxprot;
 			s->initprot = sg->initprot;
 			if (sg->nsects > 0) {
-				const section_64 *sc = (const section_64 *)(p + sizeof(segment_command_64));
+				const section_64 *sc;
+
+				if (cmdsize < sizeof(*sg) + sizeof(*sc)) {
+					gh_log("macho: truncated section table\n");
+					return -4;
+				}
+				sc = (const section_64 *)(p + sizeof(*sg));
 				for (j = 0; j < 16; j++) {
 					s->first_sect[j] = sc->sectname[j];
 				}
@@ -213,6 +230,11 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 			m->nsegs++;
 		} else if (cmd == LC_MAIN) {
 			const entry_point_command *ep = (const entry_point_command *)p;
+
+			if (cmdsize < sizeof(*ep)) {
+				gh_log("macho: truncated LC_MAIN\n");
+				return -4;
+			}
 			m->entry = ep->entryoff;   /* fixed up after link_base known */
 		} else if (cmd == LC_UNIXTHREAD) {
 			/* arm_thread_state64: x[29],fp,lr,sp,pc ; pc at state+256.
@@ -237,9 +259,10 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 		    cmdsize >= sizeof(fileset_entry_command)) {
 			const fileset_entry_command *fe =
 			    (const fileset_entry_command *)p;
-			if ((const u8 *)p + fe->entry_id_off < end) {
+			if (fe->entry_id_off >= sizeof(*fe) &&
+			    fe->entry_id_off < cmdsize) {
 				m->nfileset++;
-				if (id_eq(p + fe->entry_id_off, end,
+				if (id_eq(p + fe->entry_id_off, p + cmdsize,
 				    "com.apple.kernel")) {
 					m->kslice_vmaddr = fe->vmaddr;
 				}

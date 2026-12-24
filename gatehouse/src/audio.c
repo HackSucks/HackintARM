@@ -84,13 +84,19 @@ static void *au_read_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
 		f->Close(f);
 		return 0;
 	}
-	rsz = (UINTN)size;
-	s = f->Read(f, &rsz, buf);
-	f->Close(f);
-	if (EFI_ERROR(s) || rsz != size) {
-		BS_AUDIO_FREE(buf);
-		return 0;
+	rsz = 0;
+	while (rsz < (UINTN)size) {
+		UINTN chunk = (UINTN)size - rsz;
+
+		s = f->Read(f, &chunk, (u8 *)buf + rsz);
+		if (EFI_ERROR(s) || chunk == 0) {
+			f->Close(f);
+			BS_AUDIO_FREE(buf);
+			return 0;
+		}
+		rsz += chunk;
 	}
+	f->Close(f);
 	if (out_size)
 		*out_size = size;
 	return buf;

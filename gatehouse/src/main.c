@@ -363,17 +363,28 @@ static void *read_file_opt(EFI_FILE_PROTOCOL *root, const CHAR16 *path,
 		f->Close(f);
 		return 0;
 	}
-	rsz = (UINTN)*out_size;
-	if (*out_size) {
-		s = f->Read(f, &rsz, buf);
-		if (EFI_ERROR(s) || rsz != *out_size) {
-			if (EFI_ERROR(s))
-				gh_loghex("Read failed: ", s);
+	rsz = 0;
+	while (rsz < (UINTN)*out_size) {
+		UINTN chunk = (UINTN)*out_size - rsz;
+
+		s = f->Read(f, &chunk, (u8 *)buf + rsz);
+		if (EFI_ERROR(s)) {
+			gh_loghex("Read failed: ", s);
 			gh_loghex("  bytes read: ", rsz);
 			BS->FreePool(buf);
 			f->Close(f);
 			return 0;
 		}
+		if (chunk == 0)
+			break;
+		rsz += chunk;
+	}
+	if (rsz != (UINTN)*out_size) {
+		gh_loghex("Short read: ", (u64)rsz);
+		gh_loghex("  expected: ", *out_size);
+		BS->FreePool(buf);
+		f->Close(f);
+		return 0;
 	}
 	f->Close(f);
 	return buf;
@@ -849,6 +860,7 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 	static const char *types[2] = { "rtsc", "trst" };
 	const u8 *payload[2];
 	u64 plen[2];
+	u8 *files[2] = { 0, 0 };
 	int i, j, n = 0;
 	u64 hdr, need, base, off;
 	u8 *dst;
@@ -869,6 +881,7 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 		if (img4_payload((const u8 *)file, fsize, types[k],
 		    &payload[n], &plen[n]) != 0 || plen[n] < 24) {
 			gh_log("trust cache     : not an IMG4 trust cache object\n");
+			BS->FreePool(file);
 			continue;
 		}
 		ver = rd32le(payload[n]);
@@ -876,10 +889,12 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 		esz = (ver == 1) ? 22 : (ver == 2) ? 24 : 0;
 		if (!esz || 24 + (u64)count * esz != plen[n]) {
 			gh_loghex("trust cache     : unsupported object ", ver);
+			BS->FreePool(file);
 			continue;
 		}
 		gh_loghex(k ? "trust cache     : platform entries "
 		    : "trust cache     : ramdisk entries ", count);
+		files[n] = file;
 		n++;
 	}
 	if (!n) {
@@ -904,6 +919,12 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 	 * to the kernel: arm_vm_prot_init() maps [physBase, segLOWEST) with the
 	 * bootstrap L1 table, which only exists for the kernel's own gigabyte.
 	 */
+	if (need > img) {
+		gh_log("trust cache     : no room below the image\n");
+		for (i = 0; i < n; i++)
+			BS->FreePool(files[i]);
+		return -1;
+	}
 	base = (img - need) & ~(GH_PAGE - 1);
 	for (j = 0; j < 32; j++, base -= GH_BOOT_L2_BLOCK) {
 		EFI_PHYSICAL_ADDRESS pa = base;
@@ -915,6 +936,8 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 	}
 	if (j == 32) {
 		gh_log("trust cache     : no free pages below the image\n");
+		for (i = 0; i < n; i++)
+			BS->FreePool(files[i]);
 		return -1;
 	}
 
@@ -928,6 +951,8 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
 		gh_memcpy(dst + off, payload[i], plen[i]);
 		off += plen[i];
 	}
+	for (i = 0; i < n; i++)
+		BS->FreePool(files[i]);
 
 	gh_loghex("trust cache     : ", base);
 	gh_loghex("trust cache len : ", *out_len);
@@ -950,19 +975,28 @@ static int load_trust_cache(EFI_FILE_PROTOCOL *root, u64 img, int ramdisk_root,
  * by load_and_jump(); see the layout comment there for why they have to live
  * inside it.
  */
-static u64 read_ramdisk(EFI_FILE_PROTOCOL *root, const u8 **payload)
+static u64 read_ramdisk(EFI_FILE_PROTOCOL *root, const u8 **payload,
+    u8 **out_file)
 {
 	u64 fsize = 0, plen = 0;
-	u8 *file = read_file_opt(root, L"\\gatehouse\\ramdisk", &fsize, 1);
+	u8 *file;
 
+	if (out_file)
+		*out_file = 0;
+	file = read_file_opt(root, L"\\gatehouse\\ramdisk", &fsize, 1);
 	if (!file) {
 		return 0;
 	}
 	if (img4_payload((const u8 *)file, fsize, "rdsk", payload, &plen) != 0 ||
 	    plen < GH_PAGE) {
 		gh_log("ramdisk         : not an IMG4 rdsk object\n");
+		BS->FreePool(file);
 		return 0;
 	}
+	if (out_file)
+		*out_file = file;
+	else
+		BS->FreePool(file);
 	return plen;
 }
 
@@ -1166,18 +1200,28 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	return 0;
 }
 
-/* Does `hay` contain `needle`?  Boot args are a flat string here; a substring
- * test is enough to notice that the user already chose a value. */
+/* Does the whitespace-separated token list `hay` contain a token starting with
+ * `needle`?  Boot args are a flat string here; matching at token boundaries
+ * avoids false positives such as "xfips_mode=" for "fips_mode=" and stays
+ * inside the string instead of reading past its terminator. */
 static int cmd_has(const char *hay, const char *needle)
 {
 	u64 n = gh_strlen(needle);
-	u64 i;
+	u64 hlen, i;
 
 	if (!n) {
 		return 1;
 	}
-	for (i = 0; hay[i]; i++) {
-		if (gh_memcmp(hay + i, needle, n) == 0) {
+	if (!hay) {
+		return 0;
+	}
+	hlen = gh_strlen(hay);
+	if (n > hlen) {
+		return 0;
+	}
+	for (i = 0; i + n <= hlen; i++) {
+		if ((i == 0 || hay[i - 1] == ' ' || hay[i - 1] == '\t') &&
+		    gh_memcmp(hay + i, needle, n) == 0) {
 			return 1;
 		}
 	}
@@ -1310,6 +1354,7 @@ static int load_and_jump(void)
 	u8 *p;
 	u64 tc_phys = 0, tc_len = 0;
 	const u8 *rd_payload = 0;
+	u8 *rd_file = 0;
 	u64 rd_len = 0, rd_off = 0;
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	u64 mb_off = 0;
@@ -1482,7 +1527,7 @@ static int load_and_jump(void)
 		return -1;
 	}
 	top_off = (panic_off + GH_PANIC_SIZE + GH_PAGE - 1) & ~(GH_PAGE - 1);
-	rd_len = read_ramdisk(root, &rd_payload);
+	rd_len = read_ramdisk(root, &rd_payload, &rd_file);
 	if (rd_len) {
 		rd_off = top_off;
 		top_off = (rd_off + rd_len + GH_PAGE - 1) & ~(GH_PAGE - 1);
@@ -1682,6 +1727,8 @@ static int load_and_jump(void)
 	gh_xart_state_init(img + xa_off);
 	if (rd_len) {
 		gh_memcpy((u8 *)img + rd_off, rd_payload, rd_len);
+		BS->FreePool(rd_file);
+		rd_file = 0;
 		gh_loghex("ramdisk         : ", img + rd_off);
 		gh_loghex("ramdisk size    : ", rd_len);
 	}
@@ -1757,6 +1804,8 @@ static int load_and_jump(void)
 			dtsize = GH_DT_MAX;
 		}
 		gh_memcpy((void *)dt_phys, dtfile, dtsize);
+		BS->FreePool(dtfile);
+		dtfile = 0;
 		{
 			int tmpl = gh_adt_count_children((const u8 *)dt_phys,
 			    dtsize, "cpus");
@@ -1867,8 +1916,10 @@ static int load_and_jump(void)
 						gh_loghex("init argument   : ",
 						    (u64)init_arg);
 					}
+					BS->FreePool(afile);
 				}
 			}
+			BS->FreePool(file);
 		}
 	}
 

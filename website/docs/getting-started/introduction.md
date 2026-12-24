@@ -1,40 +1,36 @@
 # Introduction
 
 **HackintARM boots a real, unmodified macOS on non-Apple AArch64 hardware.**
-It is not a virtual machine product and it does not require Apple's
-Virtualization.framework or hypervisor. The macOS kernel runs as the guest of
-a small HackintARM platform stack that presents the machine macOS expects to
-find.
+It is not a VM app and it does not need Apple's Virtualization.framework or
+hypervisor. macOS runs as a guest of a small HackintARM platform stack that
+pretends to be the Apple machine macOS expects.
 
-The reference target is QEMU `virt`, where the complete desktop works today.
-The same Gatehouse, Trestle, Lantern, kexts and machine-description architecture
-is the base for physical AArch64 boards.
+QEMU `virt` is the reference target, and the complete desktop works there
+today. The same Gatehouse, Trestle, Lantern, kexts and machine-description
+design is the base for physical AArch64 boards.
 
 !!! warning "Project status: experimental"
 
-    - **Working now:** macOS 27.0 (26A428) and 27.3 (26C62) on QEMU `virt`,
-      through Setup Assistant, login, WindowServer, Dock, Finder and System
-      Settings.
-    - **Bring-up / hardware testing needed:** Raspberry Pi 5 has board
+    - **Working now:** macOS 27.0 (26A428) and 27.3 (26C62) on QEMU `virt` —
+      Setup Assistant, login, WindowServer, Dock, Finder and System Settings.
+    - **Bring-up / needs hardware testing:** Raspberry Pi 5 has board
       detection, runtime CPU topology/ADT rewriting, SD/NVMe and RP1 USB
       HID/mass-storage backends, a V3DV service build and a bare-metal image
-      install flow written and simulator-tested, but no physical boot has been
-      completed yet. `rk3588` is still a planned machine description.
+      install flow. All of that is simulator-tested, not yet booted on a real
+      Pi 5. `rk3588` is still a planned machine description.
     - **Not yet supported:** audio, WiFi, Ethernet, laptop PS/2/I2C input,
       iCloud/App Store activation and other SEP-gated services.
 
 ## What HackintARM is not
 
-- It is **not** a virtual machine application like UTM or Parallels. On the
-  QEMU reference target, QEMU emulates the CPU and board; Gatehouse and Trestle
-  are the firmware and EL2 platform that macOS boots on. On real hardware,
-  Gatehouse runs from UEFI and Trestle runs at EL2 directly on the SoC.
-- It is **not** a clone of OpenCore. The bootloader plays the role of iBoot for
-  the VMApple platform: it builds an Apple device tree (ADT), supplies the
-  trust cache and boot arguments, and patches the kernel collection in memory.
-- It does **not** modify Apple's files on disk. The kernel collection and disk
-  images stay pristine; fixups, kext injection and platform state are applied
-  in memory at boot.
+- **Not a VM application** like UTM or Parallels. On QEMU, QEMU emulates the
+  CPU and board, while Gatehouse and Trestle are the firmware and EL2 platform
+  macOS boots on. On real hardware they run directly on the SoC.
+- **Not an OpenCore clone.** The bootloader plays iBoot's role for VMApple: it
+  builds the Apple device tree (ADT), supplies the trust cache and boot
+  arguments, and patches the kernel collection in memory.
+- **Not a disk patcher.** Apple's files stay pristine on disk. Fixups, kext
+  injection and platform state happen in memory at boot.
 
 ## How it works
 
@@ -54,66 +50,62 @@ EDK2 / UEFI firmware
                       └─ reims-vgpu → Vulkan → display scanout
 ```
 
-### The components
+### The parts
 
-| Component | Location | Role |
+| Part | Where | Job |
 |---|---|---|
-| **Gatehouse** | `gatehouse/` | UEFI bootloader and EL2 loader. Builds the platform description, loads the kernel collection, patches it in memory and runs Trestle. |
-| **Trestle** | `trestle/` | Platform library running at EL2: virtual PCIe root complex, virtio transport and device models, NVRAM, RTC, xART/AES accelerator, GIC support, stage 2 and the service scheduler. |
-| **Lantern** | `lantern/` | Paravirtual GPU bridge. Implements the VMApple PVG contract using reims-vgpu and renders through a Vulkan backend. |
-| **lantern-service** | `service/` | A tiny Linux guest co-located beside XNU. It owns reims-vgpu and the display scanout (KMS) and time-shares a core with XNU. |
-| **Kexts** | `kexts/` | Freestanding macOS kernel extensions injected at boot: `HackintARMFixup`, `Stevedore` and `TrestleSEP`. |
+| **Gatehouse** | `gatehouse/` | UEFI bootloader and EL2 loader. Builds the platform description, loads the kernel collection, patches it in memory and starts Trestle. |
+| **Trestle** | `trestle/` | EL2 platform: virtual PCIe, virtio transport/devices, NVRAM, RTC, xART/AES accelerator, GIC support, stage 2 and the service scheduler. |
+| **Lantern** | `lantern/` | Paravirtual GPU bridge. Implements the VMApple PVG contract with reims-vgpu and renders through Vulkan. |
+| **lantern-service** | `service/` | Tiny Linux guest co-located with XNU. It owns reims-vgpu and KMS scanout, and time-shares a core with XNU. |
+| **Kexts** | `kexts/` | Small injected macOS drivers: `HackintARMFixup`, `Stevedore` and `TrestleSEP`. |
 | **Machines** | `machines/` | Data-driven board descriptions: GIC, CPU clusters, memory windows, PCIe layout and identity. |
-| **buildnrun** | `buildnrun`, `bnr/` | The build-and-run wizard that takes a machine from a clean checkout to a booting macOS desktop. |
+| **buildnrun** | `buildnrun`, `bnr/` | The build-and-run wizard that takes a checkout to a booting macOS desktop. |
 
 ## What is different from an x86 Hackintosh?
 
-An x86 Hackintosh boots macOS on PC hardware using OpenCore and a collection
-of kexts that emulate Apple's SMC and platform devices. Apple Silicon uses a
-different firmware model: no PC BIOS, no ACPI for macOS, a device tree (ADT)
-and a kernel collection that expects Apple's virtual platform (VMApple).
+An x86 Hackintosh boots macOS on PC hardware with OpenCore and kexts that
+fake Apple's SMC and platform devices. Apple Silicon is different: no PC BIOS,
+no ACPI for macOS, a device tree (ADT), and a kernel collection built for
+Apple's virtual VMApple platform.
 
-HackintARM therefore provides:
+So HackintARM supplies:
 
-- **Gatehouse**, playing the part of iBoot's platform setup for VMApple;
-- **Trestle**, providing the Apple virtual platform devices and virtual PCIe
-  layout;
+- **Gatehouse**, doing iBoot's platform setup for VMApple;
+- **Trestle**, providing the Apple virtual devices and PCIe layout;
 - **Lantern + lantern-service**, providing the paravirtual GPU and display;
-- **injected kexts** for the few macOS-side fixups that cannot live in the
+- **injected kexts** for the few macOS-side bits that cannot live in the
   platform layer.
 
-The configuration file, `\gatehouse\config.txt`, is the user-facing equivalent
-of a bootloader configuration plist. It is much smaller because the hardware
-description lives in per-machine data files instead of a generic configuration
-tree.
+The config file is just `\gatehouse\config.txt`. It is tiny compared with an
+OpenCore setup because the hardware lives in per-machine data files instead of
+a giant config tree.
 
 ## Current support at a glance
 
 | | QEMU `virt` | Physical boards |
 |---|---|---|
-| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-partial">Pi 5 bring-up code, untested on hardware</span> |
+| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-partial">Pi 5 bring-up, untested on hardware</span> |
 | Setup Assistant and login | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
 | WindowServer / Metal / display | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
-| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 5 RP1 USB HID backend (no hubs), simulator-tested</span> |
+| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 5 RP1 USB HID (no hubs), simulator-tested</span> |
 | Storage | <span class="status-ok">virtio-blk</span> | <span class="status-partial">Pi 5 SD/NVMe/USB mass storage (BOT, no UAS/hubs), simulator-tested</span> |
 | Audio / WiFi / Ethernet | <span class="status-no">Not supported</span> | <span class="status-no">Not supported</span> |
-| Build and run via buildnrun | <span class="status-ok">Supported</span> | <span class="status-partial">Pi 5 image build/install flow; untested on hardware</span> |
+| buildnrun flow | <span class="status-ok">Supported</span> | <span class="status-partial">Pi 5 image build/install flow; untested on hardware</span> |
 
-See [What Works](../reference/what-works.md) for the complete status matrix and
-[Supported Devices](supported-devices.md) for the device-by-device list.
+See [What Works](../reference/what-works.md) for the full matrix and
+[Supported Devices](supported-devices.md) for the device list.
 
-## Where to go next
+## Where next?
 
-1. [Hardware Requirements](hardware-requirements.md) — what the host and a
-   future board need.
-2. [Installation Guide](../installation/installation-guide.md) — build and boot
-   with `buildnrun`.
+1. [Hardware Requirements](hardware-requirements.md) — what you need to build and run.
+2. [Installation Guide](../installation/installation-guide.md) — build and boot with `buildnrun`.
 3. [config.txt Reference](../configuration/config-reference.md) — tune the boot.
-4. [Troubleshooting](../reference/troubleshooting.md) — solve common problems.
+4. [Troubleshooting](../reference/troubleshooting.md) — fix common problems.
 
-## Legal
+## Legal bit
 
 HackintARM is licensed under **GPL-2.0-or-later**. It is not affiliated with,
 endorsed by, or supported by Apple Inc. macOS and Apple Silicon are trademarks
-of Apple. You must supply your own copy of macOS and should only use HackintARM
-on hardware you own, in line with Apple's license and the law.
+of Apple. Supply your own copy of macOS and only use HackintARM on hardware
+you own.

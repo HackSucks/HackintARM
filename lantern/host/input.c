@@ -52,13 +52,13 @@ static void qmp_drain(void)
 	}
 }
 
-static void qmp_send(const char *json)
+static int qmp_send(const char *json)
 {
 	size_t len = strlen(json);
 	size_t off = 0;
 
 	if (qmp_fd < 0) {
-		return;
+		return -1;
 	}
 	while (off < len) {
 		ssize_t n = send(qmp_fd, json + off, len - off,
@@ -70,16 +70,20 @@ static void qmp_send(const char *json)
 			}
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
 				/* Window can't block; drop this event. */
-				return;
+				return -1;
 			}
 			close(qmp_fd);
 			qmp_fd = -1;
 			qmp_ready = 0;
-			return;
+			return -1;
+		}
+		if (n == 0) {
+			return -1;
 		}
 		off += (size_t)n;
 	}
 	qmp_drain();
+	return 0;
 }
 
 static int qmp_open(void)
@@ -87,35 +91,52 @@ static int qmp_open(void)
 	struct sockaddr_un addr;
 	int fd;
 
-	if (qmp_fd >= 0) {
+	if (qmp_fd >= 0 && qmp_ready) {
 		return 0;
 	}
-	if (!qmp_path[0]) {
-		return -1;
-	}
-	fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0) {
-		return -1;
-	}
-	{
-		size_t n = strlen(qmp_path);
+	if (qmp_fd < 0) {
+		if (!qmp_path[0]) {
+			return -1;
+		}
+		fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		{
+			size_t n = strlen(qmp_path);
 
-		if (n == 0 || n >= sizeof(addr.sun_path)) {
+			if (n == 0 || n >= sizeof(addr.sun_path)) {
+				close(fd);
+				return -1;
+			}
+			memset(&addr, 0, sizeof(addr));
+			addr.sun_family = AF_UNIX;
+			memcpy(addr.sun_path, qmp_path, n + 1);
+		}
+		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 			close(fd);
 			return -1;
 		}
-		memset(&addr, 0, sizeof(addr));
-		addr.sun_family = AF_UNIX;
-		memcpy(addr.sun_path, qmp_path, n + 1);
+		if (fcntl(fd, F_GETFL, 0) < 0 ||
+		    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) < 0) {
+			close(fd);
+			return -1;
+		}
+		qmp_fd = fd;
+		qmp_ready = 0;
 	}
-	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		close(fd);
-		return -1;
-	}
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-	qmp_fd = fd;
 	if (!qmp_ready) {
-		qmp_send("{\"execute\":\"qmp_capabilities\"}\n");
+		/* QMP requires qmp_capabilities before any command.  Do not mark the
+		 * connection ready unless that command actually went out; a partial
+		 * or dropped handshake would reject every later input event. */
+		if (qmp_send("{\"execute\":\"qmp_capabilities\"}\n") != 0) {
+			if (qmp_fd >= 0) {
+				close(qmp_fd);
+				qmp_fd = -1;
+			}
+			qmp_ready = 0;
+			return -1;
+		}
 		qmp_ready = 1;
 	}
 	return 0;

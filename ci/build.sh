@@ -28,6 +28,9 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 step "python parses"
 python3 -m compileall -q ci gatehouse/dt machines tools
 
+step "python tool tests"
+python3 -m unittest discover -s tools/tests -q
+
 step "shell parses"
 while IFS= read -r f; do
 	bash -n "$f"
@@ -74,6 +77,12 @@ python3 machines/gen_gh.py --machine "$MACHINE" --check \
 
 step "Host shadow page-table core test"
 make -C gatehouse test-shadow
+
+step "Host core parser tests (config, FDT, Mach-O, ADT, boot_args)"
+make -C gatehouse test-core
+
+step "Service display geometry and scaling tests"
+make -C service test-scale
 
 step "Lantern's reims-vgpu fork (aarch64-musl, what the service links)"
 # The cross-build needs the musl sysroot the service also uses; fetch-deps.sh

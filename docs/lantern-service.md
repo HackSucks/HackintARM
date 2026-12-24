@@ -76,6 +76,40 @@ The service itself has a development shelf that needs no real hardware:
 musl `/init` owns KMS scanout through virtio-gpu, with no Lantern host
 and no Apple guest. See `service/README.md`.
 
+
+## Display path and software rendering
+
+The service's `/init` owns the KMS scanout and the reims-vgpu display sink.
+The display is offered the connector's chosen mode (`lantern_mode=WxH` wins
+when present, otherwise the panel's preferred mode).  A guest that picks a
+different mode is still supported: the `mode_change` callback retargets the
+reims frame target to the guest's new size, and `service/scale.c` fits or
+stretches it into the KMS scanout.
+
+- `lantern_scale=fit` (default) preserves aspect ratio and centres the image
+  with letterbox/pillarbox bars.
+- `lantern_scale=stretch` fills the whole scanout.
+- `lantern_bg=RRGGBB` sets the bar colour (default black).
+
+The same scaler handles the pre-present firmware framebuffer, which can be a
+different resolution from the scanout.  Frames are copied under a KMS lock
+shared with the boot-mirror thread, so the mirror cannot overwrite the first
+real guest frame.  The physical display size reported to the guest preserves
+the panel's diagonal but matches the chosen mode's aspect, which keeps macOS's
+pixel density and desktop scaling correct.
+
+For software rendering (lavapipe on the QEMU shelf), the service asks reims
+for exact pipeline waits (`REIMS_VGPU_EXACT=pipeline_waits`) so a frame is not
+presented with draws missing while a shader pipeline is still compiling.
+`service_exact=...` on the service command line overrides that setting (for
+example `all` for exact host-page texture shadows and batch ordering) when
+diagnosing driver differences.  `service_counters=1` runs the counter reporter
+in a background thread, so counters can be collected during a live GPU boot
+rather than replacing the consumer.
+
+The standalone `lantern/host` transport (`HOST=1`) is legacy; the supported
+path is this co-located service.
+
 ## Two memory pools
 
 | Pool | Budget | Contains |

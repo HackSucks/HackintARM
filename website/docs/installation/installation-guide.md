@@ -1,487 +1,360 @@
 # Installation Guide
 
-This is the complete walkthrough for building and booting HackintARM with
-`buildnrun`. It takes a clean checkout on a Linux host and ends at the macOS
-desktop inside QEMU.
+Here's the short version: run `./buildnrun`, accept the defaults, wait, and
+you'll end up on the macOS desktop inside QEMU. This page fills in the
+details, explains what the wizard is doing, and points out the slow parts.
 
-!!! info "What you are building"
-
-    `buildnrun` is the project's build-and-run wizard. On the QEMU reference
-    target it performs **all** of these steps:
+!!! info "What buildnrun does for you"
 
     1. prepares Python decoders, cctools ld64, the Linux service kernel, musl,
        lavapipe and reims-vgpu;
-    2. fetches the required members from Apple's VirtualMac2,1 restore image
+    2. fetches only the needed bits of Apple's VirtualMac2,1 restore image
        (IPSW), decrypts them and extracts the system pieces;
-    3. assembles a bootable APFS disk image, rebuilds Gatehouse/Trestle for the
-       selected machine, builds the injected kexts against the fetched kernel
-       collection and creates the UEFI ESP;
-    4. optionally writes the image to a file or physical disk;
-    5. boots the result in QEMU with the co-located `lantern-service`.
+    3. builds the macOS disk image, Gatehouse/Trestle for your selected
+       machine, the injected kexts and the UEFI ESP;
+    4. optionally writes an image to a file or disk;
+    5. boots it in QEMU with the co-located `lantern-service`.
 
-    There are no manual steps missing between "clean checkout" and "macOS
-    desktop" — the wizard is designed to be the full pipeline.
+    Nothing is missing between "clean checkout" and "macOS desktop".
 
-Before starting, read [Hardware Requirements](../getting-started/hardware-requirements.md)
-and make sure your host has the full toolchain.
+Before you start, skim [Hardware Requirements](../getting-started/hardware-requirements.md)
+and make sure your host has the toolchain.
 
 ## Before you begin
 
-Checklist:
+Quick checklist:
 
-- [ ] Linux host (x86-64), 8 GiB RAM or more (16 GiB recommended)
-- [ ] At least **60–80 GiB of free disk** (100 GiB comfortable)
-- [ ] A working internet connection for the first build
-- [ ] QEMU `qemu-system-aarch64`, EDK2 AAVMF firmware, Go, Rust with the musl
-      target, clang/lld/llvm, cmake, libuuid and libbsd development files,
-      rsync, the `aarch64-linux-gnu-` cross toolchain, mtools, dosfstools and
-      Python 3 with venv (`deps` builds cctools ld64 from source; no system
-      cctools-port is required)
-- [ ] No Apple binaries are included in the repo; the wizard fetches an IPSW
-      from Apple for you
+- [ ] x86-64 Linux host, 8 GiB RAM minimum (16 GiB is nicer)
+- [ ] 60–80 GiB free disk (100 GiB comfortable)
+- [ ] Internet for the first build
+- [ ] QEMU, EDK2 AAVMF, Go, Rust + musl target, clang/lld/llvm, cmake,
+      libuuid/libbsd dev files, rsync, the `aarch64-linux-gnu-` cross toolchain,
+      mtools, dosfstools, Python 3 + venv
+- [ ] Your own IPSW — the repo ships no Apple software
 
-!!! warning "Disk space matters"
+!!! warning "Disk space is the usual surprise"
 
-    The decrypted macOS root volume alone is about **13.4 GiB**. The other
-    restored images, the 40 GiB combined disk container and build caches add
-    substantially more. A full first run can easily occupy 40–60 GiB before
-    you copy the finished image elsewhere.
+    The decrypted root alone is about **13.4 GiB**, the default combined disk
+    is 40 GiB, and the caches add more. A full first run can easily take
+    40–60 GiB before you copy anything elsewhere.
 
 !!! tip "First build is the slow one"
 
-    Service kernel, Rust and image assembly are cached or incremental. Re-runs
-    after a source change only rebuild what changed, and the IPSW fetch is
-    resumable.
+    Kernel, Rust, cctools and image assembly are cached or incremental. A
+    re-run after a source change only rebuilds what changed, and the IPSW fetch
+    resumes where it left off.
 
 ---
 
 ## Step 0 — Clone and check the host
 
-Clone the repository and enter it:
-
 ```bash
 git clone https://github.com/HackSucks/HackintARM.git
 cd HackintARM
-```
-
-Check that all required commands are present:
-
-```bash
 ./buildnrun check
 ```
 
-If anything is missing, the check prints the requirement and a hint. Install
-the packages listed in [Hardware Requirements](../getting-started/hardware-requirements.md#debian-ubuntu-setup)
-and make sure Rust has the `aarch64-unknown-linux-musl` target:
+If something is missing, `check` tells you what to install. On Debian/Ubuntu,
+the full list is in
+[Hardware Requirements](../getting-started/hardware-requirements.md#debian-ubuntu-setup).
+Make sure Rust has the musl target:
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
 ```
 
-The `deps` stage builds cctools-port's `aarch64-apple-darwin-ld` and its
-libdispatch dependency from source into `build/cctools`, linking the host's
-libuuid and libbsd. You do not need to install cctools-port separately; to use
-a linker of your own, set `LD=` for the build step.
+`deps` builds cctools-port's `aarch64-apple-darwin-ld` from source into
+`build/cctools`; you don't need a system cctools-port. If you already have a
+linker you like, set `LD=`.
 
-!!! note "Python modules are installed for you"
+!!! note "Python modules? Handled."
 
-    The IPSW tools need Python's `cryptography` and `lzfse` modules. If your
-    system Python does not have them, the first `buildnrun` stage creates
-    `build/bnr/venv` and installs them there. You do not need to prepare a
-    virtual environment manually.
+    The IPSW tools need `cryptography` and `lzfse`. If your system Python lacks
+    them, the wizard creates `build/bnr/venv` and installs them there.
 
 ---
 
 ## Step 1 — Start the wizard
 
-The normal way to use HackintARM is the interactive wizard:
-
 ```bash
 ./buildnrun
 ```
 
-You can also use the line-based fallback if you do not want the full-screen
-TUI:
+Not a fan of the full-screen UI? Use plain mode:
 
 ```bash
 ./buildnrun --plain
 ```
 
-The wizard shows five plugins, in order:
+The wizard has five stages:
 
-| Plugin | Title | What it does |
-|---|---|---|
-| `deps` | **1. Build service and tools** | Python helpers, cctools ld64, Linux service, lavapipe, reims-vgpu |
-| `prepare` | **2. Fetch IPSW** | Resolve, fetch, decrypt and extract macOS |
-| `build` | **3. Build image** | Assemble the APFS disk, kexts, Gatehouse and ESP |
-| `flash` | **4. Write to disk** | Copy the image to a file or physical device |
-| `run` | **5. Run** | Boot in QEMU or hand off for bare metal |
+| Stage | What it does |
+|---|---|
+| `deps` | Python helpers, cctools ld64, Linux service, lavapipe, reims-vgpu |
+| `prepare` | Resolve, fetch, decrypt and extract macOS |
+| `build` | Assemble the APFS disk, kexts, Gatehouse and ESP |
+| `flash` | Copy the image to a file or physical device |
+| `run` | Boot in QEMU or hand off for bare metal |
 
-For a first install you can simply accept the defaults: `build` depends on
-`prepare`, which depends on `deps`. Selecting **Build** runs the first three
-stages; selecting **Run** runs all of them and launches QEMU.
+For a first install, defaults are fine: `build` pulls in `prepare`, which
+pulls in `deps`. Selecting **Run** runs everything and launches QEMU.
 
-Useful wizard commands:
+Handy commands:
 
 ```bash
-./buildnrun list              # show plugins and their options
-./buildnrun doc build         # read a plugin's built-in documentation
-./buildnrun -n                # dry-run: show the plan without running it
-./buildnrun history           # show previous step timings
+./buildnrun list              # plugins and options
+./buildnrun doc build         # plugin's own docs
+./buildnrun -n run run        # dry-run the full run plan
+./buildnrun history           # past step timings
 ```
 
-You can pre-answer an option on the command line:
+Pre-answer options on the command line:
 
 ```bash
 ./buildnrun -s prepare.build=26C62 -s run.cpus=4
 ```
 
-!!! tip "Prefer 4 vCPUs under TCG"
+!!! tip "4 vCPUs is often faster under TCG"
 
-    The wizard defaults to 6 vCPUs. Under software emulation (TCG), **4** is
-    often faster for Setup Assistant and the first login. You can change it in
-    the **Run** options or pass `-s run.cpus=4`. The maximum is 8.
+    The wizard defaults to 6 vCPUs. Under software emulation, **4** is often
+    snappier for Setup Assistant and the first login. Pass `-s run.cpus=4`.
 
 ---
 
 ## Step 2 — Build service and tools (`deps`)
 
-The first stage prepares everything that lives *outside* the macOS image:
+This stage builds everything outside the macOS image:
 
-```text
-1. Build service and tools
-  ✓ Python IPSW modules
-  ✓ cctools ld64 (aarch64 Mach-O linker)
-  ✓ Linux and musl build inputs
-  ✓ Vulkan software ICD
-  ✓ reims-vgpu (aarch64-musl)
-  ✓ Service kernel
-  ✓ Service initramfs
-```
+| Step | Result |
+|---|---|
+| **Python IPSW modules** | `build/bnr/venv/` if needed |
+| **cctools ld64** | `build/cctools/bin/aarch64-apple-darwin-ld` |
+| **Linux and musl** | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
+| **Vulkan software ICD** | `build/service/lavapipe-root/` (QEMU only) |
+| **reims-vgpu** | `build/service/reims-aarch64/` |
+| **Service kernel** | `build/service/kernel/qemu-virt/Image` |
+| **Service initramfs** | `build/service/out/qemu-virt/initramfs.cpio.gz` |
 
-### What each step does
+It downloads a few hundred MiB and builds Rust, cctools and a tiny Linux
+kernel. Everything is incremental and resumable.
 
-| Step | What happens | Outputs |
-|---|---|---|
-| **Python IPSW modules** | Checks `cryptography` and `lzfse`; creates `build/bnr/venv` and installs them if needed | `build/bnr/venv/` |
-| **cctools ld64** | Builds cctools-port's `aarch64-apple-darwin-ld` (and its bundled libdispatch) from source using host libuuid/libbsd; incremental and cached by source revision | `build/cctools/bin/aarch64-apple-darwin-ld` |
-| **Linux and musl build inputs** | Downloads Linux 6.18.67 and musl 1.2.5 and builds an aarch64 musl sysroot (the Linux header install uses `rsync`) | `build/service/linux-6.18.67/`, `build/service/musl-aarch64/` |
-| **Vulkan software ICD** | Downloads Alpine's aarch64 `mesa-vulkan-swrast` and `vulkan-loader` closure | `build/service/lavapipe-root/` |
-| **reims-vgpu** | Cross-builds Lantern's vendored reims-vgpu fork for aarch64 musl | `build/service/reims-aarch64/lib/libreims_vgpu_c.a`, `build/service/reims-aarch64/include/reims_vgpu.h` |
-| **Service kernel** | Builds the tiny Linux `Image` from `tinyconfig` + `machines/qemu-virt/kernel.fragment` | `build/service/kernel/qemu-virt/Image` |
-| **Service initramfs** | Compiles the service `/init`, packs lavapipe + musl loader and creates the initramfs | `build/service/out/qemu-virt/initramfs.cpio.gz`, `service.img` |
+!!! note "lavapipe is just for QEMU"
 
-This stage downloads roughly a few hundred MiB and builds a Rust library, the
-cctools linker and a small Linux kernel. It is incremental and resumable:
-re-running it after a source change or interruption skips completed work.
-
-!!! note "lavapipe is QEMU-only"
-
-    QEMU `virt` has no real GPU. The service uses Mesa's lavapipe (software
-    Vulkan) inside the guest to render frames. Board targets build their single
-    real driver from `machines/<target>/mesa.json` with `service/build-mesa.sh`
-    (Pi 5 selects V3DV); see the [Pi 5 installation page](raspberry-pi-5.md).
+    QEMU `virt` has no real GPU, so the service renders with Mesa's lavapipe
+    inside the guest. Physical boards build their own Vulkan driver from
+    `machines/<target>/mesa.json` with `service/build-mesa.sh` (Pi 5 uses
+    V3DV). See [Raspberry Pi 5](raspberry-pi-5.md).
 
 ---
 
 ## Step 3 — Fetch the IPSW (`prepare`)
 
-The second stage resolves a `VirtualMac2,1` (`vma2macosap`) restore image and
-fetches only the members the image needs.
-
-### Options
+`prepare` resolves a `VirtualMac2,1` (`vma2macosap`) restore image, reads its
+`BuildManifest.plist`, and range-fetches only the needed members instead of
+the whole ~25 GiB IPSW.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `source` | `auto` | `auto` = newest VirtualMac2,1 firmware from ipsw.me; `url` = custom IPSW URL; `local` = existing IPSW file on disk |
-| `build` | *(empty)* | Exact build id to target when `source=auto`, e.g. `26C62`. Leave empty for newest. |
-| `url` | *(empty)* | IPSW URL when `source=url` |
-| `ipsw` | *(empty)* | Path to an existing IPSW file when `source=local` |
+| `source` | `auto` | `auto` = newest VirtualMac2,1 on ipsw.me; `url` = custom URL; `local` = existing IPSW |
+| `build` | *(empty)* | Pin an exact build id (e.g. `26C62`) when `source=auto` |
+| `url` | *(empty)* | IPSW URL for `source=url` |
+| `ipsw` | *(empty)* | Local IPSW path for `source=local` |
 
-### Recommended: pin a known-good build
-
-Both **macOS 27.0 (26A428)** and **macOS 27.3 (26C62)** are tested. If you want
-to reproduce the exact current reference image, pin macOS 27.3:
+Both **macOS 27.0 (26A428)** and **27.3 (26C62)** are tested. To pin the
+newest known-good one:
 
 ```bash
 ./buildnrun -s prepare.build=26C62
 ```
 
-Pinning is optional. The loader locates kernel fixups by symbol and instruction
-shape, and the kernel patch by encoding, so a new VMApple release can be tried
-without editing addresses. See [Releases & Versions](../reference/releases.md).
+Newer VMApple releases can be tried without editing addresses — fixups are
+found by symbols and instruction shape. See
+[Releases & Versions](../reference/releases.md).
 
-### What it fetches and produces
+Outputs land in `build/bnr/ipsw/`:
 
-The prepare step downloads `BuildManifest.plist`, selects the `vma2macosap`
-identity and range-fetches only the needed members (it does not download the
-whole ~25 GiB IPSW archive). It then decrypts the AEA root and SystemOS images
-and extracts the system pieces.
-
-Everything lands in `build/bnr/ipsw/`:
-
-| Output | Purpose |
+| File | What it is |
 |---|---|
-| `root.dmg` | Decrypted raw APFS root volume (~13.4 GiB) |
-| `systemos.dmg` | Decrypted `Cryptex1,SystemOS` image |
-| `appos.dmg` | Plain `Cryptex1,AppOS` image |
-| `dyld/` | Decompressed dyld shared cache extracted from SystemOS |
-| `lss.dylib` | `libLaunchServicesSupport.dylib` transplanted from SystemOS |
-| `trustcache.done` | Static trust cache merged with cryptex and `lss.dylib` entries |
-| `isc.img` | Generated iSC container (required by macOS 27) |
-| `kernel.kc` | Decompressed kernel collection (used by Gatehouse and kext builds) |
+| `root.dmg` | Decrypted raw APFS root (~13.4 GiB) |
+| `systemos.dmg` | Decrypted SystemOS cryptex |
+| `appos.dmg` | Plain AppOS cryptex |
+| `dyld/` | Decompressed dyld shared cache |
+| `lss.dylib` | Transplanted `libLaunchServicesSupport.dylib` |
+| `trustcache.done` | Static trust cache merged with cryptex and dylib entries |
+| `isc.img` | Generated iSC container (macOS 27 wants it) |
+| `kernel.kc` | Decompressed kernel collection |
 
-The kernel collection, trust cache and AEA images are resumable: if the
-download or decryption is interrupted, re-running the wizard continues from
-completed work.
+!!! warning "Don't delete `build/bnr/ipsw` between runs"
 
-!!! warning "Do not delete `build/bnr/ipsw` between runs"
-
-    The IPSW pieces are the expensive part of the build. Keeping them lets you
-    rebuild the disk or test changes in minutes instead of re-downloading
-    gigabytes.
-
-!!! question "What if the newest firmware has changed?"
-
-    Choose `source=local` and point at a previously downloaded IPSW, or pin a
-    build with `prepare.build=26C62`. You can list available releases with:
-
-    ```bash
-    python3 tools/bnr/ipsw_resolve.py --device VirtualMac2,1 --list
-    ```
+    That directory is the expensive part. Keeping it turns rebuilds from
+    "download half the internet" into "wait a few minutes".
 
 ---
 
 ## Step 4 — Build the image and ESP (`build`)
 
-The third stage assembles the macOS disk and the UEFI boot partition.
-
-### Options
-
 | Option | Default | Meaning |
 |---|---|---|
-| `machine` | `qemu-virt` | Machine description to build for. `qemu-virt` is the bootable target; `pi5` has bring-up backends, runtime CPU/ADT rewriting and a V3DV service build with a separate [Pi 5 image/install flow](raspberry-pi-5.md) (still untested on hardware); `rk3588` is planned. |
-| `out` | `build/bnr/combined.img` | Where to write the combined APFS disk image |
+| `machine` | `qemu-virt` | Target machine. `pi5` is the untested bring-up target; `rk3588` is planned. |
+| `out` | `build/bnr/combined.img` | Combined APFS disk output |
 | `size` | `40 GiB` | APFS container size: `40` or `48` GiB |
-| `data_src` | *(empty)* | Existing HackintARM image whose Data volume (account, home, first-login state) should be carried over |
-| `quiet_oobe` | `yes` | Inject the TCG OOBE/load-reduction helpers into the Data volume (recommended under emulation) |
+| `data_src` | *(empty)* | Existing image whose Data volume (account, home, first-login state) to preserve |
+| `quiet_oobe` | `yes` | Inject the TCG OOBE/load-reduction helpers |
 
-### What the build stage does
+What this stage actually does:
 
-1. **Builds `mkcombined`** and writes `combined.img`, a GPT disk containing:
-   - the System volume rebuilt from the decrypted OS root;
-   - the SystemOS cryptex overlay and AppOS graft at
-     `Preboot:Cryptexes/App` (where the macOS 27 Dock and Safari agents expect
-     it);
-   - the decompressed dyld shared cache and transplanted
-     `libLaunchServicesSupport.dylib`;
-   - correctly marked APFS firmlinks on both ends;
-   - a Data volume (installer template, or the preserved `data_src` Data
-     volume) and a Preboot volume;
-   - the iSC container partition.
-2. **Rebuilds Gatehouse and Trestle** for the selected machine (`MACHINE=...`)
-   and generates `gatehouse.adt` for that machine.
-3. **Builds the injected kexts** against the fetched `kernel.kc`:
-   - `HackintARMFixup.kext`
-   - `Stevedore.kext`
-   - `TrestleSEP.kext`
+1. Builds `mkcombined` and writes the GPT disk: System volume, SystemOS
+   overlay, AppOS cryptex graft, dyld cache, `libLaunchServicesSupport`,
+   Data and Preboot volumes, and the iSC partition.
+2. Rebuilds Gatehouse and Trestle for the selected machine and generates the
+   ADT.
+3. Rebuilds the kexts against the fetched `kernel.kc`.
+4. Stages a patched copy of the kernel collection for QEMU (the pristine copy
+   in `build/bnr/ipsw/` stays untouched).
+5. Creates the 512 MiB FAT32 ESP at `build/esp.img` with Gatehouse, the
+   kernel, ADT, `config.txt`, trust cache and kexts.
 
-   These sample kernel symbols from the exact collection you are booting, so
-   they are not tied to an old macOS build.
-4. **Applies the QEMU binary patch** to a staged copy of the kernel collection
-   (the copy on the ESP is patched; `build/bnr/ipsw/kernel.kc` stays pristine).
-5. **Creates the 512 MiB FAT32 ESP** at `build/esp.img` containing:
-   - `\EFI\BOOT\BOOTAA64.EFI` (Gatehouse, UEFI boot entry);
-   - `\gatehouse\BOOTAA64.EFI`
-   - `\gatehouse\kernel` (staged/patched kernel collection);
-   - `\gatehouse\gatehouse.adt` (device tree for the selected machine);
-   - `\gatehouse\config.txt` (boot configuration);
-   - `\gatehouse\trustcache` (merged static trust cache);
-   - every rebuilt `*.kext`.
+At the end you have:
 
-The service kernel, initramfs and generated service device tree are copied onto
-the ESP at boot time by `boot_lantern.sh`.
+- `build/bnr/combined.img` — the macOS disk
+- `build/esp.img` — the boot partition
 
-!!! note "The same build produces both images"
+The service kernel, initramfs and generated service DTB are copied onto the
+ESP at boot by `boot_lantern.sh` (boards stage them during the build).
 
-    At the end of this stage you have two files:
+### Keeping your account
 
-    - `build/bnr/combined.img` — the macOS disk (the "hard drive")
-    - `build/esp.img` — the boot partition with Gatehouse, kernel and kexts
-
-### Preserving an existing installation
-
-To rebuild the disk while keeping your account, home directory and first-login
-state, point `data_src` at the previous image:
+Point `data_src` at your previous image:
 
 ```bash
 ./buildnrun -s build.data_src=build/bnr/combined.img
 ```
 
-The previous image is read as the Data-volume source; the new image is written
-to the output path (use a different `out` if you want a safety copy).
+The old Data volume is carried over. Use a different `out` if you want a
+safety copy.
 
 ---
 
 ## Step 5 — Optional: write to disk (`flash`)
 
-If you want a standalone copy of `combined.img`, or you are preparing media for
-a future board port:
+Skip this for QEMU. It's for making a standalone copy or preparing media.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `image` | `build/bnr/combined.img` | Source image |
-| `dest` | `file` | `file` = sparse copy; `blockdev` = write to a physical block device |
-| `path` | `build/bnr/combined.copy.img` | Destination path (block devices must be under `/dev/`) |
-| `confirm` | `no` | Must be enabled (`yes`) before anything is written |
+| `which` | `disk` | Write `combined.img` or the ESP image |
+| `image` | `build/bnr/combined.img` | Source image (follows the last build output by default) |
+| `esp_image` | `build/esp.img` | ESP source image |
+| `dest` | `file` | `file` = sparse copy; `blockdev` = raw write to a physical device |
+| `path` | `build/bnr/combined.copy.img` | Destination (`esp.copy.img` for the ESP unless you override it) |
+| `confirm` | `no` | Must be `yes` before writing |
 
-!!! danger "Physical block-device writes are irreversible"
+!!! danger "Block-device writes can't be undone"
 
-    The `blockdev` path runs `dd` with `fsync`. Check the device path twice.
-    This step is not needed to boot in QEMU; you can skip it for the reference
-    install.
+    The `blockdev` path checks the device size and runs `dd` with `fsync`, but
+    it will happily overwrite whatever is there. Double-check the path.
 
 ---
 
 ## Step 6 — Boot in QEMU (`run`)
 
-Select **Run** in the wizard, or launch the `run` plugin directly. The default
-options produce the full working reference target.
-
-### Options
+The `run` stage defaults are tuned for the reference target.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `target` | `qemu` | `qemu` = boot under QEMU/Lantern; `bare` = Pi 5 image check/install hand-off |
-| `machine` | `qemu-virt` | Machine used for the boot (QEMU VMApple target, or `pi5` for the bare-metal install flow) |
-| `image` | `build/bnr/combined.img` | Root disk image to attach |
+| `target` | `qemu` | `qemu` or `bare` (Pi 5 install hand-off) |
+| `machine` | `auto` | Follows the last Build machine, or pick `qemu-virt`/`pi5`/`rk3588` |
+| `image` | last build output | Root disk image to attach |
 | `cpus` | `6` | vCPUs, 1–8 |
 | `mem` | `6G` | Guest RAM: `4G`, `6G` or `8G` |
-| `mode` | `1280x720` | virtio-gpu/service display mode (`WxH`) |
-| `display` | `sdl` | `sdl` window or `none` for a headless boot |
-| `qemu_extra` | *(empty)* | Extra word-split QEMU arguments (e.g. HDA audio for the startup chime) |
-| `disk` / `esp` | *(empty)* | For `target=bare`, optional block devices for `combined.img` and `esp.img` |
-| `confirm` | `no` | Must be `yes` before the bare-metal step writes a block device |
+| `mode` | `1280x720` | virtio-gpu / service scanout mode |
+| `display` | `sdl` | SDL window or `none` for headless |
+| `qemu_extra` | *(empty)* | Extra word-split QEMU args (e.g. HDA audio for the startup chime) |
+| `disk` / `esp` | *(empty)* | Bare-metal only: devices for `combined.img` and `esp.img` |
+| `confirm` | `no` | Must be `yes` before writing bare-metal devices |
 
-### What the run step launches
+The QEMU launch uses `virt` with `virtualization=on`, GICv3, a 1280×720
+virtio-gpu display, xHCI USB input, the root/ESP disks, a NIC and the xART
+disk, with `lantern-service` running beside XNU under the overcommit scheduler
+(`SVC=1`, `OCC=1`, `HOST=0`). The standalone `lantern-host` path (`HOST=1`)
+is legacy and no longer needed.
 
-`boot_lantern.sh` starts QEMU with the configuration for the selected machine
-(of which these are the highlights):
+Logs live in `build/run/`:
 
-- QEMU `virt` with `virtualization=on` and GICv3;
-- QEMU `-cpu max,sve=off,sme=off,pauth-impdef=on`;
-- a 1280×720 `virtio-gpu` display on the virtio-mmio bus;
-- QEMU xHCI with `usb-tablet` and `usb-kbd` for USB HID input;
-- the ESP disk, the root disk, a virtio-net NIC and the xART seed disk;
-- the co-located `lantern-service` guest under the overcommit scheduler
-  (`SVC=1`, `OCC=1`, `HOST=0`).
-
-It also rebuilds the machine's ADT from your `config.txt` identity settings and
-places the service kernel, initramfs and device tree on the ESP for this boot.
-
-Logs are written to `build/run/`:
-
-| File | Contents |
+| File | What's inside |
 |---|---|
-| `serial-latest.log` | XNU + service serial log (the main diagnostic log) |
-| `qemu-latest.log` | QEMU stderr/stdout |
-| `lantern-latest.log` | Lantern host log (empty when the service owns the mailbox) |
-
-Each run gets a timestamped tag, and the `*-latest.log` symlinks point at the
-most recent ones.
+| `serial-latest.log` | XNU + service serial log (your main log) |
+| `qemu-latest.log` | QEMU output/errors |
+| `lantern-latest.log` | Legacy host log (empty when the service runs) |
 
 ### First boot: what to expect
 
 ![Setup Assistant under HackintARM](../assets/img/oobe.png){ .hackintarm-shot }
 
-1. **Firmware and Gatehouse** start quickly. You may see the HackintARM boot
-   screen/logo depending on `boot-logo`.
-2. **XNU boots** and prints the verbose kernel log (because `boot-log=1` by
-   default).
-3. **Setup Assistant** runs inside the SDL window. The first boot under TCG on
-   an x86-64 host is slow — **allow tens of minutes**. A spinner or a black
-   frame is normal; the serial log keeps moving as boot progresses.
-4. **Create or use the account.** The documented reference credentials are
-   username `nvme` and password `nvme`. In a fresh OOBE, complete the Setup
-   Assistant panes; the account is committed to the Data volume and survives
-   reboots.
-5. **Login** at the login screen:
+1. Firmware and Gatehouse start quickly. You may see the HackintARM splash
+   or Apple logo depending on `boot-logo`.
+2. XNU boots and prints the verbose log (`boot-log=1` by default).
+3. Setup Assistant appears in the SDL window. Under TCG this is **slow** —
+   tens of minutes is normal. A spinner or black frame is not automatically a
+   hang.
+4. Finish Setup Assistant. The reference login is `nvme` / `nvme`.
+5. Login and wait for the first user session to build. Also slow under TCG.
 
-   ![macOS login under HackintARM](../assets/img/login.png){ .hackintarm-shot }
+![macOS login under HackintARM](../assets/img/login.png){ .hackintarm-shot }
 
-   The first login builds the per-user session, registers fonts, starts
-   `homed` and per-user agents. It can take **tens of minutes** under TCG; the
-   spinner is still progress.
-6. **Desktop.** Dock, menu bar, Finder and System Settings appear and accept
-   keyboard/mouse input.
+6. Dock, menu bar, Finder and System Settings show up and take input.
 
 ![The macOS desktop under HackintARM](../assets/img/desktop.png){ .hackintarm-shot }
 
-!!! warning "Do not kill QEMU because the screen is black"
+!!! warning "Don't kill QEMU just because the screen is black"
 
-    Check `build/run/serial-latest.log` before assuming the boot is stuck. The
-    known slow phases (first OOBE, first login under TCG) look idle on screen
-    for a long time while the guest is still working. Wait for the serial log
-    to stop advancing before investigating.
+    Check `build/run/serial-latest.log` first. If it is still advancing, the
+    guest is working. Killing it throws away that boot's progress.
 
 ### Stopping the VM
 
-Use QEMU's normal window close / quit path, or interrupt the launcher once the
-guest has finished writing. The persistent state lives in the disk image and in
-`build/xart.img`; the next boot should go straight to the login screen with the
-account tile.
+Close/quit QEMU normally, or interrupt the launcher once the guest has
+finished writing. Your account lives in the disk image, and the keystore seed
+lives in `build/xart.img`; the next boot should go straight to login.
 
 ---
 
-## Verifying the result
+## Did it work?
 
-A successful boot reaches the desktop and the serial log contains the
-milestones documented in the project's boot record:
+A good boot has these milestones in the serial log:
 
-- Gatehouse/Trestle stage 2 and window setup;
-- the kernel collection loaded and patched;
+- Gatehouse/Trestle stage 2 and Lantern windows set up;
+- kernel collection loaded and patched;
 - `launchd` reaches **Early boot complete**;
-- the paravirtual GPU and display link (`linked=1`, frames presented);
-- `AppleVPKeyStore` initializes and the login keybag unlocks;
-- the account's home directory resolves (19 firmlinks);
+- paravirtual GPU/display links and presents frames (`linked=1`);
+- `AppleVPKeyStore` initialises and the login keybag unlocks;
 - the `nvme` session reaches `gui/501` and WindowServer paints the desktop.
 
-If any of these are missing, see [Troubleshooting](../reference/troubleshooting.md).
-
----
+Missing something? Head to [Troubleshooting](../reference/troubleshooting.md).
 
 ## Re-running and updating
 
-- **Rebuild the service/GPU stack** after source changes: re-run the wizard; the
-  `deps` steps are incremental.
-- **Rebuild the disk or ESP** after changing Gatehouse/Trestle/kext code or
-  `config.txt` defaults: re-run **Build**. If the APFS disk inputs have not
-  changed, the expensive disk image is reused and only the kexts/ESP are
-  rebuilt; both outputs are replaced atomically.
-- **Change boot settings without rebuilding:** edit
-  `gatehouse/config.txt` (or `\gatehouse\config.txt` on the ESP) as described in
-  the [config.txt Reference](../configuration/config-reference.md). For
-  identity settings, the harness rebuilds the ADT from `gatehouse/config.txt`
-  or a `CONFIG=` override at boot.
-- **Keep user data while rebuilding:** pass
-  `-s build.data_src=<old image>`.
-- **Preserve the keystore seed:** do not delete `build/xart.img`.
+- **Changed service/GPU source?** Re-run the wizard; `deps` is incremental.
+- **Changed Gatehouse/Trestle/kexts/config defaults?** Re-run **Build**. If
+  the disk inputs haven't changed, the expensive APFS image is reused and only
+  kexts/ESP are rebuilt.
+- **Just want to change a boot setting?** Edit `gatehouse/config.txt` (or the
+  ESP copy) — see [config.txt Reference](../configuration/config-reference.md).
+- **Keep user data:** `-s build.data_src=<old image>`.
+- **Keep the keystore seed:** don't delete `build/xart.img`.
 
 ### Fully non-interactive build
-
-For scripting, the same pipeline can be run without the TUI:
 
 ```bash
 ./buildnrun run build -y -s prepare.build=26C62 -s build.size=40
 ```
 
-See the `buildnrun` built-in `doc` and `script` commands for more:
+More wizard help:
 
 ```bash
 ./buildnrun doc build
 ./buildnrun script run
 ```
 
-For the commands performed by `buildnrun`, see
-[Manual Installation](manual-installation.md). For after-boot notes, see
+Prefer doing it by hand? [Manual Installation](manual-installation.md) lists
+the same commands. For after-boot notes, see
 [Post-Installation](post-installation.md).

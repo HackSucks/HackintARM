@@ -1,41 +1,34 @@
 # Raspberry Pi 5 Installation (Bring-up)
 
-This page describes the Raspberry Pi 5 image and install flow. **Pi 5 support
-is bring-up code, not a finished installation.** The machine description,
-runtime CPU discovery/ADT rewriting, board storage/USB backends and the V3DV
-service build are implemented and simulator-tested, but **no physical Pi 5
-boot has been completed yet**. Treat the first boot as hardware bring-up and
-keep a serial console attached.
+This is the Pi 5 bring-up page. **Pi 5 is not a finished install yet.** The
+machine description, runtime CPU discovery/ADT rewriting, board storage/USB
+backends and V3DV service build exist and pass simulator tests, but **no
+physical Pi 5 boot has been completed**. Keep a serial console handy.
 
-!!! warning "Untested on physical hardware"
+!!! warning "Untested on real hardware"
 
-    The complete desktop is validated on QEMU `virt` only.  On a Pi 5,
-    Gatehouse builds and the install images are produced, but firmware/EL2,
-    storage, input, display/KMS and the GPU service still need their first
-    real-board validation.  Do not expect a working install on the first try.
+    The full desktop is only validated on QEMU `virt`. On Pi 5 the build and
+    install images are produced, but firmware/EL2, storage, input, display/KMS
+    and the GPU service still need their first real-board run. Don't expect a
+    working install on the first try.
 
 ## What you need
 
-- Raspberry Pi 5 with a BCM2712 SoC (2/4/8/16 GB models use the same
-  `machines/pi5` description; RAM size is read from firmware at boot).
-- A 64-bit Linux installation on the Pi 5 itself (for example Raspberry Pi OS)
-  to run the build.  The board build is not supported from a separate Linux PC.
-- A Pi 5 UEFI firmware setup that can start `\EFI\BOOT\BOOTAA64.EFI` from a
-  FAT32 EFI System Partition.  The ESP may live on microSD, USB or NVMe as
-  long as the firmware can see it.
-- Storage for the macOS disk and, normally, a separate device for the UEFI
-  ESP.  `combined.img` is a whole GPT disk image (System/Data/Preboot + iSC);
-  `esp.img` is a whole 512 MiB FAT32 image.  Writing `esp.img` over
-  `combined.img`'s device would replace the macOS partition table.
-- A 3-pin debug serial connection at 115200 baud for the first boot.
-- A USB keyboard and mouse directly on the Pi 5's root ports (no hubs).
-- Your own macOS restore image (IPSW); the repository contains no Apple
-  binaries, decrypted images or trust caches.
+- Raspberry Pi 5 (BCM2712; 2/4/8/16 GB models share `machines/pi5`, RAM is read
+  from firmware at boot).
+- A 64-bit Linux install on the Pi itself (e.g. Raspberry Pi OS). Board builds
+  aren't supported from a separate Linux PC.
+- Pi 5 UEFI firmware that can start `\EFI\BOOT\BOOTAA64.EFI` from a FAT32 ESP
+  (microSD, USB or NVMe, as long as firmware can see it).
+- Storage for the macOS disk and normally a **separate** device for the ESP.
+  `combined.img` is a whole GPT disk; `esp.img` is a whole 512 MiB FAT32 image.
+- A 3-pin debug serial connection at 115200 for the first boot.
+- USB keyboard/mouse directly on the root ports (no hubs).
+- Your own IPSW; the repo contains no Apple binaries.
 
 ## Build the Pi 5 images
 
-Build on the Raspberry Pi 5 itself, under a 64-bit Linux distribution such as
-Raspberry Pi OS.  From the repository root:
+On the Pi 5 itself:
 
 ```bash
 ./buildnrun -s build.machine=pi5
@@ -47,112 +40,98 @@ Or non-interactively:
 ./buildnrun run build -y -s build.machine=pi5
 ```
 
-The build stage produces:
+Outputs:
 
 | Output | Contents |
 |---|---|
-| `build/bnr/combined.img` | The macOS disk: APFS System/Data/Preboot and iSC partition |
-| `build/esp.img` | FAT32 UEFI ESP with `\EFI\BOOT\BOOTAA64.EFI`, Gatehouse, ADT, kernel, trust cache, kexts and config |
+| `build/bnr/combined.img` | macOS disk: APFS System/Data/Preboot + iSC |
+| `build/esp.img` | FAT32 ESP: `\EFI\BOOT\BOOTAA64.EFI`, Gatehouse, ADT, kernel, trust cache, kexts, config |
 | `build/service/kernel/pi5/Image` | Pi 5 service mini-kernel (BCM2712, V3D, 1 vCPU) |
-| `build/service/out/pi5/initramfs.cpio.gz` | Pi 5 service initramfs with the V3DV Vulkan ICD closure |
+| `build/service/out/pi5/initramfs.cpio.gz` | Pi 5 service initramfs with V3DV ICD |
 
-For a board build, `assemble.sh` also stages `\gatehouse\service-kernel` and
-`\gatehouse\service-initramfs` on the ESP and enables `service=1` and
-`overcommit=1` in the staged `\gatehouse\config.txt`.  The service's Vulkan
-ICD is built from `machines/pi5/mesa.json` by `service/build-mesa.sh`
-(aarch64-musl Mesa with `vulkan-driver=v3dv`, **not** the QEMU-only lavapipe
-ICD).  A board-specific `\gatehouse\service.dtb` is still a bring-up item; if
-it is absent Gatehouse logs the missing DTB and boots XNU without the service.
-You can supply a prepared DTB with `SERVICE_DTB=/path/to/service.dtb` when
-running `tools/bnr/assemble.sh`.
+The board build stages the service kernel and initramfs on the ESP and turns
+on `service=1` / `overcommit=1` in `\gatehouse\config.txt`. The Vulkan ICD is
+built from `machines/pi5/mesa.json` by `service/build-mesa.sh` (aarch64-musl
+Mesa with V3DV, **not** lavapipe). A board-specific `\gatehouse\service.dtb` is
+still a bring-up item; without it Gatehouse logs the missing DTB and boots XNU
+without the service. You can pass `SERVICE_DTB=/path/to/service.dtb` to
+`tools/bnr/assemble.sh`.
 
-The build-time ADT uses `machines/pi5` as a template.  At boot Gatehouse reads
-the firmware device tree, discovers the populated CPUs/clusters (BCM2712 has
-four Cortex-A76 nodes with explicit MPIDR affinity), rewrites `/cpus`, the GIC
-geometry and `cpus=` in `/chosen/boot-args`, and logs the result on serial.
-An explicit `cpus=N` in `\gatehouse\config.txt` overrides the count (clamped to
-1–16).  You do not need to set a build-time CPU count for the board.
+The build-time ADT uses `machines/pi5` as a template. At boot, Gatehouse reads
+firmware's device tree, discovers CPUs/clusters, rewrites `/cpus`, the GIC
+geometry and `cpus=` in `/chosen/boot-args`, and logs the result on serial. A
+`cpus=N` in `\gatehouse\config.txt` overrides the count (clamped 1–16).
 
 ## Write the images
 
-Check the images and print the exact commands:
+Check and print the commands:
 
 ```bash
 tools/bnr/pi5-install.sh --check
 ```
 
-Write the macOS disk and the UEFI ESP to separate devices (check the device
-names twice — these writes are irreversible):
+Write both images to separate devices (check the paths twice — this is
+irreversible):
 
 ```bash
 sudo dd if=build/bnr/combined.img of=/dev/sdX bs=4M conv=fsync status=progress
 sudo dd if=build/esp.img        of=/dev/sdY bs=4M conv=fsync status=progress
 ```
 
-Or let the helper perform both after you confirm:
+Or let the helper do both after confirmation:
 
 ```bash
 tools/bnr/pi5-install.sh --disk /dev/sdX --esp /dev/sdY --yes
 ```
 
-The same flow is available from the wizard's **Run** stage with
-`target=bare`, `machine=pi5`, `disk=/dev/sdX`, `esp=/dev/sdY` and
-`confirm=yes`.  The **Write to disk** step can also write either image
-individually.
+The wizard's **Run** stage does the same with `target=bare`; its `machine`
+defaults to `auto` and follows the last Build machine, so a `machine=pi5` build
+just works. It also refuses to use the same device for the macOS disk and ESP
+and checks that each target block device is large enough.
 
-The ESP is the FAT32 filesystem containing `\EFI\BOOT\BOOTAA64.EFI`.  If your
-Pi 5 UEFI firmware sees a FAT32 partition on an NVMe/SD device, that is a
-valid place for the ESP; the macOS disk itself should remain a separate GPT
-device (or you can construct your own combined GPT with a separate ESP
-partition and copy the ESP files into it).
+The **Write to disk** stage can write either image individually.
 
 ## Boot and bring-up
 
 1. Connect the ESP and macOS disk, attach the serial console, keyboard and
-   mouse directly to root ports, and power on with the Pi 5 UEFI firmware.
-2. Select the UEFI boot entry for the ESP (or let the firmware find
-   `\EFI\BOOT\BOOTAA64.EFI`).  Gatehouse starts, shows its picker when a GOP
-   framebuffer is available, and boots the macOS entry.
-3. Watch the serial log at 115200.  The expected early board lines are
-   `board: Raspberry Pi, SoC BCM2712, stepping ...`, the discovered CPU/cluster
-   counts, the microSD/NVMe/RP1 USB status and the rewritten ADT CPU count.
-   See [`docs/boards-rpi.md`](https://github.com/HackSucks/HackintARM/blob/experimental/docs/boards-rpi.md)
-   for the complete bring-up checklist and failure codes.
+   mouse directly to root ports, then power on with Pi 5 UEFI firmware.
+2. Pick the UEFI boot entry for the ESP (or let firmware find
+   `\EFI\BOOT\BOOTAA64.EFI`). Gatehouse starts, shows the picker if GOP is
+   available, and boots the macOS entry.
+3. Watch serial at 115200. Expected early lines: `board: Raspberry Pi, SoC
+   BCM2712, stepping ...`, CPU/cluster counts, microSD/NVMe/RP1 USB status and
+   the rewritten ADT CPU count. See
+   [`docs/boards-rpi.md`](https://github.com/HackSucks/HackintARM/blob/experimental/docs/boards-rpi.md)
+   for the full checklist and failure codes.
 4. Edit `\gatehouse\config.txt` on the ESP to change boot settings, identity,
-   boot arguments, `cpus=`, or service settings.  See the
+   `cpus=`, or service settings. See
    [config.txt Reference](../configuration/config-reference.md).
 
-## Pi 5 hardware caveats
+## Pi 5 caveats
 
-These are implementation limits, not just missing test coverage:
+- **No USB hubs.** Only devices directly on RP1 root ports.
+- **No UAS.** Mass storage uses Bulk-Only Transport + SCSI; UAS-only drives
+  won't attach, dual-mode drives must offer BOT. One command in flight.
+- **Max four USB mass-storage drives** (slots 5–8), LUN 0 only.
+- **Boot-protocol HID only** for root-port keyboards/mice; no report-mode
+  media keys/wheel, no isochronous audio/video, no hubs.
+- **USB hotplug visibility is best-effort.** Attach drives before power-on for
+  predictable macOS disk enumeration; new PCI functions/capacity changes need
+  guest PCI rescan. New keyboards/mice work through the existing virtio-input
+  devices.
+- **No Ethernet, WiFi, Bluetooth or audio in macOS yet.** The startup chime is
+  a Gatehouse feature.
+- **Display/GPU is still bring-up.** The service kernel enables V3D and stages
+  V3DV, but the physical KMS path and board service DTB haven't been validated.
 
-- **USB has no hub support.** Only devices directly on the RP1 root ports are
-  driven.  A hub, or a keyboard/mouse with a built-in hub, is ignored.
-- **No UAS.** USB mass storage uses Bulk-Only Transport (BOT) with SCSI
-  transparent commands.  UAS-only drives will not attach; dual-mode drives
-  must offer their BOT alternate.  One command is in flight at a time.
-- **At most four USB mass-storage devices** (slots 5–8).  LUN 0 only.
-- **Boot-protocol HID only** for keyboards/mice on root ports; no report-mode
-  media keys/wheel, no isochronous audio/video devices, no hubs.
-- **USB hotplug visibility is best-effort.**  Attach drives before power-on
-  for predictable macOS disk enumeration; new PCI functions and capacity
-  changes still need guest PCI rescan support.  A new keyboard or mouse works
-  through the already-present virtio-input devices.
-- **No Ethernet, WiFi, Bluetooth or audio in macOS yet.**  The startup chime
-  is a Gatehouse feature; there is no macOS audio backend.
-- **Display/GPU is still bring-up.**  The service kernel enables the V3D DRM
-  driver and stages the V3DV ICD, but the Pi 5 physical display/KMS path and
-  board service DTB have not been validated on hardware.
+## Back to QEMU
 
-## Reverting to the QEMU reference target
-
-The default machine remains `qemu-virt`:
+The default machine stays `qemu-virt`:
 
 ```bash
 ./buildnrun -s build.machine=qemu-virt
-./buildnrun run -y -s run.target=qemu -s run.machine=qemu-virt
+./buildnrun run run -y -s run.target=qemu
 ```
 
-See the [Installation Guide](installation-guide.md) for the complete QEMU
-walkthrough and [Supported Devices](../getting-started/supported-devices.md)
-for the current status matrix.
+See the [Installation Guide](installation-guide.md) for the QEMU walkthrough
+and [Supported Devices](../getting-started/supported-devices.md) for status.

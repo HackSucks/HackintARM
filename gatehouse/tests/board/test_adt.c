@@ -149,6 +149,13 @@ static uint32_t r32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+static uint64_t r64(const uint8_t *p)
+{
+    uint64_t v;
+
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 static uint32_t plen(const uint8_t *dt, size_t p)
 {
     return r32(dt + p + 32) & 0x7fffffffu;
@@ -281,7 +288,7 @@ static void t_hetero_grow(void)
         CHECK(get(out, c, "AAPL,phandle", &v, &l) == 0 && l == 4 &&
             r32(v) == 0x400u + (uint32_t)i);
         CHECK(get(out, c, "clock-frequency", &v, &l) == 0 && l == 8 &&
-            *(uint64_t *)v == (cl ? 2400000000ull : 1800000000ull));
+            r64(v) == (cl ? 2400000000ull : 1800000000ull));
         CHECK(get(out, c, "state", &v, &l) == 0 &&
             !strcmp((const char *)v, i == 0 ? "running" : "waiting"));
         CHECK(get(out, c, "compatible", &v, &l) == 0 &&
@@ -293,9 +300,9 @@ static void t_hetero_grow(void)
     size_t gic = path(out, "arm-io", "gic");
     CHECK(gic != 0 && get(out, gic, "reg", &v, &l) == 0 && l == 48);
     CHECK(r32(v + 24) == 0x100000u && r32(v + 28) == 0);
-    CHECK(*(uint64_t *)(v + 0) == 0x7fff9000u);
-    CHECK(*(uint64_t *)(v + 16) == 0x7ffa0000u);
-    CHECK(*(uint64_t *)(v + 32) == 0x7ffc0000u);
+    CHECK(r64(v + 0) == 0x7fff9000u);
+    CHECK(r64(v + 16) == 0x7ffa0000u);
+    CHECK(r64(v + 32) == 0x7ffc0000u);
 
     size_t chosen = path(out, "chosen", NULL);
     CHECK(chosen != 0 && get(out, chosen, "boot-args", &v, &l) == 0);
@@ -349,8 +356,8 @@ static void t_pi5_explicit(void)
     // GICv2 reg stays exactly the template's banked CPU interface.
     size_t gic = path(out, "arm-io", "gic");
     CHECK(get(out, gic, "reg", &v, &l) == 0 && l == 32);
-    CHECK(*(uint64_t *)(v + 16) == 0x7fffa000u);
-    CHECK(*(uint64_t *)(v + 24) == 0x2000u);
+    CHECK(r64(v + 16) == 0x7fffa000u);
+    CHECK(r64(v + 24) == 0x2000u);
     size_t chosen = path(out, "chosen", NULL);
     CHECK(get(out, chosen, "boot-args", &v, &l) == 0 &&
         !strcmp((const char *)v,
@@ -382,11 +389,11 @@ static void t_linear_shrink(void)
     CHECK(get(out, c, "compatible", &v, &l) == 0 &&
         !strcmp((const char *)v, "ARM,v8"));
     CHECK(get(out, c, "clock-frequency", &v, &l) == 0 && l == 8 &&
-        *(uint64_t *)v == 24000000);
+        r64(v) == 24000000);
     CHECK(get(out, c, "die-cluster-id", &v, &l) != 0);
     size_t gic = path(out, "arm-io", "gic");
     CHECK(get(out, gic, "reg", &v, &l) == 0 && l == 32);
-    CHECK(*(uint64_t *)(v + 24) == 0x20000u);
+    CHECK(r64(v + 24) == 0x20000u);
     size_t chosen = path(out, "chosen", NULL);
     CHECK(get(out, chosen, "boot-args", &v, &l) == 0 &&
         !strcmp((const char *)v,

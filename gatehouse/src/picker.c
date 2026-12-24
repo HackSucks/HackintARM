@@ -189,12 +189,17 @@ static void *pk_read_file(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
 		f->Close(f);
 		return 0;
 	}
-	rsz = (UINTN)*out_size;
-	s = f->Read(f, &rsz, buf);
-	if (EFI_ERROR(s) || rsz != *out_size) {
-		bs->FreePool(buf);
-		f->Close(f);
-		return 0;
+	rsz = 0;
+	while (rsz < (UINTN)*out_size) {
+		UINTN chunk = (UINTN)*out_size - rsz;
+
+		s = f->Read(f, &chunk, (u8 *)buf + rsz);
+		if (EFI_ERROR(s) || chunk == 0) {
+			bs->FreePool(buf);
+			f->Close(f);
+			return 0;
+		}
+		rsz += chunk;
 	}
 	f->Close(f);
 	return buf;

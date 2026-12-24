@@ -31,6 +31,8 @@ import sys
 
 
 def read_tlv(buf, off):
+    if off < 0 or off + 2 > len(buf):
+        raise SystemExit("truncated DER element")
     tag = buf[off]
     if tag & 0x1F == 0x1F:
         raise SystemExit("multi-byte tags not supported (tag=%#x)" % tag)
@@ -41,15 +43,21 @@ def read_tlv(buf, off):
         k = n & 0x7F
         if k == 0 or k > 4:
             raise SystemExit("bad DER length")
+        if off + k > len(buf):
+            raise SystemExit("truncated DER length")
         n = int.from_bytes(buf[off:off + k], "big")
         off += k
+    if n > len(buf) - off:
+        raise SystemExit("DER value overruns input")
     return tag, buf[off:off + n], off + n
 
 
 def parse(buf):
-    tag, body, _ = read_tlv(buf, 0)
+    tag, body, end = read_tlv(buf, 0)
     if tag != 0x30:
         raise SystemExit("not a DER SEQUENCE (tag=%#x)" % tag)
+    if end != len(buf):
+        raise SystemExit("trailing data after DER SEQUENCE")
     out = []
     off = 0
     while off < len(body):
@@ -65,7 +73,8 @@ def main():
     ap.add_argument("--decompress")
     args = ap.parse_args()
 
-    buf = open(args.file, "rb").read()
+    with open(args.file, "rb") as f:
+        buf = f.read()
     fields = parse(buf)
     strings = [v.decode("latin1") for t, v in fields if t == 0x16]
     payloads = [v for t, v in fields if t == 0x04]

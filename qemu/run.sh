@@ -5,6 +5,10 @@
 #
 # qemu/run.sh - boot Gatehouse + XNU on QEMU `virt` with AAVMF (EDK2).
 #
+# Legacy/diagnostic harness: this script starts the standalone lantern-host
+# process from build/esp.  The supported path is ./boot_lantern.sh with the
+# co-located lantern-service (HOST=0, the default).
+#
 # Builds the ESP tree (build/esp) from gatehouse/ and kernel/, then launches
 # QEMU with the TCG (software) CPU so this works on an x86_64 host.  A GDB
 # stub is available on :1234 (GDB=1) so LLDB/GDB can attach without stopping
@@ -263,6 +267,8 @@ if [[ "$LANTERN" != "0" ]]; then
   if [[ -n "${LANTERN_RAM_BASE:-}" ]]; then
     LANTERN_HOST_ARGS+=("$LANTERN_RAM_BASE")
   fi
+  echo "warning: qemu/run.sh uses the legacy standalone lantern-host path;" >&2
+  echo "         use ./boot_lantern.sh (co-located service) instead." >&2
   "$ROOT/lantern/host/lantern-host" "${LANTERN_HOST_ARGS[@]}" &
   HOSTPID=$!
   trap 'kill "$HOSTPID" 2>/dev/null || true; wait "$HOSTPID" 2>/dev/null || true; rm -f "$RAMFILE"' EXIT

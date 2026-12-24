@@ -98,7 +98,7 @@ KERNEL_IMAGE := $(BUILD)/kernel/$(TARGET)/Image
 # in, so they are applied here and only once (a second make is a no-op).
 KERNEL_PATCHES := $(ROOT)/service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch
 
-.PHONY: all kernel headers initramfs check-sizes boot clean deps mesa
+.PHONY: all kernel headers initramfs check-sizes boot clean deps mesa test-scale
 
 ifeq ($(MESA),1)
 ifneq ($(VULKAN_DRIVER),)
@@ -160,10 +160,13 @@ $(OUT):
 $(OUT)/sdl_stubs.o: sdl_stubs.c | $(OUT)
 	$(CLANG) $(CFLAGS) -c sdl_stubs.c -o $@
 
-$(OUT)/init: init.c $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a $(OUT)/sdl_stubs.o | $(OUT)
+$(OUT)/scale.o: scale.c scale.h | $(OUT)
+	$(CLANG) $(CFLAGS) -c scale.c -o $@
+
+$(OUT)/init: init.c scale.h $(OUT)/scale.o $(KHDR)/.stamp $(REIMS)/lib/libreims_vgpu_c.a $(OUT)/sdl_stubs.o | $(OUT)
 	$(CLANG) $(CFLAGS) -c init.c -o $(OUT)/init.o
 	$(CROSS)gcc $(LDFLAGS) \
-	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o $(OUT)/sdl_stubs.o \
+	    $(SYSROOT)/lib/crt1.o $(SYSROOT)/lib/crti.o $(OUT)/init.o $(OUT)/scale.o $(OUT)/sdl_stubs.o \
 	    -L$(SYSROOT)/lib -L$(RUST_SELF) \
 	    -Wl,--gc-sections \
 	    -Wl,--start-group $(REIMS)/lib/libreims_vgpu_c.a -lunwind -lc -lgcc -Wl,--end-group \
@@ -228,7 +231,14 @@ check-sizes: all kernel
 	    --total $(OUT)/service.img
 
 boot: all kernel
-	$(ROOT)/service/run-qemu.sh
+	TARGET="$(TARGET)" $(ROOT)/service/run-qemu.sh
+
+# Host test for the pure geometry/scaling code used by the KMS sink.
+test-scale:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -Wall -Wextra -Werror -I. tests/test_scale.c scale.c \
+	    -o $(BUILD)/tests/test_scale
+	$(BUILD)/tests/test_scale
 
 deps:
 	$(ROOT)/service/fetch-deps.sh

@@ -20,10 +20,11 @@ exercised on QEMU `virt`:
 
 - Gatehouse runs Trestle at EL2 and leaves stage-2 holes at the two windows
   (`0x0b000000`, `0x0b010000`); every guest access traps.
-- [`lantern/host/consumer.c`](../lantern/host/consumer.c) is the host
-  transport. It forwards each MMIO access into reims-vgpu; the core owns the
-  root FIFO, doorbell, tasks, resources and display state. `FIFO_READ`
-  advances as the guest writes commands, and interrupts are delivered.
+- The co-located Linux service (`service/init.c`) is the transport. It maps
+  the shared mailbox through `/dev/mem`, forwards each MMIO access into
+  reims-vgpu, and scans the presented frames out through KMS. The older
+  standalone `lantern/host` process (`HOST=1`) remains only as a diagnostic
+  path; `buildnrun` and the default `boot_lantern.sh` use the service.
 - The guest's `AppleParavirtGPU` and `AppleParavirtIOSurface` kexts start, and
   the guest creates the display shared-state page (`guest display on port 0
   created` on the host).
@@ -146,9 +147,9 @@ what keeps the bare-metal port bounded.
 | Piece | Path | Notes |
 |---|---|---|
 | Vendored reims-vgpu | `third_party/reims-vgpu/` | git submodule, pinned |
-| Host transport / probe | `lantern/host/consumer.c`, `lantern/host/probe.c` | QEMU host path (`HOST=1`) and API smoke test |
+| Legacy host transport / probe | `lantern/host/consumer.c`, `lantern/host/probe.c` | Diagnostic `HOST=1` path and API smoke test (not built by buildnrun) |
 | Guest-facing EL2 side | `gatehouse/src/lantern.c`, `gatehouse/src/stage2.c` | windows, traps, IRQ injection |
-| Service-side transport | `service/init.c`, `lantern/build-reims-aarch64.sh` | co-located Linux service (`HOST=0`) |
+| Service-side transport | `service/init.c`, `service/scale.c`, `lantern/build-reims-aarch64.sh` | co-located Linux service (default, `HOST=0`) |
 | Machine descriptions | `gatehouse/dt/build_adt.py`, `trestle/src/machines.c` | addresses and IRQs |
 | Build glue | `lantern/build-reims-aarch64.sh`, `lantern/host/Makefile` | service and host libraries |
 
@@ -442,8 +443,8 @@ carry over to the real machine.
   windowing), which EL2 does not have. In the default QEMU bring-up they run in
   the co-located **lantern-service** EL1 guest, which owns the Paravirtualized
   GPU and scans its frames out through virtio-gpu KMS
-  ([`two-guest.md`](two-guest.md)). The standalone `lantern-host` process is the
-  older bring-up path (`HOST=1`).
+  ([`two-guest.md`](two-guest.md)). The standalone `lantern-host` process is
+  the older, now legacy bring-up path (`HOST=1`).
 - **The QEMU adapter/service mailbox** shares guest RAM through
   `memory-backend-file,share=on`, finds the reserved mailbox, and polls
   requests. It moves MMIO transactions and interrupt bits; it does not parse
@@ -493,10 +494,10 @@ Stage 2 *is* the guest-memory map. It starts as an identity map so XNU sees the
 same RAM layout it sees today, and grows per-page hooks only where the PVG
 protocol needs the host to pin or translate a page. The QEMU RAM is backed by
 `memory-backend-file,share=on`; the co-located service maps its RAM window
-through `/dev/mem` and reims-vgpu operates on that mapping, while `HOST=1`
-maps the same file directly -- in both cases a page the guest writes is the
-same bytes reims-vgpu reads, with no copying and no second interpretation of
-the guest's page tables.
+through `/dev/mem` and reims-vgpu operates on that mapping. The legacy
+`HOST=1` path maps the same file directly. In both cases a page the guest
+writes is the same bytes reims-vgpu reads, with no copying and no second
+interpretation of the guest's page tables.
 
 ### Display
 
@@ -511,15 +512,17 @@ it goes straight to the display controller.
 ### Build
 
 - `libreims_vgpu.a` cross-built for the service guest
-  (`lantern/build-reims-aarch64.sh`), and optionally for a standalone
-  `lantern-host` launcher;
+  (`lantern/build-reims-aarch64.sh`); the standalone `lantern-host` launcher
+  is optional/legacy;
 - Trestle's EL2 front-end built into the Gatehouse boot image;
 - no QEMU patch series and no out-of-tree QEMU module.
 
-[`lantern/host/consumer.c`](../lantern/host/consumer.c) owns the reims-vgpu
-devices and consumes MMIO requests through a platform-supplied transport.
-[`lantern/host/shared_ram.c`](../lantern/host/shared_ram.c) is the current QEMU
-adapter; hardware can provide its own adapter without changing the consumer.
+The shared PVG consumer code lives in [`lantern/host/consumer.c`](../lantern/host/consumer.c)
+and is reused by the service; the QEMU shared-file adapter is
+[`lantern/host/shared_ram.c`](../lantern/host/shared_ram.c). The service's
+Linux-specific KMS scanout and scaling live in `service/init.c` and
+`service/scale.c`. Hardware can provide its own adapter without changing the
+consumer.
 
 ### What stays QEMU-specific
 

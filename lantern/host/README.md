@@ -1,4 +1,9 @@
-# Lantern host transport
+# Lantern host transport (legacy)
+
+> **Legacy/diagnostic only.** The supported path is the co-located Linux
+> `lantern-service` (`service/`), which owns the GPU and KMS scanout inside the
+> same QEMU machine. `lantern/host` is kept for old bring-up experiments and
+> for `lantern-probe`; `buildnrun` does not build or use it.
 
 `lantern/host/consumer.c` is the optional host-process transport (`HOST=1` in
 `boot_lantern.sh`). It maps the guest's file-backed RAM, forwards the two

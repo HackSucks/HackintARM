@@ -1,17 +1,17 @@
 # Contributing
 
-Issues and pull requests are welcome. Before sending a change, run the project
-gates locally:
+Issues and PRs are welcome! Before sending a change, run the local gates:
 
 ```bash
 ci/build.sh
 ci/test.sh
 make -C trestle test
+make -C service test-scale
 ```
 
-## Branch workflow
+## Branch flow
 
-HackintARM uses a branch ladder:
+HackintARM uses a small branch ladder:
 
 ```text
 feature branch ──PR──▶ experimental ──compile──▶ testing ──works──▶ main
@@ -19,21 +19,19 @@ feature branch ──PR──▶ experimental ──compile──▶ testing ─
 
 | Branch | What lands there | Gate |
 |---|---|---|
-| `experimental` | Pull requests, merged during a merge window | `ci/build.sh` |
+| `experimental` | PRs, merged during a merge window | `ci/build.sh` |
 | `testing` | Promotions from `experimental` | `ci/build.sh` + `ci/test.sh` |
 | `main` | Promotions from `testing` | Same, plus optional boot gate; publishes a pre-release and deploys this wiki |
 
-Open pull requests against `experimental`. Merges into `experimental` happen
-during a merge window; see the repository's
-[`docs/branches.md`](https://github.com/HackSucks/HackintARM/blob/experimental/docs/branches.md).
+Open PRs against `experimental`. See `docs/branches.md` for merge windows.
 
-## Repository layout
+## Repo map
 
 | Path | Contents |
 |---|---|
 | `gatehouse/` | UEFI bootloader and EL2 loader |
 | `trestle/` | EL2 platform library, PCIe/virtio/device models |
-| `lantern/` | Lantern host transport and reims-vgpu build glue |
+| `lantern/` | Reims-vgpu build glue and the legacy host transport/probe |
 | `service/` | Co-located Linux service (`lantern-service`) |
 | `kexts/` | Freestanding injected macOS kexts |
 | `machines/` | Per-board machine descriptions |
@@ -44,25 +42,25 @@ during a merge window; see the repository's
 | `website/` | Source for this wiki (MkDocs Material) |
 | `third_party/` | Vendored third-party sources |
 
-## Coding and review guidelines
+## Style and review notes
 
-- Keep changes consistent with the surrounding code and style.
-- Gatehouse/Trestle must keep `-mstrict-align`: the EL2 runtime runs with the
-  MMU and caches off, so unaligned accesses fault.
-- Do not add a second trap layer; put new devices behind Trestle classes and
-  board backends (see the repository's `docs/backends.md`).
+- Match the surrounding code style.
+- Gatehouse/Trestle keep `-mstrict-align`: the EL2 runtime runs with MMU and
+  caches off, so unaligned accesses fault.
+- Don't add a second trap layer; put devices behind Trestle classes and board
+  backends (see `docs/backends.md`).
 - Kernel fixups should resolve symbols/shapes and fail closed when a pattern
-  does not match; do not hardcode addresses.
+  doesn't match — no hardcoded addresses.
 - Kexts must be position independent and use sampled kernel symbols with the
-  correct PAC signing (see `docs/kexts.md`).
-- Update docs and machine descriptions when you change behaviour.
+  right PAC signing (see `docs/kexts.md`).
+- Update docs and machine descriptions when behaviour changes.
 - **Never commit Apple binaries, decrypted images, kernel collections or trust
-  caches.** They are copyrighted and excluded by `.gitignore`.
+  caches.** They're copyrighted and excluded by `.gitignore`.
 
-## Editing this wiki
+## Editing the wiki
 
-The wiki is a MkDocs Material site in `website/` and is deployed to GitHub
-Pages when CI reaches `main`.
+The wiki is MkDocs Material in `website/` and deploys to GitHub Pages when CI
+reaches `main`.
 
 ```bash
 python3 -m venv build/wiki-venv
@@ -75,11 +73,10 @@ build/wiki-venv/bin/mkdocs serve -f website/mkdocs.yml
 build/wiki-venv/bin/mkdocs build --strict -f website/mkdocs.yml
 ```
 
-Page sources live in `website/docs/`; navigation is defined in
-`website/mkdocs.yml`; custom styling is in
-`website/docs/stylesheets/extra.css`.
+Sources live in `website/docs/`; navigation is in `website/mkdocs.yml`; styling
+is in `website/docs/stylesheets/extra.css`.
 
-## Developer documentation
+## Developer docs
 
 - [Boot and bring-up record](https://github.com/HackSucks/HackintARM/blob/experimental/docs/bringup.md)
 - [The macOS VMApple restore image](https://github.com/HackSucks/HackintARM/blob/experimental/docs/ipsw.md)

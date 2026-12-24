@@ -181,6 +181,11 @@ else
 fi
 
 if [ "$BUILD_ESP" != 1 ]; then
+	mkdir -p "$ROOT/build/bnr"
+	printf '%s\n' "$MACHINE" > "$ROOT/build/bnr/machine.part"
+	mv -f "$ROOT/build/bnr/machine.part" "$ROOT/build/bnr/machine"
+	printf '%s\n' "$OUT" > "$ROOT/build/bnr/out.part"
+	mv -f "$ROOT/build/bnr/out.part" "$ROOT/build/bnr/out"
 	echo "assemble: image done (ESP skipped)"
 	exit 0
 fi
@@ -260,6 +265,11 @@ mcopy -s -i "$PART_ESP" "$ESP_DIR/EFI" ::/EFI
 mcopy -s -i "$PART_ESP" "$ESP_DIR/gatehouse" ::/gatehouse
 mv -f -- "$PART_ESP" "$ESP_IMG"
 PART_ESP=""
+mkdir -p "$ROOT/build/bnr"
+printf '%s\n' "$MACHINE" > "$ROOT/build/bnr/machine.part"
+mv -f "$ROOT/build/bnr/machine.part" "$ROOT/build/bnr/machine"
+printf '%s\n' "$OUT" > "$ROOT/build/bnr/out.part"
+mv -f "$ROOT/build/bnr/out.part" "$ROOT/build/bnr/out"
 echo "assemble: done ($OUT, build/esp.img)"
 if [ "$MACHINE_KIND" = board ]; then
 	echo "assemble: board images ready for $MACHINE; see tools/bnr/pi5-install.sh --check"

@@ -1,26 +1,33 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* HackintARM Wiki - small cosmetic layer on top of Material for MkDocs. */
+/* HackintARM Wiki - a slightly friendlier skin on top of MkDocs Material. */
 
 :root {
-  --md-primary-fg-color: #27348b;
-  --md-primary-fg-color--light: #3f51b5;
-  --md-primary-fg-color--dark: #1a237e;
-  --md-accent-fg-color: #00acc1;
+  --md-primary-fg-color: #2563a8;
+  --md-primary-fg-color--light: #3b82c4;
+  --md-primary-fg-color--dark: #173f70;
+  --md-accent-fg-color: #0d9488;
+  --ha-radius: 14px;
+  --ha-border: rgba(37, 99, 168, 0.16);
 }
 
 [data-md-color-scheme="slate"] {
-  --md-primary-fg-color: #3f51b5;
-  --md-hue: 230;
+  --md-primary-fg-color: #3b82c4;
+  --md-accent-fg-color: #2dd4bf;
+  --md-hue: 215;
+  --ha-border: rgba(125, 175, 230, 0.22);
 }
 
 .md-typeset h1 {
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-weight: 750;
+  letter-spacing: -0.025em;
 }
 
 .md-typeset h2 {
-  margin-top: 2.2em;
+  margin-top: 2.4em;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--ha-border);
   font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
 .md-typeset h3 {
@@ -29,29 +36,41 @@
 
 .md-typeset table:not([class]) {
   font-size: 0.78rem;
+  border-radius: 10px;
+  overflow: hidden;
 }
 
 .md-typeset table:not([class]) th {
   background-color: var(--md-primary-fg-color);
   color: #fff;
+  font-weight: 600;
 }
 
 [data-md-color-scheme="slate"] .md-typeset table:not([class]) th {
-  background-color: #2b3060;
+  background-color: #274b72;
 }
 
 .md-typeset code {
-  border-radius: 4px;
+  border-radius: 6px;
+}
+
+.md-typeset .admonition,
+.md-typeset details {
+  border-radius: 12px;
+  border-width: 1px;
 }
 
 /* Homepage hero */
 .hackintarm-hero {
-  background: linear-gradient(135deg, #101638 0%, #27348b 55%, #0f6f8f 100%);
-  border-radius: 14px;
-  color: #f8f9ff;
+  background:
+    radial-gradient(circle at 85% 15%, rgba(45, 212, 191, 0.28), transparent 42%),
+    linear-gradient(135deg, #0f1f3d 0%, #1f4f8c 55%, #0f766e 100%);
+  border-radius: 20px;
+  box-shadow: 0 18px 48px rgba(15, 31, 61, 0.22);
+  color: #f8fbff;
   margin: 0 0 1.6rem;
   overflow: hidden;
-  padding: 2.4rem 2.2rem;
+  padding: 2.6rem 2.3rem;
 }
 
 .hackintarm-hero .hero-logo {
@@ -63,22 +82,22 @@
 
 .hackintarm-hero h1 {
   color: #fff;
-  font-size: 2.2rem;
+  font-size: 2.15rem;
   line-height: 1.15;
-  margin: 0 0 0.6rem;
+  margin: 0 0 0.65rem;
 }
 
 .hackintarm-hero p {
-  color: #dce4ff;
+  color: #dbeafe;
   font-size: 1.02rem;
   line-height: 1.65;
   margin: 0;
-  max-width: 62ch;
+  max-width: 64ch;
 }
 
 .hackintarm-hero .hero-tag {
-  color: #9fe8f7;
-  font-size: 0.78rem;
+  color: #99f6e4;
+  font-size: 0.76rem;
   font-weight: 700;
   letter-spacing: 0.12em;
   margin-bottom: 0.7rem;
@@ -96,7 +115,7 @@
   height: 20px;
 }
 
-/* Status badges in tables and callouts */
+/* Status pills in tables and callouts */
 .status-ok,
 .status-partial,
 .status-no,
@@ -158,16 +177,16 @@
 }
 
 .card {
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 12px;
-  padding: 1rem 1.1rem;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease,
-    transform 0.15s ease;
+  background: color-mix(in srgb, var(--md-default-bg-color) 88%, var(--md-primary-fg-color) 12%);
+  border: 1px solid var(--ha-border);
+  border-radius: var(--ha-radius);
+  padding: 1.1rem 1.2rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
 
 .card:hover {
   border-color: var(--md-primary-fg-color--light);
-  box-shadow: 0 6px 22px rgba(20, 30, 90, 0.12);
+  box-shadow: 0 10px 26px rgba(15, 31, 61, 0.14);
   transform: translateY(-2px);
 }
 
@@ -187,9 +206,9 @@
 
 /* Screenshots */
 .hackintarm-shot {
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 10px;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.14);
+  border: 1px solid var(--ha-border);
+  border-radius: 16px;
+  box-shadow: 0 10px 34px rgba(15, 31, 61, 0.16);
   display: block;
   height: auto;
   margin: 1rem auto;
@@ -199,14 +218,14 @@
 /* Step headings in the install guide */
 .step-label {
   background: var(--md-primary-fg-color);
-  border-radius: 6px;
+  border-radius: 999px;
   color: #fff;
   display: inline-block;
   font-size: 0.7rem;
   font-weight: 700;
   letter-spacing: 0.08em;
   margin: 0 0 0.5rem;
-  padding: 0.2rem 0.55rem;
+  padding: 0.2rem 0.6rem;
   text-transform: uppercase;
 }
 

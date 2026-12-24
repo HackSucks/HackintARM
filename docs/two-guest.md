@@ -136,10 +136,12 @@ Then boot the staged ESP with the defaults (four vCPUs total):
 ROOTIMG=/path/to/combined.img ROOTFMT=raw ./boot_lantern.sh
 ```
 
-Useful overrides: `SVC=0` for the XNU-only boot, `HOST=1` to run the standalone
-`lantern-host` instead of the service consumer, and `OCC=0` for the dedicated
-core bring-up path. `CONFIG=` installs a per-boot `config.txt`; see
-[`config.md`](config.md) for `service`, `overcommit` and `svc-quantum`.
+Useful overrides: `SVC=0` for the XNU-only boot and `OCC=0` for the dedicated
+core bring-up path. `HOST=1` still starts the old standalone `lantern-host`
+process for diagnostics, but that path is legacy and not built by `buildnrun`;
+the co-located service is the supported path. `CONFIG=` installs a per-boot
+`config.txt`; see [`config.md`](config.md) for `service`, `overcommit` and
+`svc-quantum`.
 
 ## Files
 
@@ -153,4 +155,5 @@ core bring-up path. `CONFIG=` installs a per-boot `config.txt`; see
 | `gatehouse/dt/build_service_dtb.py` | narrows QEMU's machine tree to the service's view |
 | `kexts/Stevedore/` | XNU kernel thread that requests service slices via `GH_SVC_HVC` |
 | `service/`, `machines/` | service Linux kernel config, `/init` and initramfs |
-| `boot_lantern.sh`, `bnr/run.bnr` | harness defaults (`SVC=1 OCC=1 HOST=0 INPUT=usb`) and QEMU launch |
+| `boot_lantern.sh`, `bnr/run.bnr` | harness defaults (`SVC=1 OCC=1 HOST=0 INPUT=usb`) and QEMU launch; `HOST=1` is legacy |
+| `service/scale.c`, `service/init.c` | KMS sink, mode changes, scaling and letterboxing |

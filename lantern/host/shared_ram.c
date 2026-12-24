@@ -66,6 +66,46 @@ find_xart_window(void *ram, uint64_t ram_bytes)
 	return NULL;
 }
 
+static ssize_t
+read_upto(int fd, void *buf, size_t cap)
+{
+	size_t total = 0;
+
+	while (total < cap) {
+		ssize_t n = read(fd, (char *)buf + total, cap - total);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	return (ssize_t)total;
+}
+
+static int
+write_all(int fd, const void *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, (const char *)buf + off, len - off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			return -1;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
 static void
 xart_seed_from_file(void)
 {
@@ -76,7 +116,7 @@ xart_seed_from_file(void)
 	fd = open(g_xart_path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;			/* first boot: nothing saved yet */
-	n = read(fd, g_xart_base + XART_PART1_OFF, XART_PART_MAX);
+	n = read_upto(fd, g_xart_base + XART_PART1_OFF, XART_PART_MAX);
 	close(fd);
 	if (n <= 0)
 		return;
@@ -98,22 +138,43 @@ xart_persist_thread(void *arg)
 		    *(volatile uint64_t *)(g_xart_base + XART_DIRTY_OFF)) {
 			uint64_t len = *(volatile uint64_t *)
 			    (g_xart_base + XART_LEN_OFF + 8);
-			int fd;
+			char tmp[sizeof(g_xart_path) + 8];
+			int fd, ok = -1;
 
 			if (len > XART_PART_MAX)
 				len = XART_PART_MAX;
-			fd = open(g_xart_path, O_WRONLY | O_CREAT | O_TRUNC |
-			    O_CLOEXEC, 0600);
-			if (fd >= 0) {
-				ssize_t w = write(fd, g_xart_base + XART_PART1_OFF,
-				    (size_t)len);
-
-				close(fd);
-				fprintf(stderr, "lantern-host: xART seed saved "
-					"%" PRIu64 " bytes (%zd) to %s\n", len, w,
-					g_xart_path);
+			if (snprintf(tmp, sizeof(tmp), "%s.tmp", g_xart_path) >=
+			    (int)sizeof(tmp)) {
+				fprintf(stderr, "lantern-host: xART state path too long\n");
+				nanosleep(&ts, NULL);
+				continue;
 			}
-			*(volatile uint64_t *)(g_xart_base + XART_DIRTY_OFF) = 0;
+			/* Write a complete replacement beside the old seed, fsync it,
+			 * then rename.  Only clear the dirty bit after the rename
+			 * succeeds, so a short write or full disk retries next tick
+			 * instead of losing the guest's keystore update. */
+			fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+			if (fd >= 0) {
+				if (write_all(fd, g_xart_base + XART_PART1_OFF,
+				    (size_t)len) == 0 && fsync(fd) == 0)
+					ok = 0;
+				if (close(fd) != 0)
+					ok = -1;
+				if (ok == 0 && rename(tmp, g_xart_path) != 0)
+					ok = -1;
+				if (ok != 0)
+					unlink(tmp);
+			}
+			if (ok == 0) {
+				fprintf(stderr, "lantern-host: xART seed saved "
+					"%" PRIu64 " bytes to %s\n", len,
+					g_xart_path);
+				*(volatile uint64_t *)(g_xart_base +
+				    XART_DIRTY_OFF) = 0;
+			} else {
+				fprintf(stderr, "lantern-host: xART seed save "
+					"failed, will retry\n");
+			}
 		}
 		nanosleep(&ts, NULL);
 	}

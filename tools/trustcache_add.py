@@ -49,7 +49,7 @@ FAT_CIGAM = 0xBEBAFECA
 
 def der_next(buf, off):
     """Return (tag, value, next_offset) for the DER element at off."""
-    if off + 2 > len(buf):
+    if off < 0 or off + 2 > len(buf):
         raise ValueError("truncated DER")
     tag = buf[off]
     off += 1
@@ -57,11 +57,13 @@ def der_next(buf, off):
     off += 1
     if length & 0x80:
         n = length & 0x7F
+        if n == 0 or n > 4:
+            raise ValueError("unsupported DER length")
         if off + n > len(buf):
             raise ValueError("truncated DER length")
         length = int.from_bytes(buf[off:off + n], "big")
         off += n
-    if off + length > len(buf):
+    if length > len(buf) - off:
         raise ValueError("DER value overruns buffer")
     return tag, buf[off:off + length], off + length
 
@@ -116,16 +118,16 @@ def _slices(data):
     if len(data) < 8:
         raise ValueError("too short to be Mach-O")
     magic = struct.unpack_from(">I", data, 0)[0]
-    if magic == FAT_MAGIC:
-        count = struct.unpack_from(">I", data, 4)[0]
+    if magic in (FAT_MAGIC, FAT_CIGAM):
+        endian = ">" if magic == FAT_MAGIC else "<"
+        count = struct.unpack_from(endian + "I", data, 4)[0]
+        if count == 0 or count > (len(data) - 8) // 20:
+            raise ValueError("invalid fat Mach-O slice count")
         for i in range(count):
-            _, _, off, size, _ = struct.unpack_from(">iiIII", data, 8 + i * 20)
-            yield data[off:off + size]
-        return
-    if magic == FAT_CIGAM:
-        count = struct.unpack_from("<I", data, 4)[0]
-        for i in range(count):
-            _, _, off, size, _ = struct.unpack_from("<iiIII", data, 8 + i * 20)
+            _, _, off, size, _ = struct.unpack_from(
+                endian + "iiIII", data, 8 + i * 20)
+            if off < 0 or size <= 0 or off > len(data) - size:
+                raise ValueError("fat Mach-O slice outside file")
             yield data[off:off + size]
         return
     yield data
@@ -139,31 +141,44 @@ def _cdhash_one(slice_data):
         raise ValueError("not a 64-bit little-endian Mach-O slice: %#x" % magic)
     ncmds = struct.unpack_from("<I", slice_data, 16)[0]
     p = 32
+    end = len(slice_data)
     sig = None
     for _ in range(ncmds):
+        if p + 8 > end:
+            raise ValueError("truncated load command")
         cmd, size = struct.unpack_from("<II", slice_data, p)
-        if size < 8:
+        if size < 8 or size > end - p:
             raise ValueError("bad load command size")
         if cmd == LC_CODE_SIGNATURE:
+            if size < 16:
+                raise ValueError("truncated LC_CODE_SIGNATURE")
             sig = struct.unpack_from("<II", slice_data, p + 8)
             break
         p += size
     if sig is None:
         raise ValueError("no LC_CODE_SIGNATURE")
     dataoff, datasize = sig
-    blob = slice_data[dataoff:dataoff + datasize]
-    if len(blob) != datasize:
+    if dataoff > end or datasize > end - dataoff:
         raise ValueError("code signature overruns slice")
+    blob = slice_data[dataoff:dataoff + datasize]
+    if len(blob) < 12:
+        raise ValueError("short embedded-signature SuperBlob")
     smagic, _, count = struct.unpack_from(">III", blob, 0)
     if smagic != CSMAGIC_EMBEDDED_SIGNATURE:
         raise ValueError("not an embedded-signature SuperBlob")
+    if count > (len(blob) - 12) // 8:
+        raise ValueError("SuperBlob index overruns signature")
     cdir = None
     for i in range(count):
         btype, boff = struct.unpack_from(">II", blob, 12 + i * 8)
         if btype == 0:                      # CSSLOT_CODEDIRECTORY
+            if boff + 8 > len(blob):
+                raise ValueError("CodeDirectory header overruns signature")
             cmagic, clen = struct.unpack_from(">II", blob, boff)
             if cmagic != CSMAGIC_CODEDIRECTORY:
                 raise ValueError("bad CodeDirectory magic")
+            if clen < 44 or clen > len(blob) - boff:
+                raise ValueError("CodeDirectory length out of range")
             cdir = blob[boff:boff + clen]
             break
     if cdir is None:
@@ -179,7 +194,8 @@ def _cdhash_one(slice_data):
 
 
 def cdhashes(path):
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     out = []
     for sl in _slices(data):
         out.append(_cdhash_one(sl))

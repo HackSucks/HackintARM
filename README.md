@@ -55,7 +55,7 @@ macOS loads.
 | **Gatehouse** | The UEFI bootloader: graphical boot picker, EFI chainloader, startup sound, macOS kernel handoff. |
 | **Trestle** | The platform layer. Supplies the devices and PCIe layout macOS expects. |
 | **Lantern** | The graphics bridge. Turns macOS's graphics protocol into Vulkan on your real GPU. |
-| **lantern-service** | A small Linux helper that owns the GPU and screen on real boards. |
+| **lantern-service** | A small Linux guest that owns the GPU, display scanout and rendering. |
 | **Kexts** | Little macOS drivers that Gatehouse adds at boot. |
 | **Machines** | One description file per supported board. |
 
@@ -80,6 +80,8 @@ It fetches the service and GPU build inputs, builds the Linux service, the
 reims-vgpu library and the injected kexts, downloads the restore image, and
 assembles the disk and ESP. Choose **Run** and it boots the result in QEMU.
 When macOS comes up, sign in with username `nvme` and password `nvme`.
+The standalone `lantern/host` launcher is legacy; the co-located service is
+what the wizard and default harness use.
 
 The first boot can take a long time, so a spinner or a black screen usually
 means it's still working rather than stuck.

@@ -66,5 +66,31 @@ with `machines/$TARGET/kernel.fragment`.
       QEMU `virt` it reports `wakeups:0` idle and RSS ~3.8 MiB.  Frame-submit
       p99 needs a real submit path (a target with a Vulkan ICD)
 
-The kernel is 3.70 MiB today: under the 4 MiB hard gate but over the 3 MiB
+The kernel is about 3.9 MiB today: under the 4 MiB hard gate but over the 3 MiB
 target, so `check-sizes` warns.  Trimming it is a target-by-target job.
+
+## Display and rendering options
+
+The service's KMS scanout is owned by `/init`.  Useful kernel command-line
+options (passed through `SVCBOOTARGS=` or the service DTB):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lantern_mode=WxH` | panel preferred mode | Pick this connector mode when the display offers it |
+| `lantern_scale=fit\|stretch` | `fit` | Preserve aspect ratio with letterbox/pillarbox bars, or stretch to fill the scanout |
+| `lantern_bg=RRGGBB` | `000000` | Colour of the letterbox/pillarbox bars |
+| `service_counters=1` | off | Start the runtime-counter reporter in the background (does not block the GPU consumer) |
+| `service_exact=...` | `pipeline_waits` | Override `REIMS_VGPU_EXACT` (for example `all`) when diagnosing software-rendering differences |
+
+The service now handles a guest mode change dynamically: it retargets the
+reims frame target to the guest's new size and scales it into the KMS scanout
+instead of dropping frames or leaving stale borders.  The pre-present boot
+framebuffer is also fitted at its own resolution, so a firmware framebuffer
+that differs from the scanout mode is scaled rather than cropped.  The display
+physical size reported to the guest keeps the panel's diagonal while matching
+the chosen mode's aspect, so macOS derives the right desktop scale.
+
+`make -C service test-scale` runs the host-side geometry/scaling tests.
+
+The standalone `lantern/host` process is legacy: the supported path is the
+co-located service described here.

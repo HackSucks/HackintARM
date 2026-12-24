@@ -21,7 +21,9 @@ is not a hang.
 Raspberry Pi 5 is a bare-metal bring-up target: there is no QEMU command line
 for it.  Build with machine=pi5 to produce build/bnr/combined.img (the macOS
 disk) and build/esp.img (the FAT32 UEFI ESP containing
-\EFI\BOOT\BOOTAA64.EFI).  The Pi 5's UEFI firmware boots the ESP; the macOS
+\EFI\BOOT\BOOTAA64.EFI).  The machine option defaults to auto, which follows
+the machine recorded by the last Build step; the image path also follows the
+last build output unless you override it.  The Pi 5's UEFI firmware boots the ESP; the macOS
 disk and ESP can be on separate SD/USB/NVMe devices.  This step verifies the
 images and either writes them to the two devices you name (after confirm=yes)
 or prints the exact install commands.  No physical Pi 5 boot has been
@@ -36,14 +38,15 @@ default = qemu
 [option machine]
 type = choice
 label = Machine
-choices = qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (bring-up, untested), rk3588 | RK3588 (planned)
-default = qemu-virt
+choices = auto | Use the last built machine, qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (bring-up, untested), rk3588 | RK3588 (planned)
+default = auto
+help = auto follows the machine recorded by the last Build step.
 
 [option image]
 type = path
 label = Image
 default = build/bnr/combined.img
-help = Root disk image; this should match the build stage's out option.
+help = Root disk image; the default follows the last Build step's out option.
 when = target == qemu
 
 [option cpus]
@@ -112,9 +115,17 @@ title = Boot under QEMU
 when = target == qemu
 interactive = yes
 run:
-    [ "$OPT_MACHINE" = qemu-virt ] || bnr_die "QEMU target currently boots only machine qemu-virt (selected: $OPT_MACHINE)"
+    machine="$OPT_MACHINE"
+    if [ "$machine" = auto ]; then
+      if [ -s build/bnr/machine ]; then machine=$(cat build/bnr/machine); else machine=qemu-virt; fi
+    fi
+    [ "$machine" = qemu-virt ] || bnr_die "QEMU target currently boots only machine qemu-virt (selected: $machine)"
     [ -f build/esp.img ] || bnr_die "build/esp.img missing; run the build step first"
-    [ -f "$OPT_IMAGE" ] || bnr_die "root image missing: $OPT_IMAGE; run build or set run.image"
+    image="$OPT_IMAGE"
+    if [ "$image" = build/bnr/combined.img ] && [ -s build/bnr/out ]; then
+      image=$(cat build/bnr/out)
+    fi
+    [ -f "$image" ] || bnr_die "root image missing: $image; run build or set run.image"
     FW="${FW_CODE:-/usr/share/edk2/aarch64/QEMU_EFI.fd}"
     for f in "$FW" /usr/share/AAVMF/AAVMF_CODE.fd \
              /usr/share/qemu-efi-aarch64/QEMU_EFI.fd; do
@@ -122,8 +133,8 @@ run:
     done
     [ -f "$FW" ] || bnr_die "EDK2 AAVMF firmware not found; install qemu-efi-aarch64 or set FW_CODE="
     MODE="$OPT_MODE" DISPLAY_MODE="$OPT_DISPLAY" QEMU_EXTRA="$OPT_QEMU_EXTRA" \
-      ROOTIMG="$OPT_IMAGE" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
-      MACHINE="$OPT_MACHINE" FW_CODE="$FW" \
+      ROOTIMG="$image" ROOTFMT=raw CPUS="$OPT_CPUS" MEM="$OPT_MEM" \
+      MACHINE="$machine" FW_CODE="$FW" \
       TB_SIZE=2048 INPUT=usb ./boot_lantern.sh
 
 [step bare]
@@ -131,18 +142,24 @@ title = Pi 5 bare-metal install hand-off
 when = target == bare
 interactive = yes
 run:
-    if [ "$OPT_MACHINE" = pi5 ]; then
-      [ -f build/bnr/combined.img ] || bnr_die "build/bnr/combined.img missing; build with machine=pi5 first"
+    machine="$OPT_MACHINE"
+    if [ "$machine" = auto ]; then
+      if [ -s build/bnr/machine ]; then machine=$(cat build/bnr/machine); else machine=pi5; fi
+    fi
+    image=build/bnr/combined.img
+    if [ -s build/bnr/out ]; then image=$(cat build/bnr/out); fi
+    if [ "$machine" = pi5 ]; then
+      [ -f "$image" ] || bnr_die "macOS disk image missing: $image; build with machine=pi5 first"
       [ -f build/esp.img ] || bnr_die "build/esp.img missing; build with machine=pi5 first"
       if [ -n "$OPT_DISK" ] || [ -n "$OPT_ESP" ]; then
         [ "$OPT_CONFIRM" = yes ] || bnr_die "set confirm=yes to write $OPT_DISK $OPT_ESP (irreversible)"
-        tools/bnr/pi5-install.sh --disk "$OPT_DISK" --esp "$OPT_ESP" --yes
+        DISK_IMG="$image" tools/bnr/pi5-install.sh --disk "$OPT_DISK" --esp "$OPT_ESP" --yes
       else
-        tools/bnr/pi5-install.sh --check
+        DISK_IMG="$image" tools/bnr/pi5-install.sh --check
       fi
-    elif [ "$OPT_MACHINE" = rk3588 ]; then
+    elif [ "$machine" = rk3588 ]; then
       bnr_die "RK3588 is still a planned machine description; no board launcher or images exist yet"
     else
-      bnr_log "No bare-metal launcher for machine $OPT_MACHINE; use target=qemu for QEMU virt"
+      bnr_log "No bare-metal launcher for machine $machine; use target=qemu for QEMU virt"
       printf '\n  Restart and Good luck!\n\n'
     fi

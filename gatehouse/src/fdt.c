@@ -29,6 +29,7 @@
 /* FDT header fields are big-endian, at fixed offsets from the blob base. */
 #define FDT_OFF_STRUCT  8u
 #define FDT_OFF_STRINGS 12u
+#define FDT_OFF_SIZE_STRINGS 32u
 #define FDT_SIZE_STRUCT 36u
 
 static u32 fdt_rd32(const u8 *p)
@@ -51,8 +52,24 @@ static const u8 *fdt_after_name(const u8 *p, const u8 *end)
 {
 	while (p < end && *p)
 		p++;
+	if (p >= end)
+		return 0;			/* unterminated name */
 	p++;				/* the NUL */
 	return (const u8 *)(((u64)p + 3) & ~3ull);
+}
+
+/* Compare a property name in the strings block without trusting nameoff. */
+static int fdt_streq_at(const u8 *strs, u32 size, u32 off, const char *want)
+{
+	u32 i;
+
+	if (off >= size)
+		return 0;
+	for (i = 0; want[i]; i++) {
+		if (off + i >= size || strs[off + i] != (u8)want[i])
+			return 0;
+	}
+	return off + i < size && strs[off + i] == 0;
 }
 
 int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
@@ -60,51 +77,73 @@ int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
 {
 	const u8 *hdr = dt;
 	const u8 *p, *end, *strs;
+	u32 total, off_struct, off_strings, size_struct, size_strings;
 	u32 depth = 0;
 	int in_node = 0;
 
-	if (!dt || fdt_rd32(hdr) != FDT_MAGIC)
+	if (!dt || !node_name || !prop || (!val && len) ||
+	    fdt_rd32(hdr) != FDT_MAGIC)
 		return -1;
 
-	p = hdr + fdt_rd32(hdr + FDT_OFF_STRUCT);
-	end = p + fdt_rd32(hdr + FDT_SIZE_STRUCT);
-	strs = hdr + fdt_rd32(hdr + FDT_OFF_STRINGS);
+	total = fdt_rd32(hdr + 4);
+	off_struct = fdt_rd32(hdr + FDT_OFF_STRUCT);
+	off_strings = fdt_rd32(hdr + FDT_OFF_STRINGS);
+	size_strings = fdt_rd32(hdr + FDT_OFF_SIZE_STRINGS);
+	size_struct = fdt_rd32(hdr + FDT_SIZE_STRUCT);
+	if (total < 40 || off_struct > total || off_strings > total ||
+	    size_struct > total - off_struct ||
+	    size_strings > total - off_strings)
+		return -1;
+
+	p = hdr + off_struct;
+	end = p + size_struct;
+	strs = hdr + off_strings;
 
 	while (p + 4 <= end) {
 		u32 tok = fdt_rd32(p);
 
 		p += 4;
 		if (tok == FDT_BEGIN_NODE) {
-			const char *name = (const char *)p;
+			const u8 *name = p;
+			const u8 *next = fdt_after_name(p, end);
 
-			p = fdt_after_name(p, end);
+			if (!next || next > end)
+				return -1;
+			p = next;
 			depth++;
 			/* The root is itself a node (depth 1, empty name), so
 			 * the top-level nodes -- whose properties we patch -- are
 			 * at depth 2.  A deeper child's properties are not ours. */
-			in_node = (depth == 2) &&
-			    fdt_streq(name, node_name);
+			if (depth == 2)
+				in_node = fdt_streq((const char *)name, node_name);
+			else if (depth == 1)
+				in_node = 0;
 		} else if (tok == FDT_END_NODE) {
+			if (depth == 2)
+				in_node = 0;
 			if (depth)
 				depth--;
-			in_node = 0;
 		} else if (tok == FDT_PROP) {
 			u32 plen, nameoff;
-			const u8 *data;
+			const u8 *data, *next;
 
 			if (p + 8 > end)
 				return -1;
 			plen = fdt_rd32(p);
 			nameoff = fdt_rd32(p + 4);
 			data = p + 8;
-			p = (const u8 *)(((u64)(data + plen) + 3) & ~3ull);
-			if (p > end)
+			if (plen > (u64)(end - data))
 				return -1;
-			if (in_node &&
-			    fdt_streq((const char *)(strs + nameoff), prop)) {
+			next = (const u8 *)(((u64)(data + plen) + 3) & ~3ull);
+			if (next > end)
+				return -1;
+			p = next;
+			if (in_node && depth == 2 &&
+			    fdt_streq_at(strs, size_strings, nameoff, prop)) {
 				if (plen != len)
 					return -1;
-				gh_memcpy((void *)data, val, len);
+				if (len)
+					gh_memcpy((void *)data, val, len);
 				return 0;
 			}
 		} else if (tok == FDT_NOP) {

@@ -1,7 +1,7 @@
 # Architecture
 
 HackintARM is a small AArch64 platform stack underneath a stock macOS VMApple
-kernel collection. This page describes the components and the boot flow.
+kernel collection. Here's how a boot flows through it.
 
 ## Boot flow
 
@@ -24,29 +24,29 @@ EDK2 / UEFI firmware
 ```
 
 Gatehouse runs at EL2 on QEMU (`virtualization=on`) and on a board. It builds
-the platform's stage-2 translation and trap vectors before handing control to
-XNU at EL1. Trestle remains resident at EL2 to service traps, emulate devices
-and schedule the service guest.
+stage-2 translation and trap vectors before handing XNU control at EL1.
+Trestle stays resident at EL2 to service traps, emulate devices and schedule
+the service guest.
 
 ## Components
 
 ### Gatehouse (`gatehouse/`)
 
-The UEFI bootloader. Its responsibilities:
+The UEFI bootloader. It:
 
-- read the optional `\gatehouse\config.txt`;
-- build the Apple device tree (ADT) from the selected machine description;
-- set up NVRAM and the static trust cache;
-- load the kernel collection and apply version-independent in-memory fixups
-  (located by symbols and instruction shapes, not hardcoded addresses);
-- inject freestanding kexts into an in-memory auxiliary kernel collection;
-- load `lantern-service` (kernel, initramfs, device tree) into a reserved RAM
-  window when `service=1`;
-- run incremental 16K→4K shadow page tables when the CPU lacks 16K stage-1
-  support (automatic; completely inactive on 16K-capable CPUs);
-- install Trestle at EL2 and jump to XNU.
+- reads optional `\gatehouse\config.txt`;
+- builds the Apple device tree (ADT) from the selected machine description;
+- sets up NVRAM and the static trust cache;
+- loads the kernel collection and applies version-independent in-memory fixups
+  (located by symbols/instruction shapes, not hardcoded addresses);
+- injects freestanding kexts into an in-memory auxiliary kernel collection;
+- loads `lantern-service` (kernel, initramfs, DTB) into a reserved RAM window
+  when `service=1`;
+- runs incremental 16K→4K shadow page tables when the CPU lacks 16K stage-1
+  support (automatic; inactive on 16K-capable CPUs);
+- installs Trestle at EL2 and jumps to XNU.
 
-The on-disk kernel collection and the macOS disk are never modified.
+The kernel collection and macOS disk are never modified on disk.
 
 ### Trestle (`trestle/`)
 
@@ -62,7 +62,7 @@ The platform library at EL2. It provides:
 ### Lantern (`lantern/`) and lantern-service (`service/`)
 
 Lantern implements the VMApple paravirtual GPU contract used by the stock
-`AppleParavirtGPU` and `AppleParavirtIOSurface` kexts. It is split into:
+`AppleParavirtGPU` and `AppleParavirtIOSurface` kexts. It splits into:
 
 - **Guest-facing side** (`gatehouse/src/lantern.c`, stage 2): two MMIO windows
   (`gfx`, `iosurface-mapper`), trap routing and interrupt injection.
@@ -70,10 +70,13 @@ Lantern implements the VMApple paravirtual GPU contract used by the stock
   resources, IOSurfaces and display state.
 - **Transport**: the co-located Linux guest (`lantern-service`), which runs
   reims-vgpu over a shared-memory mailbox and presents frames through KMS.
-  A standalone host transport (`HOST=1`) also exists for diagnostics.
+  The standalone `lantern/host` launcher (`HOST=1`) is legacy/diagnostic only.
 
-On QEMU, `lantern-service` uses Mesa lavapipe as its software Vulkan ICD.
-On physical boards, the service would use the target's Vulkan driver.
+On QEMU, `lantern-service` uses Mesa lavapipe as its software Vulkan ICD. On
+physical boards it uses the target's Vulkan driver (Pi 5: V3DV). The service
+handles guest mode changes and scales/letterboxes frames into the scanout, and
+can report its physical display size with the mode's aspect so macOS picks a
+sensible desktop scale.
 
 ### Kexts (`kexts/`)
 
@@ -86,54 +89,54 @@ Small freestanding Mach-O kernel extensions injected at boot:
 | `TrestleSEP` | Seeds AppleKeyStore's cached XART decision for the software path |
 
 The injector supports up to 8 kexts, 16 segments each and a 64 MiB appended
-region. See the repository's `docs/kexts.md` for the ABI and PAC rules.
+region. See `docs/kexts.md` for the ABI and PAC rules.
 
 ### Machines (`machines/`)
 
-One directory per machine, containing `machine.toml` plus the service's
-configuration. A machine description is the single source of truth for:
+One directory per machine, holding `machine.toml` plus the service's config.
+It's the single source of truth for:
 
 - identity strings;
 - SoC base, DRAM template, timebase;
 - GIC version and CPU topology;
 - device windows (UART, RTC, PCIe, AES/XART, Lantern windows);
-- QEMU launch facts (`[boot]`) for the QEMU machines.
+- QEMU launch facts (`[boot]`) for QEMU machines.
 
-Gatehouse and Trestle are built for **one** machine at a time. See
+Gatehouse and Trestle build for **one** machine at a time. See
 [Machines & Boards](machines.md).
 
 ## Memory and the co-located service
 
 With `service=1`, Gatehouse reserves a 1 GiB RAM window for `lantern-service`
 below the GPU carveout and trims XNU's memory to end where that window begins.
-Both guests share the same stage-2 tables: DRAM is Normal memory and everything
+Both guests share the same stage-2 tables: DRAM is Normal memory, everything
 else is Device memory. On 4K-only CPUs, XNU's page-table pages are additionally
 mapped read-only so PTE updates trap to EL2 and update the 4K shadow mirror
 incrementally; the service guest and 16K-capable CPUs never use those traps.
 
 The service runs on the first core above XNU's with `overcommit=0`; with
-`overcommit=1` (the default) it is a single vCPU context time-shared on XNU's
+`overcommit=1` (the default) it's a single vCPU context time-shared on XNU's
 cores. It yields at `WFI`, Lantern doorbells, idle-time borrowing and the
 `Stevedore` HVC. A slice ends when the service parks, an XNU interrupt is
 pending, or the `svc-quantum` timer expires.
 
-The xART seed blob is kept in a reserved window and mirrored by the service to
-the durable `build/xart.img` raw virtio-blk device, so the guest keystore
+The xART seed blob lives in a reserved window and is mirrored by the service
+to the durable `build/xart.img` raw virtio-blk device, so the guest keystore
 survives reboots.
 
 ## Trust model
 
 - Apple's files are never changed on disk.
-- Kernel fixups and PAC rewriting happen in memory, on resident pages, as code
+- Kernel fixups and PAC rewriting happen in memory on resident pages as code
   executes.
 - Trust-cache and code-signing policy still apply to normal app launches; only
-  the page-integrity checks for pages rewritten by HackintARM are answered.
+  page-integrity checks for pages rewritten by HackintARM are answered.
 - No SEP-backed device key exists. Local login and the desktop work; Apple
   activation/iCloud/iMessage do not.
 
-## More detail
+## Want the deep dive?
 
-The repository's developer docs go deeper:
+The repo's developer docs go further:
 
 - [Boot and bring-up record](https://github.com/HackSucks/HackintARM/blob/experimental/docs/bringup.md)
 - [Lantern](https://github.com/HackSucks/HackintARM/blob/experimental/docs/lantern.md)

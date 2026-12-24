@@ -20,8 +20,9 @@ b'YZ'.  We therefore scan for a footer that is immediately followed by a
 plausible next header + .xz magic, and cut there.  Every chunk is then
 decoded as an independent .xz stream.
 
-Usage:  pbzx.py PAYLOAD > out.cpio
+Usage:  pbzx.py [PAYLOAD] [-o out.cpio] [-q]
 """
+import argparse
 import sys
 import struct
 import lzma
@@ -32,10 +33,12 @@ XZ_FOOTER = b"YZ"
 
 def iter_streams(data: bytes):
     """Yield each embedded .xz stream (bytes) in order."""
-    if data[:4] != b"pbzx":
+    if len(data) < 12 or data[:4] != b"pbzx":
         raise ValueError("not a pbzx payload")
     n = len(data)
     pos = 28  # 4 magic + 8 flags + first 16-byte chunk header
+    if pos >= n:
+        return
     while pos < n:
         # Find the next xz footer that is followed by another chunk header.
         cut = -1
@@ -57,30 +60,46 @@ def iter_streams(data: bytes):
 
 
 def main() -> int:
-    src = sys.argv[1] if len(sys.argv) > 1 else None
-    f = open(src, "rb", buffering=0) if src else sys.stdin.buffer
-    data = f.read()
-    out = sys.stdout.buffer
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("input", nargs="?", help="pbzx file (default: stdin)")
+    ap.add_argument("-o", "--out", help="output file (default: stdout)")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="do not print the chunk summary")
+    args = ap.parse_args()
+
+    if args.input:
+        with open(args.input, "rb", buffering=0) as f:
+            data = f.read()
+    else:
+        data = sys.stdin.buffer.read()
+    out = open(args.out, "wb") if args.out else sys.stdout.buffer
     chunks = 0
     total = 0
-    for stream in iter_streams(data):
-        # tolerate up to a little trailing padding; xz ignores garbage after
-        # the final stream footer only if we strip it ourselves.
-        dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
-        try:
-            blob = dec.decompress(stream)
-        except lzma.LZMAError:
-            # trim trailing zeros then retry
-            trimmed = stream.rstrip(b"\x00")
+    try:
+        for stream in iter_streams(data):
+            # tolerate up to a little trailing padding; xz ignores garbage
+            # after the final stream footer only if we strip it ourselves.
             dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
-            blob = dec.decompress(trimmed)
-        # a stream may itself contain concatenated members
-        while not dec.eof and dec.needs_input is False:
-            blob += dec.decompress(b"")
-        out.write(blob)
-        chunks += 1
-        total += len(blob)
-    sys.stderr.write("pbzx: chunks=%d out=%d bytes\n" % (chunks, total))
+            try:
+                blob = dec.decompress(stream)
+            except lzma.LZMAError:
+                trimmed = stream.rstrip(b"\x00")
+                dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+                blob = dec.decompress(trimmed)
+            # drain any buffered output without spinning if no progress is made
+            while not dec.eof and not dec.needs_input:
+                extra = dec.decompress(b"")
+                if not extra:
+                    break
+                blob += extra
+            out.write(blob)
+            chunks += 1
+            total += len(blob)
+    finally:
+        if args.out:
+            out.close()
+    if not args.quiet:
+        sys.stderr.write("pbzx: chunks=%d out=%d bytes\n" % (chunks, total))
     return 0
 
 

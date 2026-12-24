@@ -30,7 +30,10 @@ WAITTYPE = {
 }
 
 def parse(path, debug=False):
-    b = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        b = f.read()
+    if len(b) < 16:
+        raise SystemExit("%s: too short to be a stackshot" % path)
     print("file=%s size=%d magic=%#x" % (path, len(b), u32(b, 0)))
     off = 16
     items = 0
@@ -39,17 +42,22 @@ def parse(path, debug=False):
     debug_items = []
     while off + 16 <= len(b):
         t = u32(b, off); sz = u32(b, off+4); fl = u64(b, off+8)
-        if debug_items is not None and len(debug_items) < 40:
+        if len(debug_items) < 40:
             debug_items.append((off, t, sz, fl))
         if t == 0xf19158ed:
             break
+        if sz > len(b) - off - 16:
+            sz = len(b) - off - 16
         data = b[off+16:off+16+sz]
         real = sz - (fl & 0xf) if (fl & 0x80) else sz
+        if real < 0:
+            real = 0
         if 0x20 <= t <= 0x2f:
             etype = (fl >> 32) & 0xffffffff
             count = fl & 0xffffffff
             esz = (sz // count) if count else 0
-            if etype in (0x90a,0x90b,0x90c,0x90d,0x913,0x914,0x915,0x916) and cur_pid is not None and cur_tid is not None:
+            if etype in (0x90a,0x90b,0x90c,0x90d,0x913,0x914,0x915,0x916) and \
+               cur_pid is not None and cur_tid is not None and cur_pid in tasks:
                 frames = []
                 for i in range(count):
                     o = i*esz
@@ -71,13 +79,11 @@ def parse(path, debug=False):
                 tasks[cur_pid]['comm'] = cur_comm
             elif t == 0x906 and real >= 8:
                 cur_tid = u64(data, 0)
-            elif t == 0x909 and cur_pid is not None and cur_tid is not None:
+            elif t == 0x909 and cur_pid is not None and cur_tid is not None and cur_pid in tasks:
                 tasks[cur_pid]['names'][cur_tid] = cstr(data, 0, real)
-            elif t == 0x91d and cur_pid is not None and cur_tid is not None:
-                if real >= 32:
-                    owner=u64(data,0); waiter=u64(data,8); ctx=u64(data,16); wt=data[24]
-                else:
-                    owner=u64(data,0); waiter=u64(data,8); ctx=u64(data,16); wt=data[24] if real>24 else 0
+            elif t == 0x91d and cur_pid is not None and cur_tid is not None and cur_pid in tasks and real >= 24:
+                owner=u64(data,0); waiter=u64(data,8); ctx=u64(data,16)
+                wt=data[24] if real > 24 else 0
                 tasks[cur_pid]['wait'][cur_tid] = (owner,waiter,ctx,wt)
         off = align16(off+16+sz)
         items += 1
@@ -89,10 +95,13 @@ def parse(path, debug=False):
     return tasks
 
 if __name__ == '__main__':
-    dbg = '-d' in sys.argv
-    path = [a for a in sys.argv[1:] if a != '-d'][0]
+    args = [a for a in sys.argv[1:] if a != '-d']
+    if not args:
+        sys.exit("usage: parse_stackshot.py [-d] FILE [COMM ...]")
+    dbg = '-d' in sys.argv[1:]
+    path = args[0]
     tasks = parse(path, debug=dbg)
-    want = [a for a in sys.argv[1:] if a != '-d'][1:] if len(sys.argv) > 2 else []
+    want = args[1:]
     for pid, info in sorted(tasks.items(), key=lambda kv: (kv[0] is None, kv[0])):
         comm = info.get('comm','')
         if want:

@@ -50,6 +50,31 @@ if [ -n "$IPSW_FILE" ]; then
 	command -v unzip >/dev/null 2>&1 || die "unzip is required for a local IPSW"
 fi
 
+# Switching IPSW build/source must not silently mix outputs from the previous
+# image with the new manifest: drop derived files when the source identity
+# changes (inputs like ipsw.url/ipsw.path/BuildManifest stay).  Re-running the
+# same source keeps everything, so interrupted runs still resume.
+source_id="build=${BUILD:-} version=${VERSION:-} url=$IPSW_URL file=$IPSW_FILE"
+if [ -n "$IPSW_FILE" ] && [ -e "$IPSW_FILE" ]; then
+	source_id="$source_id stat=$(stat -c '%s:%Y' "$IPSW_FILE" 2>/dev/null || echo missing)"
+fi
+source_id="$source_id manifest=$(sha256sum "$WORK/members.env" | awk '{print $1}')"
+prev_id=""
+[ -f "$WORK/.prepare-source" ] && prev_id=$(cat "$WORK/.prepare-source" 2>/dev/null || true)
+if [ -n "$prev_id" ] && [ "$prev_id" != "$source_id" ]; then
+	echo "prepare: IPSW source changed; clearing derived files in $WORK"
+	rm -rf -- "$WORK/root.dmg" "$WORK/systemos.dmg" "$WORK/appos.dmg" \
+		"$WORK/rosettaos.dmg" "$WORK/basesystem.dmg" \
+		"$WORK/kernelcache.release.vma2" "$WORK/trustcache.release.vma2" \
+		"$WORK/kernel.kc" "$WORK/trustcache.done" "$WORK/lss.dylib" \
+		"$WORK/isc.img" "$WORK/dyld" \
+		"$WORK"/systemos.root_hash "$WORK"/appos.root_hash \
+		"$WORK"/systemos.trustcache "$WORK"/appos.trustcache \
+		"$WORK"/*.aea "$WORK"/*.part "$WORK"/*.part.state "$WORK"/*.part.state.tmp
+fi
+printf '%s\n' "$source_id" > "$WORK/.prepare-source.part"
+mv -f "$WORK/.prepare-source.part" "$WORK/.prepare-source"
+
 fetch() { # fetch MEMBER OUT
 	local name=$1 out=$2
 	if [ -s "$out" ]; then

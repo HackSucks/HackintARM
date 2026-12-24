@@ -1,71 +1,60 @@
 # Hardware Requirements
 
-This page covers two different things:
+There are two different checklists here:
 
-1. what the **host machine** needs to build and run the QEMU reference target;
-2. what a **physical AArch64 board** must provide for a future native port.
+1. what your **host machine** needs to build and run the QEMU target;
+2. what a **physical AArch64 board** needs before a native port is realistic.
 
 !!! info "Only QEMU `virt` boots today"
 
-    The physical-board requirements below are the hardware floor for the
-    documented porting path. They are not a list of boards that boot right now.
-    See [Supported Devices](supported-devices.md) for current status.
+    The board section is the hardware floor for the porting path, not a list of
+    boards that work right now. See [Supported Devices](supported-devices.md).
 
-## Host requirements (QEMU reference target)
+## Host (QEMU reference target)
 
-### Minimum and recommended
-
-| Item | Minimum | Recommended | Notes |
+| Item | Minimum | Nice to have | Notes |
 |---|---:|---:|---|
-| CPU | x86-64 Linux host with at least 4 cores | 8+ cores | QEMU uses **TCG** software emulation; no KVM or Arm host is required. |
-| RAM | 8 GiB | 16 GiB | Guest uses 4–8 GiB; the default is 6 GiB. Host QEMU and TCG translation cache need headroom. |
-| Free disk | ~60 GiB | 100 GiB | Decrypted root is ~13.4 GiB, other IPSW images are several GiB, and the default combined disk container is 40 GiB. |
-| GPU / display | Any Linux desktop or X/Wayland session | Working Vulkan/OpenGL stack | QEMU opens an SDL window; the guest's software Vulkan ICD (lavapipe) runs inside `lantern-service`. |
-| Network | Required for the first build | — | Downloads Linux, musl, lavapipe packages, Rust crates and IPSW members. |
-| OS | Linux | Debian/Ubuntu 24.04, or another modern Linux | macOS/Windows hosts are not supported by the build scripts. |
+| CPU | x86-64 Linux, 4 cores | 8+ cores | QEMU uses **TCG** software emulation. No KVM or Arm host needed. |
+| RAM | 8 GiB | 16 GiB | Guest uses 4–8 GiB (6 GiB default); QEMU and TCG cache need headroom. |
+| Free disk | ~60 GiB | 100 GiB | Decrypted root is ~13.4 GiB, other images add a few GiB, default combined disk is 40 GiB. |
+| Display | Any Linux desktop / X11 / Wayland | Working Vulkan/OpenGL | QEMU opens an SDL window; lavapipe runs inside `lantern-service`. |
+| Network | Needed for first build | — | Downloads Linux, musl, lavapipe, Rust crates and IPSW members. |
+| OS | Linux | Debian/Ubuntu 24.04 or similar | macOS/Windows build hosts aren't supported by the scripts. |
 
-!!! note "Why TCG?"
+!!! note "Why is it slow?"
 
-    The QEMU target is `aarch64` running on an `x86-64` Linux host. QEMU
-    emulates the Arm CPU and GIC with TCG, so the first boot and first login
-    are slow — often tens of minutes. A black screen or spinner during this
-    time is usually progress, not a hang.
+    The QEMU target is `aarch64` on an `x86-64` Linux host. QEMU emulates the
+    Arm CPU and GIC with TCG, so first boot and first login can take tens of
+    minutes. A spinner or black screen is often progress, not a hang.
 
-### Host software and toolchain
+### Host tools
 
-`./buildnrun check` verifies most of these and prints the missing command with
-an install hint.
+`./buildnrun check` verifies most of these and tells you what's missing.
 
-| Tool | Used by | Package / notes |
+| Tool | Used for | Package / note |
 |---|---|---|
 | `qemu-system-aarch64` | Running the VM | `qemu-system-arm` on Debian/Ubuntu |
 | EDK2 AAVMF firmware | QEMU UEFI boot | `qemu-efi-aarch64`; `/usr/share/AAVMF/AAVMF_CODE.fd` or `/usr/share/edk2/aarch64/QEMU_EFI.fd` |
-| `python3` + `venv` | IPSW and build helpers | `python3`, `python3-venv`, `python3-pip`; `cryptography` and `lzfse` are installed automatically into `build/bnr/venv` if missing |
+| `python3` + `venv` | IPSW/build helpers | `python3`, `python3-venv`, `python3-pip`; `cryptography`/`lzfse` installed into `build/bnr/venv` if needed |
 | `go` | `tools/mkcombined`, `tools/mkisc` | `go` |
 | `make`, `bc`, `git`, `clang`, `lld`, `llvm-objcopy`, `llvm-ar` | Gatehouse, Trestle, service, kexts | `make`, `bc`, `git`, `clang`, `lld`, `llvm` |
-| `rsync` | Installing Linux uapi headers for the service | `rsync` |
-| `aarch64-linux-gnu-gcc` and binutils | Service kernel and musl sysroot | `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross` |
-| `rustc`, `cargo` with `aarch64-unknown-linux-musl` | reims-vgpu | Install with rustup, then `rustup target add aarch64-unknown-linux-musl` |
-| `aarch64-apple-darwin-ld` | Injected kexts | Built automatically from cctools-port source into `build/cctools` by `deps`; override with `LD=/path/to/ld64` if you already have one |
-| `cmake`, libuuid and libbsd development files | Building bundled libdispatch and cctools ld64 | `cmake`, `libbsd-dev`, `uuid-dev` (Fedora: `libbsd-devel`, `uuid-devel`; Arch: `libbsd`, `util-linux-libs`) |
-| `mcopy`, `mkfs.vfat` | Building the FAT32 ESP | `mtools`, `dosfstools` |
-| `curl`, `tar`, `unzip`, `cpio`, `gzip`, `xz`, `patch` | Downloads, archives and patches | Base Linux tools |
-| `Vulkan` runtime | Guest lavapipe / host display | `libvulkan1`, `vulkan-tools` (optional diagnostics) |
+| `rsync` | Linux uapi header install | `rsync` |
+| `aarch64-linux-gnu-gcc` + binutils | Service kernel, musl sysroot | `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross` |
+| `rustc`, `cargo` + `aarch64-unknown-linux-musl` | reims-vgpu | `rustup target add aarch64-unknown-linux-musl` |
+| `aarch64-apple-darwin-ld` | Injected kexts | Built from cctools-port source by `deps`; override with `LD=` if you have one |
+| `cmake`, libuuid/libbsd dev files | libdispatch + cctools ld64 | `cmake`, `libbsd-dev`, `uuid-dev` (Fedora: `libbsd-devel`, `uuid-devel`; Arch: `libbsd`, `util-linux-libs`) |
+| `mcopy`, `mkfs.vfat` | FAT32 ESP | `mtools`, `dosfstools` |
+| `curl`, `tar`, `unzip`, `cpio`, `gzip`, `xz`, `patch` | Downloads/archives/patches | Base Linux tools |
+| Vulkan runtime | Guest lavapipe / host display | `libvulkan1`, `vulkan-tools` (optional) |
 
 !!! note "cctools ld64 is built for you"
 
-    `ld64.lld` does not reliably implement `-kext` or the arm64e pointer-auth
-    relocations used by the injected kexts. The `deps` stage builds
-    cctools-port and its bundled libdispatch from source into `build/cctools`
-    (linking the host's libuuid and libbsd) and the kext/ESP scripts use that
-    linker automatically. You can still put another `aarch64-apple-darwin-ld`
-    on `PATH` or set `LD=/path/to/ld64` to override it. The build fails early
-    with a clear message if the linker or a cctools build dependency is
-    missing.
+    `ld64.lld` isn't a reliable stand-in for `-kext` and arm64e PAC relocations,
+    so `deps` builds cctools-port and its bundled libdispatch from source into
+    `build/cctools`, linking host libuuid/libbsd. You can still override with
+    `LD=/path/to/ld64`.
 
 ### Debian / Ubuntu setup
-
-Tested host family: Debian/Ubuntu 24.04.
 
 ```bash
 sudo apt-get update
@@ -80,54 +69,38 @@ sudo apt-get install -y --no-install-recommends \
   libvulkan1 vulkan-tools
 ```
 
-Rust is best installed through rustup so the musl target can be added:
+Rust is easiest through rustup:
 
 ```bash
 rustup target add aarch64-unknown-linux-musl
 ```
 
-If `rustup` is not installed, install Rust with rustup or your distro's
-packages and make sure `aarch64-unknown-linux-musl` is available to Cargo.
-
 ### Fedora / Arch notes
 
-Package names vary by distribution. You need the same commands listed in the
-table above. On Fedora, the QEMU binary is in `qemu-system-aarch64`, the
-firmware in `edk2-aarch64`, and cctools' library dependencies are
-`libbsd-devel` and `uuid-devel`; on Arch, look for `qemu-full` (or
+Package names vary, but you need the same commands. On Fedora, QEMU is
+`qemu-system-aarch64`, firmware is `edk2-aarch64`, and cctools deps are
+`libbsd-devel` + `uuid-devel`. On Arch, look for `qemu-full` (or
 `qemu-system-aarch64`), `edk2-aarch64`, `clang`, `lld`, `llvm`, `go`, `rust`,
 `cmake`, `rsync`, `libbsd`, `util-linux-libs`, `mtools`, `dosfstools` and
-`aarch64-linux-gnu-gcc`. Run `./buildnrun check` after installing; it tells
-you exactly which command or header is still missing.
+`aarch64-linux-gnu-gcc`. Run `./buildnrun check` afterwards.
 
-### Verify the host
+### Check the host
 
 ```bash
 ./buildnrun check
 ```
 
-A healthy output looks like:
+Healthy output looks like:
 
 ```text
 HackintARM: 5 plugin(s) loaded without errors
 
 deps  (1. Build service and tools)
   ok
-
-prepare  (2. Fetch IPSW)
-  ok
-
-build  (3. Build image)
-  ok
-
-flash  (4. Write to disk)
-  ok
-
-run  (5. Run)
-  ok
+...
 ```
 
-You can also inspect the firmware path directly:
+Also check the firmware path exists:
 
 ```bash
 ls /usr/share/edk2/aarch64/QEMU_EFI.fd \
@@ -136,75 +109,68 @@ ls /usr/share/edk2/aarch64/QEMU_EFI.fd \
 ```
 
 At least one must exist. `boot_lantern.sh` and the `run` plugin accept either
-Debian/Ubuntu AAVMF path.
+AAVMF path.
 
-## Guest requirements (QEMU reference target)
+## Guest resources (QEMU)
 
 | Resource | Supported | Notes |
 |---|---|---|
-| Guest RAM | 4G, 6G, 8G | `run` option `mem`; default **6G** |
-| vCPUs | 1–8 | `run` option `cpus`; default **6**. Under TCG, 4 vCPUs is often the fastest for the first boot. |
-| Root disk | Raw GPT image from `build` | Built at `build/bnr/combined.img` by default |
-| ESP | 512 MiB FAT32 `build/esp.img` | Built by the `build` stage |
+| RAM | 4G, 6G, 8G | `run.mem`; default **6G** |
+| vCPUs | 1–8 | `run.cpus`; default **6**. Under TCG, 4 is often fastest for first boot. |
+| Root disk | Raw GPT image from **Build** | `build/bnr/combined.img` |
+| ESP | 512 MiB FAT32 | `build/esp.img` |
 | Display | virtio-gpu on virtio-mmio, 1280×720 | One SDL window by default |
-| Input | QEMU xHCI + `usb-tablet` + `usb-kbd` | USB HID path, matching a future physical board |
-| Service guest | Linux 6.18 + musl + reims-vgpu + lavapipe | Built automatically by `buildnrun` |
-| Firmware | EDK2 AAVMF | Provided by the host |
+| Input | QEMU xHCI + `usb-tablet` + `usb-kbd` | USB HID, same shape a future board uses |
+| Service guest | Linux 6.18 + musl + reims-vgpu + lavapipe | Built by `buildnrun` |
+| Firmware | EDK2 AAVMF | From the host |
 
-!!! tip "8 GiB guest RAM"
+!!! tip "8G guest RAM"
 
-    The guest can be given 8G with `-s run.mem=8G`. On a host with exactly
-    8 GiB of RAM this will be tight because QEMU, the TCG translation cache and
-    the host desktop all need memory. Use 6G on 8 GiB hosts.
+    `-s run.mem=8G` works, but on an 8 GiB host it's tight because QEMU, the
+    TCG cache and your desktop all need memory. Stick with 6G on 8 GiB hosts.
 
 ## Hardware floor for physical boards
 
-This is the design target for taking HackintARM off QEMU and onto real AArch64
-hardware. See [Machines & Boards](../reference/machines.md) and the repository's
-`docs/baremetal.md` for the full porting guide.
+This is what a native port needs. See [Machines & Boards](../reference/machines.md)
+and the repo's `docs/baremetal.md` for the full porting guide.
 
-| Requirement | Why it is required | Notes |
+| Requirement | Why | Notes |
 |---|---|---|
-| AArch64 with **EL2** | XNU runs at EL1; Gatehouse/Trestle run at EL2 | Most modern AArch64 application SoCs have EL2 |
-| **16 KiB stage-1 granule, or 4K shadow support** | macOS arm64 userspace and XNU are 16K-only | Direct on 16K cores (check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default). 4K-only cores use Gatehouse's incremental 16K→4K shadow page tables automatically. |
-| PAC support, or a CPU the PAC patch path handles | System binaries are arm64e | Native PAuth (Armv9) needs no patch; Cortex-A76-class CPUs use the identity PAC rewriter. |
-| GICv2 or GICv3 | XNU's VMApple kernel binds `AppleARMGICv2` / `AppleARMGICv3` | No Apple AIC shim is needed for the VMApple kernel |
-| UEFI, or another way to start Gatehouse | The loader is a PE32+ UEFI application | Locked secure-boot SoCs are out |
-| Root storage controller | macOS needs its root disk before userland | A Trestle virtio-blk backend over NVMe/SATA/USB/SD is the planned shape |
-| Display / GPU with Vulkan | Lantern and `lantern-service` render through Vulkan | The service needs a working DRM/KMS + Vulkan stack on the target |
-| xHCI / USB HID or a native input driver | Usable desktop input | USB HID is preferred on SBCs/MiniPCs |
+| AArch64 with **EL2** | XNU runs at EL1; Gatehouse/Trestle at EL2 | Most modern app SoCs have EL2 |
+| **16 KiB stage-1, or 4K shadow support** | macOS arm64 is 16K-only | Direct on 16K cores (`ID_AA64MMFR0_EL1.TGran16`); 4K cores use Gatehouse's incremental shadow tables automatically |
+| PAC support or a CPU the PAC patch handles | System binaries are arm64e | Native PAuth needs no patch; A76-class uses the identity PAC rewriter |
+| GICv2 or GICv3 | XNU binds `AppleARMGICv2`/`v3` | No Apple AIC shim needed for the VMApple kernel |
+| UEFI or another way to start Gatehouse | Loader is a PE32+ UEFI app | Locked secure-boot SoCs are out |
+| Root storage controller | macOS needs its root disk before userland | Trestle virtio-blk backend over NVMe/SATA/USB/SD is the shape |
+| Display/GPU with Vulkan | Lantern + service render through Vulkan | Needs working DRM/KMS + Vulkan on the target |
+| xHCI/USB HID or native input | Usable desktop input | USB HID is preferred on SBCs/mini PCs |
 
-### Planned / test boards
+### Boards and status
 
 | Board | CPU | 16K | PAC | GIC | Status |
-|---|---|---|:---:|---|---|
-| **QEMU `virt`** | Emulated `max` | yes | emulated | GICv3 | <span class="status-ok">Supported reference target</span> |
+|---|---|---|:---:|---|---|---|
+| **QEMU `virt`** | Emulated `max` | yes | emulated | GICv3 | <span class="status-ok">Supported reference</span> |
 | **QEMU `virt` GICv2** | Emulated `max` | yes | emulated | GICv2 | <span class="status-partial">Developer test target</span> |
-| **Raspberry Pi 5** | 4× Cortex-A76 | yes | no (PAC patch path) | GIC-400 (GICv2) | <span class="status-partial">Bring-up code + image/install flow, untested on hardware</span> |
-| **Rockchip RK3588** | 4× Cortex-A76 + 4× Cortex-A55 | yes (A76) | no (PAC patch path) | GIC-600 (GICv3) | <span class="status-planned">Planned</span> |
-| **Snapdragon X Elite** | Oryon | yes | yes | GICv3 | <span class="status-planned">Planned / candidate</span> |
+| **Raspberry Pi 5** | 4× Cortex-A76 | yes | no (PAC patch) | GIC-400 (GICv2) | <span class="status-partial">Bring-up + install flow, untested on hardware</span> |
+| **Rockchip RK3588** | 4× A76 + 4× A55 | yes (A76) | no (PAC patch) | GIC-600 (GICv3) | <span class="status-planned">Planned</span> |
+| **Snapdragon X Elite** | Oryon | yes | yes | GICv3 | <span class="status-planned">Candidate</span> |
 | **Armv9 SBC/laptop** | Cortex-X2 / A7xx | yes | yes | GICv3 | <span class="status-planned">Ideal if available</span> |
-| **Kirin 710A tablet** | Cortex-A73/A53 | **no** | no | — | <span class="status-planned">Planned (4K shadow)</span> (no physical board yet) |
+| **Kirin 710A tablet** | Cortex-A73/A53 | **no** | no | — | <span class="status-planned">4K shadow path</span> |
 
-!!! warning "No board has booted macOS yet"
+!!! warning "No physical board has booted macOS yet"
 
-    The physical-board table describes the hardware filter and bring-up
-    status. The Raspberry Pi 5 has board detection, runtime CPU/ADT
-    rewriting, SD/NVMe storage, RP1 USB HID/mass-storage backends and a V3DV
-    service build written and simulator-tested, plus a Pi 5 image/install flow,
-    but the first real-board boot has not happened. USB support currently has
-    **no hub support**, at most four root-port mass-storage devices, and mass
-    storage uses **Bulk-Only Transport (no UAS)**. Do not buy hardware
-    expecting a ready-made HackintARM install today.
+    Pi 5 has board detection, runtime CPU/ADT rewriting, SD/NVMe storage, RP1
+    USB HID/mass-storage backends and a V3DV service build written and
+    simulator-tested, plus an image/install flow. It still needs its first real
+    boot. USB currently has **no hub support**, at most four root-port
+    mass-storage devices, and mass storage uses **Bulk-Only Transport (no
+    UAS)**. Don't buy hardware expecting a plug-and-play install today.
 
-## Compatibility summary
+## TL;DR compatibility
 
-- **Supported today:** x86-64 Linux host + QEMU `virt` + EDK2 AAVMF + macOS
+- **Works today:** x86-64 Linux host + QEMU `virt` + EDK2 AAVMF + macOS
   27.0/27.3 VMApple IPSW.
 - **Not supported:** Arm hosts, macOS/Windows build hosts, physical boards,
   audio/WiFi/Ethernet, laptop input.
-- **4K-only CPUs:** supported by Gatehouse's incremental shadow page tables
-  (automatic when `ID_AA64MMFR0_EL1.TGran16 == 0`), validated under QEMU with
-  `shadow=force`; no physical 4K-only board has been booted yet.
-- **Next hardware:** see [Supported Devices](supported-devices.md) and
-  [Machines & Boards](../reference/machines.md).
+- **4K-only CPUs:** covered by incremental shadow page tables, validated under
+  QEMU with `shadow=force`; no physical 4K-only board boot yet.
