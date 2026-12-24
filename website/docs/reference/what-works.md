@@ -45,7 +45,7 @@ unsupported.
 | On-the-fly boot-arg editor | <span class="status-ok">Working</span> | Hold E while pressing a macOS entry |
 | Startup sound (WAV/MP3) | <span class="status-partial">HDA validated under QEMU; I2S/TDM via `[audio]`</span> | `boot-chime=1`; `\startup.wav` or `\startup.mp3` |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | Single display port |
-| Host GPU passthrough | <span class="status-no">Not supported</span> | Guest uses lavapipe under QEMU |
+| GPU rendering | <span class="status-ok">Working</span> | `lantern-service` owns the GPU and serves macOS's PVG protocol through reims-vgpu; QEMU renders with lavapipe (no host-GPU passthrough), while physical boards use the target's real Vulkan GPU (Pi 5 V3DV bring-up). |
 
 ## Input and platform
 
@@ -53,7 +53,7 @@ unsupported.
 |---|---|---|
 | USB HID keyboard and mouse | <span class="status-ok">Working</span> | QEMU xHCI + `usb-kbd` + `usb-tablet` |
 | Serial console | <span class="status-ok">Working</span> | PL011; `build/run/serial-latest.log` |
-| SMP / multiple vCPUs | <span class="status-ok">Working</span> | Up to 8 vCPUs; 4–6 recommended |
+| SMP / multiple vCPUs | <span class="status-ok">Working</span> | 1–8 vCPUs in the QEMU harness; SoC ceiling is 16 physical cores. 4–6 recommended under TCG. |
 | GICv3 (QEMU `virt`) | <span class="status-ok">Working</span> | Default machine |
 | GICv2 path | <span class="status-partial">Developer target</span> | `qemu-virt-gicv2` |
 | PAC compatibility | <span class="status-ok">Working</span> | Identity PAC rewriter for non-PAuth CPUs |

@@ -38,7 +38,7 @@ machine description. See [Machines & Boards](../reference/machines.md).
 
 | Device | Implementation | Status | Notes |
 |---|---|---|---|
-| CPU | QEMU TCG `-cpu max,sve=off,sme=off,pauth-impdef=on` | <span class="status-ok">Supported</span> | 1–8 vCPUs; PAC emulated; SVE/SME hidden |
+| CPU | QEMU TCG `-cpu max,sve=off,sme=off,pauth-impdef=on` | <span class="status-ok">Supported</span> | 1–8 vCPUs in the QEMU harness; the SoC limit is 16 physical cores. PAC emulated; SVE/SME hidden. |
 | Interrupt controller | GICv3 / GICv2+v2m | <span class="status-ok">Supported</span> | XNU uses `AppleARMGICv3` or `AppleARMGICv2` |
 | Firmware | EDK2 AAVMF | <span class="status-ok">Supported</span> | Starts Gatehouse as a UEFI app |
 | Serial console | PL011 UART | <span class="status-ok">Supported</span> | Logs go to `build/run/serial-<tag>.log` |
@@ -67,7 +67,7 @@ machine description. See [Machines & Boards](../reference/machines.md).
 | reims-vgpu PVG protocol | <span class="status-ok">Supported</span> | Vendored fork with Vulkan backend |
 | Physical GPU backends (V3DV, PanVK, Turnip, native) | <span class="status-partial">Pi 5 V3DV build, untested on hardware</span> | `service/build-mesa.sh` builds the target ICD from `machines/<target>/mesa.json` |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | One display port |
-| Host GPU passthrough | <span class="status-no">Not supported</span> | QEMU target uses guest lavapipe |
+| GPU rendering | <span class="status-ok">Supported</span> | No QEMU host-GPU passthrough: `lantern-service` owns the GPU stack and serves macOS's PVG protocol through reims-vgpu (using Mesa lavapipe under QEMU). On physical boards it uses the target's real GPU through Vulkan (Pi 5 V3DV bring-up). |
 
 ### Storage
 

@@ -118,7 +118,7 @@ browse the [device list](getting-started/supported-devices.md).
 | **Tested macOS** | macOS 27.0 (26A428) and macOS 27.3 (26C62), VMApple kernel collection |
 | **Host** | Linux on x86-64 with QEMU TCG and EDK2 AAVMF firmware |
 | **Guest RAM** | 4, 6 or 8 GiB; 6 GiB default |
-| **Guest vCPUs** | 1–8; 6 default, 4 often faster under TCG |
+| **Guest vCPUs** | 1–8 in QEMU; 6 default, 4 often faster under TCG. SoC ceiling is 16 physical cores. |
 | **Display** | 1280×720 virtio-gpu scanout by default |
 | **Login** | You choose your username and password in macOS Setup Assistant |
 | **License** | GPL-2.0-or-later |

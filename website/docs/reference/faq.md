@@ -103,11 +103,13 @@ create an Apple activation identity. See
 
 ### Can I use a real GPU?
 
-On QEMU, no host GPU passthrough: the guest's Vulkan runs through software
-lavapipe inside `lantern-service`. On physical boards, Lantern uses the
-target's real GPU through Vulkan: `service/build-mesa.sh` builds the single ICD
-named in `machines/<target>/mesa.json` (Pi 5 picks V3DV). The Pi 5 V3DV build
-exists, but physical GPU/KMS validation hasn't happened yet.
+The GPU stack lives in `lantern-service`, not in the XNU guest. The service
+owns the display/GPU path, speaks macOS's paravirtual GPU protocol through
+reims-vgpu, and renders with Vulkan. On QEMU there is no host-GPU passthrough,
+so that Vulkan backend is Mesa's software lavapipe. On physical boards it uses
+the target's real GPU through Vulkan: `service/build-mesa.sh` builds the single
+ICD named in `machines/<target>/mesa.json` (Pi 5 picks V3DV). The Pi 5 V3DV
+build exists, but physical GPU/KMS validation hasn't happened yet.
 
 ### Can I install on a Pi 5 / RK3588 / phone today?
 

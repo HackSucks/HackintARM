@@ -137,7 +137,7 @@ Handy overrides:
 |---|---|---|
 | `ROOTIMG` | `/mnt/windows2/combined_lss2.img` | Root disk image |
 | `ROOTFMT` | `raw` | `raw` or `qcow2` |
-| `CPUS` | `4` in harness (wizard passes 6) | Guest vCPUs, up to 8 |
+| `CPUS` | `4` in harness (wizard passes 6) | Guest vCPUs; 1–8 in QEMU, SoC ceiling 16 physical cores |
 | `MEM` | `6G` | Guest RAM |
 | `MACHINE` | `qemu-virt` | Machine description |
 | `CONFIG` | `gatehouse/config.txt` | Per-boot config override |
