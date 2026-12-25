@@ -1,17 +1,18 @@
 # Raspberry Pi boards
 
-The storage backends and board detection for the Raspberry Pi 5 family live in
-`gatehouse/src/board/`. They implement the contract in
+The storage backends and board detection for the Raspberry Pi 4 and 5 families
+live in `gatehouse/src/board/`. They implement the contract in
 [backends.md](backends.md): physical hardware is presented to macOS as
 virtio-blk functions, and nothing below Gatehouse's root complex knows about
 PCI.
 
 > **Status: bring-up code for a real board, not just a design.** Board
-> detection, microSD, NVMe, RP1 USB HID and USB mass-storage backends exist
-> and pass host tests against register-level simulators. **Never run on a
-> board yet.** Section [What is and is not verified](#what-is-and-is-not-verified)
-> lists exactly what that means. The next step is testing on Pi 5 hardware:
-> treat the first boot as bring-up, not as a regression.
+> detection, microSD, NVMe (Pi 5 and CM4), RP1/VL805 USB HID and USB
+> mass-storage backends exist and pass host tests against register-level
+> simulators. **Never run on a board yet.** Section
+> [What is and is not verified](#what-is-and-is-not-verified) lists exactly
+> what that means. The next step is testing on Pi 4 or Pi 5 hardware: treat the
+> first boot as bring-up, not as a regression.
 
 ## Which boards
 
@@ -19,20 +20,37 @@ PCI.
 |---|---|---|
 | Pi 5, 2 / 4 / 8 / 16 GB | BCM2712 (C0, C1, D0), 4x Cortex-A76 | bring-up: `machines/pi5` (untested on hardware) |
 | CM5, CM5 Lite, Pi 500 | BCM2712 | same SoC; storage wiring differs, not covered |
-| Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | **not supported yet** (LSE compatibility added; needs `machines/pi4`) |
+| Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | bring-up: `machines/pi4` (untested on hardware) |
 
-**Pi 4 (BCM2711, Cortex-A72).** Not covered by this drop, and no longer ruled
-out by the 16 KiB-granule floor now that the project supports a 4 KiB granule.
-The other Armv8.0 gap is handled: Cortex-A72 has no FEAT_LSE, so Gatehouse
-detects `ID_AA64ISAR0_EL1.Atomic == 0` and emulates LSE atomics with LL/SC
-(`gatehouse/src/lse.c`, see [baremetal.md](baremetal.md)). What carries over:
-the SD driver has an unverified BCM2711 `emmc2` table entry
-(`sdhci_cfg_bcm2711_emmc2`), and `xhci_poll`, `usb_hid` and virtio-input are
-controller-agnostic. What does not: it needs its own `machines/pi4` (GIC-400,
-BCM2711 map), the Pi 4's USB is a VL805 xHCI behind PCIe (a standard PCI
-function, not RP1), its PCIe root complex is a different BCM2711 programming
-model from the BCM2712 one in `brcm_pcie.c`, and there is no NVMe path (no
-storage on its PCIe). Verify `ID_AA64MMFR0_EL1.TGran4` on the board.
+## Pi 4 (BCM2711)
+
+Build with `MACHINE=pi4`. **Not yet run on a board.**
+
+**Firmware.** Use [pftf/RPi4](https://github.com/pftf/RPi4) with the Device
+Tree selected in its setup menu (board detection reads it). UEFI trains the
+PCIe link and loads the VL805 firmware; this code adopts both. Leave its 3 GiB
+RAM limit on: the PCIe bridge cannot DMA above 3 GiB, and the NVMe or USB
+backend is skipped with a log line if its buffers land higher.
+
+**CPU.** Cortex-A72 is Armv8.0: LSE atomics are emulated with LL/SC
+(`gatehouse/src/lse.c`), and without a 16 KiB granule the guest's page tables
+are shadowed.
+
+| Virtual slot | Backed by |
+|---|---|
+| 1 | NVMe in a CM4 carrier's PCIe slot (empty on a 4B/400) |
+| 2 | microSD (`emmc2`, 0xFE340000; 32-bit register access only) |
+| 3, 4 | USB keyboards, mice (VL805 xHCI) |
+| 5-8 | USB drives (VL805 xHCI) |
+
+On a Pi 4B every USB 2 device, keyboards included, sits behind an on-board hub,
+so `xhci_poll` drives USB 2 hubs (both SoCs benefit). SuperSpeed hubs are
+ignored: a USB 3 drive works in a root port, not behind an external USB 3 hub.
+A CM4's own USB (the DWC2 OTG port) is not driven.
+
+**VERIFY on the bench:** the EMMC2 base clock (100 MHz assumed), the console
+UART pinmux, the guest-only windows and interrupts in `machines/pi4`, and that
+UEFI maps `0x6_00000000` as Device memory.
 
 **One machine file for the whole family.** Raspberry Pi's device trees for C0/C1
 and D0 differ in GPIO naming, pinctrl and the VideoCore compatible
@@ -74,9 +92,9 @@ board-specific service DTB still need hardware validation.
 | `rpi_hw.h` | MMIO, microsecond clock, `dc civac` DMA sync, with a host-test switch |
 | `rpi_detect.{h,c}` | revision code and firmware-DT decoding: SoC, stepping, RAM class |
 | `sdhci_brcm.{h,c}` | microSD as a `trestle_block_ops` (polled PIO) |
-| `brcm_pcie.{h,c}` | adopt a trained BCM2712 PCIe link, program windows, map the NVMe BAR |
+| `brcm_pcie.{h,c}` | adopt a trained BCM2712/BCM2711 PCIe link, program windows, map the endpoint BAR |
 | `nvme_poll.{h,c}` | NVMe as a `trestle_block_ops` (polled, one I/O queue) |
-| `xhci_poll.{h,c}` | polled xHCI host driver: root-port enumeration, control, interrupt-IN and multiple bulk mass-storage endpoint pairs |
+| `xhci_poll.{h,c}` | polled xHCI host driver: root-port/USB 2 hub enumeration, control, interrupt-IN and multiple bulk mass-storage endpoint pairs |
 | `usb_hid.{h,c}` | HID boot-protocol keyboard and mouse reports -> Linux input events |
 | `usb_msc.{h,c}` | USB mass storage (Bulk-Only Transport + SCSI) as a `trestle_block_ops`, one per device |
 | `board_rpi.{h,c}` | detection at boot, registration into virtual slots, disk-slot hotplug service, the input poll |
@@ -111,15 +129,15 @@ Which one macOS boots from is a property of the volume.
 These are limits of the current USB implementation, not just missing test
 coverage:
 
-- **No hubs.** Only devices directly on the RP1 root ports are driven. A hub,
-  or a keyboard/mouse with a built-in hub, is logged and ignored.
+- **USB 2 hubs only.** Hub ports are polled four times a second, at most
+  eight ports per hub, eight USB devices per controller (hubs included).
+  SuperSpeed hubs are logged and ignored.
 - **No UAS.** Mass storage uses Bulk-Only Transport (BOT) with SCSI transparent
   commands. UAS-capable drives must offer their BOT alternate (the USB spec
   requires it for dual-mode devices) or they will not attach. Throughput is
   one BOT command in flight, not UAS.
-- **Root-port devices only, boot-protocol HID only.** No isochronous audio or
-  video devices, no hub topology, no HID report descriptors beyond boot
-  keyboard/mouse, and no LUNs other than LUN 0.
+- **Boot-protocol HID only.** No isochronous audio or video devices, no HID
+  report descriptors beyond boot keyboard/mouse, and no LUNs other than LUN 0.
 
 Both init paths run from `gh_pci_init()`, before the jump, still under UEFI (MMU
 and caches on). The read/write callbacks run later in the EL2 trap path (MMU
@@ -248,8 +266,6 @@ if it runs flat out without either. If that shows up, the next step is a real
 interrupt (RP1 MSI-X -> MIP -> a group the guest does not own).
 
 **Limits of the USB input path:**
-- **No hubs.** A keyboard with a built-in hub, or a hub on a port, is logged
-  and ignored (a composite dongle that is one device works).
 - A **new** boot-protocol keyboard or mouse plugged in after boot works without
   a reboot: the guest's virtio-input devices are stable and the new USB
   device's reports route through them. Keys/buttons held by an unplugged device
@@ -312,7 +328,7 @@ with its own vendor/product/sector count and its own I/O path. Then:
 and ignored). LUN 0 only. **Bulk-Only, not UAS:** UAS drives fall back to
 Bulk-Only, which the USB spec requires them to offer, but throughput is
 whatever BOT gives on one command in flight, a fraction of what the port can
-do. **No hubs**, so only root-port devices work. Devices that need Linux's
+do. Devices that need Linux's
 `usb-storage` quirks are not handled. A drive that stops answering (a bulk
 transfer outstanding for five seconds) is marked dead until replugged.
 
@@ -350,8 +366,7 @@ step 2.
 Verified here, by `make -C gatehouse/tests/board` (all pass):
 
 - Revision-code and firmware-DT decoding, including a D0 tree on an 8 GB board
-  (stepping is not inferred from RAM), a Pi 4 tree recognised but reported as
-  not supported by this drop, and
+  (stepping is not inferred from RAM), a Pi 4 tree, and
   malformed trees rejected.
 - The SD driver against a register-level SDHCI + SD card model: SDHC and SDSC,
   CSD v1/v2 capacity, High Speed and 25 MHz fallback, a card left at 1.8 V,
@@ -371,7 +386,7 @@ Verified here, by `make -C gatehouse/tests/board` (all pass):
 
 - The xHCI driver against a register-level xHCI controller with USB devices
   behind it (LS keyboard, FS mouse needing an EP0 resize, SS composite dongle
-  needing a warm reset, a hub and a mass-storage device that must be ignored),
+  needing a warm reset, a hub that answers no class requests and must be released),
   with 32- and 64-byte contexts, a stalled `SET_IDLE`, the interrupt ring and
   the 256-entry event ring wrapped several times, and `ERDP` tracking. The
   model is strict about cycle bits, Link TRB toggling, context layout, halted
@@ -385,7 +400,11 @@ Verified here, by `make -C gatehouse/tests/board` (all pass):
   twelve plug/unplug cycles leave the memory pool exactly where the first
   left it; an unplug-and-replug between polls, a bouncing connector, a device
   that fails to configure (no retry storm, a good device afterwards works) and
-  a hub that is ignored and then removed.
+  a hub that fails to configure and is then removed.
+- USB 2 hubs (full- and high-speed, TT fields, hot-plug behind the hub, child
+  teardown), a full house of hub, four disks, keyboard and mouse, BCM2711 PCIe
+  adoption with a VL805, and the EMMC2 path against a model that rejects
+  non-32-bit accesses.
 - Multiple USB mass-storage devices on one controller: two independent drives
   read and written through separate endpoint pairs; unplugging one leaves the
   other working, and replacing it with a different-sized drive re-attaches via
@@ -426,10 +445,11 @@ the logic and the sequencing, not the silicon:**
 - That the unrouted pcie0 ranges and the peripheral-slice gap chosen for virtual
   windows are free.
 - Whole-image link and boot on hardware: Gatehouse builds for `MACHINE=pi5`
-  as a PE32+ image and `make -C trestle adt-diff` passes in CI, and the build
-  produces separate `combined.img`/`esp.img` images with the
-  `tools/bnr/pi5-install.sh` install flow, but the image has not been run on a
-  Pi 5. The board service DTB/display path still needs hardware bring-up.
+  and `MACHINE=pi4` as a PE32+ image and `make -C trestle adt-diff` passes in
+  CI, and the build produces separate `combined.img`/`esp.img` images with the
+  `tools/bnr/pi5-install.sh` install flow, but the images have not been run on
+  a Pi 4 or Pi 5. The board service DTB/display path still needs hardware
+  bring-up.
 - **Guest hotplug visibility.** A new keyboard or mouse should work through the
   already-present virtio-input devices. A newly plugged USB disk only appears
   instantly if a disk slot and the guest driver cooperate; a different-sized
@@ -462,7 +482,7 @@ the logic and the sequencing, not the silicon:**
    not depend on firmware having trained the link.
 3. SD: SDMA/ADMA2 (needs the same DMA offset story as NVMe), then UHS-I.
 4. NVMe: a PRP list for larger transfers and several in-flight commands.
-5. USB: hubs, UAS (the fast mass-storage protocol), an interrupt-driven path to
+5. USB: SuperSpeed hubs, UAS (the fast mass-storage protocol), an interrupt-driven path to
    replace the poll triggers, and a reliable hot-add path (likely PCIe
    hotplug or a guest helper) for a new disk after boot.
 6. A second SD/eMMC-style controller (`sdio2`, the Wi-Fi SDIO) only if wanted;

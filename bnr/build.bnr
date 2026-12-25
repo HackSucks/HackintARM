@@ -17,11 +17,11 @@ Preboot volume, and folds the iSC container into the GPT.
 The selected machine builds Gatehouse, its generated front-end constants and the
 ESP for that one board (`MACHINE=<id>`, machines/<id>/machine.toml): no binary
 carries every machine.  QEMU virt is the validated reference target.  Raspberry
-Pi 5 (BCM2712) is implemented bring-up code: board detection, microSD/NVMe/RP1
-USB backends, runtime CPU topology/ADT rewriting and a V3DV service build are
-present, but it has not been booted on physical hardware yet.  Building pi5
-also builds its service kernel/initramfs and stages them on the ESP.  RK3588
-remains a planned machine description.
+Pi 5 (BCM2712) and Pi 4 (BCM2711) are implemented bring-up code: board
+detection, microSD/NVMe and RP1/VL805 USB backends, runtime CPU topology/ADT
+rewriting and a V3DV service build are present, but neither has been booted on
+physical hardware yet.  Building pi4 or pi5 also builds its service kernel/initramfs and
+stages them on the ESP.  RK3588 remains a planned machine description.
 
 The disk image and ESP are written atomically.  If the disk inputs have not
 changed since a previous successful build, the expensive APFS image is reused
@@ -30,38 +30,38 @@ and only the kexts/Gatehouse/ESP are rebuilt.
 [option machine]
 type = choice
 label = Machine
-choices = qemu-virt | QEMU virt (VMApple), pi5 | Raspberry Pi 5 (bring-up, untested), rk3588 | RK3588 (planned)
+choices = qemu-virt | QEMU virt (VMApple), pi4 | Raspberry Pi 4 (bring-up - untested), pi5 | Raspberry Pi 5 (bring-up - untested), rk3588 | RK3588 (planned)
 default = qemu-virt
 
 [require meson]
 any = meson
-hint = install meson (builds Mesa/V3DV for the Pi 5 service)
-when = machine == pi5
+hint = install meson (builds Mesa/V3DV for the Pi 4/Pi 5 service)
+when = machine == pi4 || machine == pi5
 
 [require ninja]
 any = ninja
 hint = install ninja (Mesa's build tool)
-when = machine == pi5
+when = machine == pi4 || machine == pi5
 
 [require bison]
 any = bison
 hint = install bison (Mesa's shader compiler build dependency)
-when = machine == pi5
+when = machine == pi4 || machine == pi5
 
 [require flex]
 any = flex
 hint = install flex (Mesa's shader compiler build dependency)
-when = machine == pi5
+when = machine == pi4 || machine == pi5
 
 [require pkg-config]
 any = pkg-config
 hint = install pkg-config (Mesa's configure checks)
-when = machine == pi5
+when = machine == pi4 || machine == pi5
 
 [require readelf]
 any = readelf
 hint = install binutils (service/build-mesa.sh inspects the Vulkan ICD closure)
-when = machine == pi5
+when = machine == pi4 || machine == pi5
 
 [option out]
 type = path
@@ -97,6 +97,6 @@ run:
     OUT="$OPT_OUT" SIZE="$size" DATA_SRC="$OPT_DATA_SRC" QUIET_OOBE="$quiet" \
       MACHINE="$OPT_MACHINE" tools/bnr/assemble.sh "$BNR_IPSW"
     bnr_log "image: $OPT_OUT (ESP for $OPT_MACHINE)"
-    if [ "$OPT_MACHINE" = pi5 ]; then
-      bnr_log "Pi 5 board images: $OPT_OUT + build/esp.img (see run/flash or tools/bnr/pi5-install.sh)"
+    if [ "$OPT_MACHINE" = pi4 ] || [ "$OPT_MACHINE" = pi5 ]; then
+      bnr_log "Pi board images: $OPT_OUT + build/esp.img (see run/flash or tools/bnr/pi5-install.sh)"
     fi

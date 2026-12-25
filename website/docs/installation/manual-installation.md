@@ -54,10 +54,12 @@ For a board with a real GPU, `machines/<target>/mesa.json` picks the ICD and
 ```bash
 make -C service TARGET=pi5 kernel
 make -C service TARGET=pi5
+# Pi 4 uses the same flow with TARGET=pi4:
+# make -C service TARGET=pi4 kernel && make -C service TARGET=pi4
 ```
 
-Pi 5 also needs `meson`, `ninja`, `bison`, `flex` and Python `mako`. See the
-[Pi 5 page](raspberry-pi-5.md).
+Pi 4 and Pi 5 also need `meson`, `ninja`, `bison`, `flex` and Python `mako`.
+See the [Pi 4 page](raspberry-pi-4.md) and [Pi 5 page](raspberry-pi-5.md).
 
 ## 3. Fetch and decrypt the IPSW
 

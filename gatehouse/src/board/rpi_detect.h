@@ -66,9 +66,8 @@ int rpi_decode_revision(u32 revision, rpi_board *out);
 // any compatible string naming bcm2712d0.  Returns 0 if a SoC was identified.
 int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out);
 
-// 1 if HackintARM can host macOS on this board.  Today that is BCM2712 only:
-// BCM2711 still needs its own machine map and PCIe/USB backends
-// (docs/boards-rpi.md).
+// 1 if HackintARM can host macOS on this board (BCM2711 or BCM2712; the
+// board_rpi.c backends pick the SoC's storage/USB path).
 int rpi_board_supported(const rpi_board *b);
 
 const char *rpi_soc_name(rpi_soc soc);

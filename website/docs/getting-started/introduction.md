@@ -13,11 +13,11 @@ design is the base for physical AArch64 boards.
 
     - **Working now:** macOS 27.0 (26A428) and 27.3 (26C62) on QEMU `virt` —
       Setup Assistant, login, WindowServer, Dock, Finder and System Settings.
-    - **Bring-up / needs hardware testing:** Raspberry Pi 5 has board
-      detection, runtime CPU topology/ADT rewriting, SD/NVMe and RP1 USB
-      HID/mass-storage backends, a V3DV service build and a bare-metal image
-      install flow. All of that is simulator-tested, not yet booted on a real
-      Pi 5. `rk3588` is still a planned machine description.
+    - **Bring-up / needs hardware testing:** Raspberry Pi 4 and Pi 5 have
+      board detection, runtime CPU topology/ADT rewriting, SD/NVMe and
+      RP1/VL805 USB HID/mass-storage backends, a V3DV service build and a
+      bare-metal image install flow. All of that is simulator-tested, not yet
+      booted on a real board. `rk3588` is still a planned machine description.
     - **Not yet supported:** audio, WiFi, Ethernet, laptop PS/2/I2C input,
       iCloud/App Store activation and other SEP-gated services.
 
@@ -85,13 +85,13 @@ a giant config tree.
 
 | | QEMU `virt` | Physical boards |
 |---|---|---|
-| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-partial">Pi 5 bring-up, untested on hardware</span> |
+| Boot to kernel | <span class="status-ok">Working</span> | <span class="status-partial">Pi 4/5 bring-up, untested on hardware</span> |
 | Setup Assistant and login | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
 | WindowServer / Metal / display | <span class="status-ok">Working</span> | <span class="status-planned">Not yet</span> |
-| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 5 RP1 USB HID (no hubs), simulator-tested</span> |
-| Storage | <span class="status-ok">virtio-blk</span> | <span class="status-partial">Pi 5 SD/NVMe/USB mass storage (BOT, no UAS/hubs), simulator-tested</span> |
+| Keyboard and mouse | <span class="status-ok">USB HID</span> | <span class="status-partial">Pi 4/5 RP1/VL805 USB HID (USB 2 hubs), simulator-tested</span> |
+| Storage | <span class="status-ok">virtio-blk</span> | <span class="status-partial">Pi 4/5 SD/NVMe/USB mass storage (BOT, no UAS), simulator-tested</span> |
 | Audio / WiFi / Ethernet | <span class="status-no">Not supported</span> | <span class="status-no">Not supported</span> |
-| buildnrun flow | <span class="status-ok">Supported</span> | <span class="status-partial">Pi 5 image build/install flow; untested on hardware</span> |
+| buildnrun flow | <span class="status-ok">Supported</span> | <span class="status-partial">Pi 4/5 image build/install flow; untested on hardware</span> |
 
 See [What Works](../reference/what-works.md) for the full matrix and
 [Supported Devices](supported-devices.md) for the device list.

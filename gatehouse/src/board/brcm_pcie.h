@@ -36,6 +36,7 @@ typedef struct {
     u64 mem_size;       // size of the outbound window we program
     u64 dma_pci_base;   // inbound: PCI address that maps to CPU address 0
     u64 dma_size;       // inbound window size
+    u8  bcm2711;        // BCM2711 register layout for the inbound window
 } brcm_pcie_cfg;
 
 #define BRCM_PCIE_MAX_BARS 6u
@@ -70,6 +71,11 @@ int brcm_pcie_adopt(brcm_pcie *p, const brcm_pcie_cfg *cfg,
 // Match helpers.
 int brcm_pcie_match_nvme(u32 vendor_device, u32 class_code);
 int brcm_pcie_match_rp1(u32 vendor_device, u32 class_code);
+int brcm_pcie_match_xhci(u32 vendor_device, u32 class_code);    // Pi 4 VL805
+
+// BCM2711's only controller.  Carries the VL805 on a Pi 4B/400, or whatever
+// is in a CM4 carrier's x1 slot.
+extern const brcm_pcie_cfg brcm_pcie_bcm2711;
 
 // Adopt the controller and bring the NVMe endpoint on bus 1 to the point
 // where BAR0 is mapped at p->bar0_cpu.  Returns 0 or a BRCM_E_* code.

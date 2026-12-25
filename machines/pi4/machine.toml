@@ -1,0 +1,153 @@
+# machines/pi4/machine.toml - Raspberry Pi 4 (BCM2711).
+#
+# STATUS: bring-up.  Addresses of real hardware are taken from Raspberry Pi's
+# device trees (linux rpi-6.12.y: bcm2711.dtsi) translated to CPU physical
+# addresses through the soc/scb `ranges`.  Nothing here has run on a board;
+# items marked VERIFY are choices the bench has to confirm.
+#
+# Needs the pftf UEFI firmware (github.com/pftf/RPi4), with the Device Tree
+# selected: board detection reads it, and UEFI trains the PCIe link and loads
+# the VL805 firmware.  Cortex-A72 has no LSE atomics (Gatehouse emulates them)
+# and no 16 KiB granule (Gatehouse shadows the guest's page tables).
+id = "pi4"
+kind = "board"
+description = """
+Raspberry Pi 4B / 400 / CM4 (BCM2711): 4x Cortex-A72, GIC-400, VideoCore VI.
+Bring-up board with microSD and VL805 USB backends, never run on hardware; see
+docs/boards-rpi.md.
+"""
+
+[identity]
+model = "VirtualMac2,1"
+target_type = "VMA2MACOS"
+target_sub_type = "VMA2MACOSAP"
+manufacturer = "Apple Inc."
+device_tree_tag = "EmbeddedDeviceTrees-12661.1.5"
+serial_number = "HACKINTARM0001"
+mlb_serial_number = "HACKINTARM0001MLB"
+region_info = "LL/A"
+model_number = "HACKINTARM1"
+config_number = "HACKINTARM0001"
+regulatory_model_number = "HACKINTARM1"
+country_of_origin = "US"
+model_config = "HackintARM"
+secure_root_prefix = "md"
+time_stamp = "Thu Jan 1 00:00:00 UTC 2026"
+product_name = "HackintARM"
+unique_model = "VMA2MACOSAP"
+fdr_product_type = "VirtualMac2,1"
+boot_uuid = "20ED2DC7-B9F5-4DD3-8EE9-C6EF9AD3AD5A"
+boot_args = "debug=0x14e -v -noprogress serial=3 cpus=4 kextlog=0xfff keepsyms=1 exe_boothash_salt=0"
+
+# gPESoCBasePhys.  The BCM2711 "low peripheral" view: 64 MiB at 0xfc000000,
+# holding the console, the GIC-400, EMMC2, the PCIe controller and enough
+# unused space for Trestle's virtual devices.
+[soc]
+base = 0xFC000000
+size = 0x04000000
+# The arch timer runs from the 54 MHz crystal.
+timebase_hz = 54000000
+
+# DRAM.  A template: Gatehouse reads the firmware memory map at boot and
+# rewrites this.  2 GB is the stand-in.
+[ram]
+base = 0x00000000
+size = 0x80000000
+
+# GIC-400 (interrupt-controller@40041000, mapped at 0xff840000): a GICv2.
+[gic]
+version = 2
+dist = 0xFF841000
+dist_size = 0x1000
+cpu = 0xFF842000
+cpu_size = 0x2000
+cpus = 4
+
+[panic]
+base = 0x00000000
+size = 0x00000000
+
+[nvram]
+size = 8192
+
+# As on the Pi 5: the guest only ever sees Trestle functions.
+[pcie]
+fold_intx_lines = 4
+passthrough = false
+
+# ---------------------------------------------------------------------------
+# Device windows (absolute physical addresses; see machines/README.md).
+# ---------------------------------------------------------------------------
+
+[[window]]
+name = "gich"
+phys = 0xFF844000
+size = 0x2000
+
+[[window]]
+name = "gicv"
+phys = 0xFF846000
+size = 0x2000
+
+# The console: UART0, a PL011.  VERIFY the firmware routes it to GPIO14/15
+# (config.txt "dtoverlay=disable-bt"); otherwise those pins carry the mini UART.
+[[window]]
+name = "uart0"
+phys = 0xFE201000
+size = 0x200
+
+# ---- Trestle's virtual devices ---------------------------------------------
+# VERIFY: guest-only windows (stage 2 traps them).  0xfc000000..0xfd500000 has
+# no node in Raspberry Pi's device trees; the PCIe controller starts above it.
+# Interrupts: SPI 180..186, which no node of those trees uses.
+
+[[window]]
+name = "pcie"
+phys = 0xFC000000
+size = 0x1000000
+irq = 212
+
+[[window]]
+name = "pcie-mmio"
+phys = 0x700000000
+size = 0x20000000
+pci = 0x10000000
+
+[[window]]
+name = "gfx"
+phys = 0xFD000000
+size = 0x10000
+irq = 216
+
+[[window]]
+name = "iosurface-mapper"
+phys = 0xFD010000
+size = 0x10000
+irq = 217
+
+[[window]]
+name = "aes0"
+phys = 0xFD020000
+size = 0x4000
+irq = 218
+
+[[window]]
+name = "aes1"
+phys = 0xFD032000
+size = 0x4000
+
+[[window]]
+name = "pl031-rtc"
+phys = 0xFD040000
+size = 0x1000
+
+[[window]]
+name = "avp-sealed-registers"
+phys = 0xFD050000
+size = 0x100
+
+[[window]]
+name = "pcie-mmio64"
+phys = 0x400000000
+size = 0x100000000
+pci = 0x400000000

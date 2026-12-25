@@ -7,13 +7,15 @@
 #include "sim_xhci.h"
 
 #define PORTS 4
+#define HUBPORTS 8
+#define DEVS (PORTS + HUBPORTS)
 #define MAXSLOT 8
 #define EVT_TRBS 256
 
 typedef struct { int valid; uint64_t deq; int cycle; int halted; int armed_trb; unsigned type; } ep_state;
 
 typedef struct {
-    int used, port, speed, addressed;
+    int used, port, root, speed, addressed;   // port: index into sim port[]
     uint64_t out_ctx;                // DMA address from DCBAA
     ep_state ep[32];
     uint8_t ep_cfg_interval[32];
@@ -45,7 +47,8 @@ struct sim_xhci {
     // event ring producer
     uint64_t evt_base; unsigned evt_enq; int evt_cycle; uint64_t events;
     slot_state slot[MAXSLOT + 1];
-    port_state port[PORTS + 1];
+    port_state port[DEVS + 1];       // root ports, then hub ports
+    uint16_t hub_st[HUBPORTS + 1], hub_chg[HUBPORTS + 1];
     int cmds[64];
     int fails;
 };
@@ -91,7 +94,47 @@ static int usb_control(sim_xhci *s, port_state *p, const uint8_t *setup, uint8_t
     unsigned wval = setup[2] | (setup[3] << 8), widx = setup[4] | (setup[5] << 8);
     unsigned wlen = setup[6] | (setup[7] << 8);
 
-    (void)s;
+    if (u->hub_ports) {                                    // hub class requests
+        unsigned n = widx & 0xff;
+
+        if (bm == 0xa0 && req == 6 && wval == 0x2900) {
+            uint8_t d[9] = { 9, 0x29, (uint8_t)u->hub_ports, 0, 0, 50, 100, 0, 0xff };
+            unsigned len = wlen < 9 ? wlen : 9;
+
+            memcpy(out, d, len);
+            return (int)len;
+        }
+        if (bm == 0xa3 && req == 0) {                      // GET_PORT_STATUS
+            if (n < 1 || n > (unsigned)u->hub_ports) return -1;
+            out[0] = s->hub_st[n] & 0xff; out[1] = s->hub_st[n] >> 8;
+            out[2] = s->hub_chg[n] & 0xff; out[3] = s->hub_chg[n] >> 8;
+            return 4;
+        }
+        if (bm == 0x23) {
+            if (n < 1 || n > (unsigned)u->hub_ports) return -1;
+            if (req == 3 && wval == 8) {                   // PORT_POWER
+                s->hub_st[n] |= 0x100;
+                if (s->port[PORTS + n].usb) { s->hub_st[n] |= 1; s->hub_chg[n] |= 1; }
+                return 0;
+            }
+            if (req == 3 && wval == 4) {                   // PORT_RESET
+                sim_usb *c = s->port[PORTS + n].usb;
+
+                if (!(s->hub_st[n] & 0x100)) F("reset of an unpowered hub port");
+                if (c) {
+                    s->hub_st[n] |= 2;
+                    s->hub_st[n] &= ~0x600;
+                    if (c->speed == 2) s->hub_st[n] |= 0x200;
+                    if (c->speed == 3) s->hub_st[n] |= 0x400;
+                    s->hub_chg[n] |= 0x10;
+                }
+                return 0;
+            }
+            if (req == 1 && wval == 16) { s->hub_chg[n] &= ~1; return 0; }
+            if (req == 1 && wval == 20) { s->hub_chg[n] &= ~0x10; return 0; }
+            return -1;
+        }
+    }
     if (bm == 0x80 && req == 6) {                          // GET_DESCRIPTOR
         unsigned type = wval >> 8;
         unsigned n;
@@ -501,7 +544,21 @@ static void cmd_address(sim_xhci *s, uint64_t ptr, uint32_t slot_id, uint64_t in
 
     if (!sl->used || !in) { complete_cmd(s, ptr, 11, slot_id); return; }
     if (ic[0] != 0 || ic[1] != 3) { F("Address Device: add flags must be A0|A1, drop 0"); complete_cmd(s, ptr, 17, slot_id); return; }
-    if (entries < 1 || port < 1 || port > PORTS || !s->port[port].usb || (int)speed != s->port[port].usb->speed) {
+    unsigned route = sc[0] & 0xfffff, dev = route ? PORTS + (route & 0xf) : port;
+
+    if (route) {                                        // behind the hub
+        sim_usb *h = (port >= 1 && port <= PORTS) ? s->port[port].usb : 0;
+        unsigned n = route & 0xf, hslot = 0, tt = sc[2] & 0xffff, want = 0;
+
+        for (int i = 1; i <= MAXSLOT; i++)
+            if (s->slot[i].used && s->slot[i].addressed && s->slot[i].port == (int)port) hslot = i;
+        if (!h || !h->hub_ports || (route >> 4) || n < 1 || n > (unsigned)h->hub_ports || !hslot || !(s->hub_st[n] & 2))
+            F("Address Device behind a hub: bad route or port not reset");
+        else if (h->speed == 3 && speed != 3)
+            want = hslot | (n << 8);
+        if (tt != want) F("TT hub slot / port wrong");
+    }
+    if (entries < 1 || port < 1 || port > PORTS || !s->port[dev].usb || (int)speed != s->port[dev].usb->speed) {
         printf("  FAIL (xhci sim): Address Device slot ctx wrong (speed=%u port=%u entries=%u)\n", speed, port, entries);
         ht_failures++; complete_cmd(s, ptr, 17, slot_id); return;
     }
@@ -518,7 +575,7 @@ static void cmd_address(sim_xhci *s, uint64_t ptr, uint32_t slot_id, uint64_t in
     memcpy(ctxp(s, out, 0), sc, s->csz);
     memcpy(ctxp(s, out, 1), e0, s->csz);
     ctxp(s, out, 0)[3] = slot_id | (2u << 27);              // address, state Addressed
-    sl->port = (int)port; sl->speed = (int)speed; sl->addressed = 1;
+    sl->port = (int)dev; sl->root = (int)port; sl->speed = (int)speed; sl->addressed = 1;
     sl->ep0_mps = e0[1] >> 16;
     sl->ep[1].valid = 1;
     sl->ep[1].deq = ((uint64_t)e0[2] | ((uint64_t)e0[3] << 32)) & ~0xfull;
@@ -539,7 +596,7 @@ static void cmd_configure(sim_xhci *s, uint64_t ptr, uint32_t slot_id, uint64_t 
     for (unsigned dci = 2; dci < 32; dci++)
         if (ic[1] & (1u << dci)) if (dci > maxdci) maxdci = dci;
     if ((sc[0] >> 27) < maxdci) { F("slot context entries < highest added DCI"); complete_cmd(s, ptr, 17, slot_id); return; }
-    if ((sc[1] >> 16 & 0xff) != (uint32_t)sl->port) { F("Configure Endpoint slot ctx lost the root port number"); complete_cmd(s, ptr, 17, slot_id); return; }
+    if ((sc[1] >> 16 & 0xff) != (uint32_t)sl->root) { F("Configure Endpoint slot ctx lost the root port number"); complete_cmd(s, ptr, 17, slot_id); return; }
     for (unsigned dci = 2; dci < 32; dci++) {
         uint32_t *ep;
         if (!(ic[1] & (1u << dci))) continue;
@@ -563,6 +620,9 @@ static void cmd_configure(sim_xhci *s, uint64_t ptr, uint32_t slot_id, uint64_t 
         sl->ep[dci].halted = 0;
         sl->ep_cfg_interval[dci] = (ep[0] >> 16) & 0xff;
     }
+    if (s->port[sl->port].usb && s->port[sl->port].usb->hub_ports &&
+        (!(sc[0] & (1u << 26)) || (sc[1] >> 24) != (uint32_t)s->port[sl->port].usb->hub_ports))
+        F("hub configured without the Hub bit / port count");
     memcpy(ctxp(s, out, 0), sc, s->csz);
     ctxp(s, out, 0)[3] = slot_id | (3u << 27);              // Configured
     complete_cmd(s, ptr, 1, slot_id);
@@ -871,6 +931,20 @@ void sim_xhci_detach(sim_xhci *s, int port)
     ps->disk = 0;
     ps->portsc = (ps->portsc & ~((1u << 0) | (1u << 1) | (0xfu << 10))) | (1u << 17) | (1u << 9);
     post_port_event(s, port);
+}
+
+void sim_xhci_hub_attach(sim_xhci *s, int n, sim_usb *dev)
+{
+    s->port[PORTS + n].usb = dev;
+    s->port[PORTS + n].configured = 0;
+    if (s->hub_st[n] & 0x100) { s->hub_st[n] |= 1; s->hub_chg[n] |= 1; }
+}
+
+void sim_xhci_hub_detach(sim_xhci *s, int n)
+{
+    s->port[PORTS + n].usb = 0;
+    if (s->hub_st[n] & 1) s->hub_chg[n] |= 1;
+    s->hub_st[n] &= 0x100;
 }
 
 int sim_xhci_slot_for_port(sim_xhci *s, int port)

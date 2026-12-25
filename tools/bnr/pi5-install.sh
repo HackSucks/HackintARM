@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# pi5-install.sh - check the Raspberry Pi 5 images and optionally write them.
+# pi5-install.sh - check the Raspberry Pi 4/5 images and optionally write them.
 #
-# HackintARM's Pi 5 path produces two whole-device images:
+# HackintARM's Raspberry Pi path produces two whole-device images:
 #
 #   build/bnr/combined.img   the macOS disk (GPT: System/Data/Preboot + iSC)
 #   build/esp.img            a 512 MiB FAT32 ESP with \EFI\BOOT\BOOTAA64.EFI
 #
-# The Pi 5 UEFI firmware boots the FAT32 ESP through its own boot manager; it
+# The Pi 4/5 UEFI firmware boots the FAT32 ESP through its own boot manager; it
 # does not need a QEMU launcher.  The ESP can live on microSD, USB or NVMe as
 # long as UEFI can see it, and the macOS disk is normally a separate device
 # (writing esp.img over the macOS disk would replace its partition table).
@@ -29,6 +29,13 @@ DISK_DEV=""
 ESP_DEV=""
 CONFIRM=0
 CHECK_ONLY=0
+BOARD_LABEL="Raspberry Pi"
+if [ -s "$ROOT/build/bnr/machine" ]; then
+	case "$(cat "$ROOT/build/bnr/machine")" in
+		pi4) BOARD_LABEL="Raspberry Pi 4" ;;
+		pi5) BOARD_LABEL="Raspberry Pi 5" ;;
+	esac
+fi
 
 die() { echo "pi5-install: $*" >&2; exit 1; }
 usage() {
@@ -47,8 +54,8 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-[ -s "$DISK_IMG" ] || die "macOS disk image missing: $DISK_IMG (run build with MACHINE=pi5)"
-[ -s "$ESP_IMG" ] || die "ESP image missing: $ESP_IMG (run build with MACHINE=pi5)"
+[ -s "$DISK_IMG" ] || die "macOS disk image missing: $DISK_IMG (run build with MACHINE=pi4 or MACHINE=pi5)"
+[ -s "$ESP_IMG" ] || die "ESP image missing: $ESP_IMG (run build with MACHINE=pi4 or MACHINE=pi5)"
 
 # The ESP must be the one Gatehouse boots; check the tree without mounting it.
 if command -v mtype >/dev/null 2>&1; then
@@ -60,8 +67,8 @@ else
 	echo "pi5-install: mtype not found; skipping ESP content check" >&2
 fi
 
-echo "Pi 5 macOS disk : $DISK_IMG ($(stat -c %s "$DISK_IMG") bytes)"
-echo "Pi 5 UEFI ESP   : $ESP_IMG ($(stat -c %s "$ESP_IMG") bytes)"
+echo "$BOARD_LABEL macOS disk : $DISK_IMG ($(stat -c %s "$DISK_IMG") bytes)"
+echo "$BOARD_LABEL UEFI ESP   : $ESP_IMG ($(stat -c %s "$ESP_IMG") bytes)"
 echo "ESP boot entry  : \\EFI\\BOOT\\BOOTAA64.EFI"
 
 if [ "$CHECK_ONLY" = 1 ] || { [ -z "$DISK_DEV" ] && [ -z "$ESP_DEV" ]; }; then
@@ -78,16 +85,19 @@ Or let this script do both after you have checked the device names twice:
 
   tools/bnr/pi5-install.sh --disk /dev/sdX --esp /dev/sdY --yes
 
-Then connect the ESP and macOS disk, power the Pi 5 with its UEFI firmware,
-and select the macOS entry in Gatehouse's picker.  The ESP can live on SD,
-USB or NVMe; the macOS disk must be separate from the ESP image unless you
-build your own combined GPT layout.
+Then connect the ESP and macOS disk, power the $BOARD_LABEL with its UEFI
+firmware, and select the macOS entry in Gatehouse's picker.  The ESP can live
+on SD, USB or NVMe; the macOS disk must be separate from the ESP image unless
+you build your own combined GPT layout.
 
-Pi 5 bring-up notes:
-  - No physical Pi 5 boot has been validated yet; treat the first boot as
-    bring-up and keep the 3-pin serial console at 115200 for logs.
-  - USB on the Pi 5 has no hub support, no UAS, at most four mass-storage
-    devices, and only boot-protocol HID on root ports.
+Raspberry Pi bring-up notes:
+  - No physical Pi 4 or Pi 5 boot has been validated yet; treat the first boot
+    as bring-up and keep the 3-pin serial console at 115200 for logs.
+  - Pi 4: use pftf/RPi4 UEFI with the Device Tree selected, and leave its
+    3 GiB RAM limit on for the PCIe bridge's DMA window.
+  - USB: USB 2 hubs are supported (up to eight ports per hub); SuperSpeed
+    hubs and UAS are not, with at most four mass-storage devices and
+    boot-protocol HID only.
   - Runtime CPU discovery rewrites the ADT from the firmware device tree;
     config.txt cpus=N can override the count.
 EOF
@@ -132,4 +142,4 @@ fi
 if [ -n "$ESP_DEV" ]; then
 	write_dev "$ESP_IMG" "$ESP_DEV" "UEFI ESP"
 fi
-echo "Pi 5 images written. Boot the Pi 5 with UEFI and pick macOS in Gatehouse."
+echo "$BOARD_LABEL images written. Boot it with UEFI and pick macOS in Gatehouse."

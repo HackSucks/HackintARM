@@ -69,6 +69,26 @@ static void t_sdhc_highspeed(void)
     CHECK(ops.num_blocks == 131072 && ops.read && ops.write && ops.flush);
 }
 
+void sim_sd_set_strict32(sim_sd *s);
+
+static void t_bcm2711(int sdhc)
+{
+    sdhci_brcm_cfg c = sdhci_cfg_bcm2711_emmc2;
+    static sdhci_brcm s;
+    sim_sd *sim;
+
+    printf("BCM2711 EMMC2: 32-bit register access only (%s)\n", sdhc ? "SDHC" : "SDSC");
+    ht_reset();
+    memset(&s, 0, sizeof(s));
+    c.base_clk_hz = 200000000u;                     // the simulator's
+    sim = sim_sd_new(c.host, 0, sdhc ? 131072 : 262144, sdhc, sdhc);
+    sim_sd_set_strict32(sim);
+    CHECK(sdhci_brcm_init(&s, &c) == 0);
+    rw_roundtrip(&s, sim, 0, 1);
+    rw_roundtrip(&s, sim, 100, 8);
+    rw_roundtrip(&s, sim, 7, 300);
+}
+
 static void t_no_hs(void)
 {
     const sdhci_brcm_cfg *c = &sdhci_cfg_bcm2712_sdio1;
@@ -176,6 +196,8 @@ int main(void)
     t_no_hs();
     t_flag_no_hs();
     t_sdsc();
+    t_bcm2711(1);
+    t_bcm2711(0);
     t_1v8();
     t_nocard();
     t_error_recovery();

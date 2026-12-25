@@ -16,16 +16,18 @@ machines/<id>/
 | ID | Kind | Status | Why it exists |
 |---|---|---|---|
 | `qemu-virt` | QEMU | <span class="status-ok">Supported</span> | QEMU `virt` + GICv3 under EDK2 AAVMF. The working reference target. |
-| `qemu-virt-gicv2` | QEMU | <span class="status-partial">Developer target</span> | QEMU `virt` + GICv2/GICv2m; proves the GICv2 path for Pi 5. Not in wizard choices. |
+| `qemu-virt-gicv2` | QEMU | <span class="status-partial">Developer target</span> | QEMU `virt` + GICv2/GICv2m; proves the GICv2 path for Pi 4/5. Not in wizard choices. |
 | `avp` | Reference | <span class="status-partial">Design reference</span> | Apple virtual platform windows Trestle emulates. |
 | `pi5` | Board | <span class="status-partial">Bring-up (untested)</span> | Pi 5 (BCM2712): board detection, runtime CPU/ADT rewriting, SD/NVMe, RP1 USB HID + mass storage, V3DV service build, image/install flow. Simulator-tested. |
+| `pi4` | Board | <span class="status-partial">Bring-up (untested)</span> | Pi 4 (BCM2711): Cortex-A72 LSE emulation + 4K shadow tables, board detection, runtime CPU/ADT rewriting, EMMC2 microSD, CM4 NVMe, VL805 USB HID + mass storage, V3DV service build, image/install flow. Simulator-tested. |
 | `rk3588` | Board | <span class="status-planned">Planned</span> | RK3588: 4×A55 + 4×A76, GIC-600/GICv3. |
 
-Only `qemu-virt` boots the full desktop today. Pi 5 is the first board with a
-bring-up front-end, storage/USB backends, runtime CPU/ADT rewriting, a V3DV
-service build and an install flow
-(`tools/bnr/pi5-install.sh` + the [Pi 5 page](../installation/raspberry-pi-5.md)).
-It still needs its first hardware boot. RK3588 is still just a description.
+Only `qemu-virt` boots the full desktop today. Pi 4 and Pi 5 are the boards
+with bring-up front-ends, storage/USB backends, runtime CPU/ADT rewriting, V3DV
+service builds and an install flow (`tools/bnr/pi5-install.sh` + the
+[Pi 4 page](../installation/raspberry-pi-4.md) and
+[Pi 5 page](../installation/raspberry-pi-5.md)). They still need their first
+hardware boot. RK3588 is still just a description.
 
 ## Picking a machine
 
@@ -44,11 +46,12 @@ make -C gatehouse MACHINE=qemu-virt
 make -C trestle   MACHINE=qemu-virt
 ```
 
-!!! warning "Pi 5 is ready to test, not proven"
+!!! warning "Pi 4 and Pi 5 are ready to test, not proven"
 
-    `machines/pi5` compiles into Gatehouse, its SD/NVMe/RP1 USB backends pass
-    simulator tests in CI, and the build produces `combined.img`/`esp.img`.
-    None of it has booted on a Pi 5 yet. `rk3588` is only a description.
+    `machines/pi4` and `machines/pi5` compile into Gatehouse, their
+    SD/NVMe/USB backends pass simulator tests in CI, and the build produces
+    `combined.img`/`esp.img`. None of it has booted on a physical Pi 4 or Pi 5
+    yet. `rk3588` is only a description.
 
 ## What's in `machine.toml`
 
@@ -96,10 +99,10 @@ Window names are a contract between Trestle models and the ADT builder —
 
 | Area | Missing |
 |---|---|
-| Boot front-end | Pi 5 image/install flow exists; board service DTB source and hardware validation remain |
-| Physical storage | `trestle_block_ops` over NVMe/SATA/USB/SD (Pi 5 SD/NVMe/USB mass storage code exists) |
-| Physical GPU | Pi 5 V3DV build exists; physical DRM/KMS display and board service DTB need validation |
-| Physical input | xHCI/USB HID and/or native PS/2 / I2C drivers (Pi 5 RP1 USB HID exists) |
+| Boot front-end | Pi 4/5 image/install flow exists; board service DTB source and hardware validation remain |
+| Physical storage | `trestle_block_ops` over NVMe/SATA/USB/SD (Pi 4/5 SD/NVMe/USB mass storage code exists) |
+| Physical GPU | Pi 4/5 V3DV build exists; physical DRM/KMS display and board service DTB need validation |
+| Physical input | xHCI/USB HID and/or native PS/2 / I2C drivers (Pi 4/5 USB HID exists; USB 2 hubs supported) |
 | Board services | Board-specific service DTB and memory window setup |
 
 See [Hardware Requirements](../getting-started/hardware-requirements.md) and

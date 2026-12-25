@@ -190,10 +190,10 @@ static void t_fdt(void)
     CHECK(rpi_detect_fdt(f, n, &b) == 0 && b.soc == RPI_SOC_BCM2712 && !b.have_revision && b.mem_bytes == 0);
     free(f);
 
-    // Pi 4: recognised, but no BCM2711 backends in this build.
+    // Pi 4: recognised and supported.
     f = make("raspberrypi,4-model-b\0brcm,bcm2711", 1, 0xc03115, NULL, &n);
     CHECK(rpi_detect_fdt(f, n, &b) == 0 && b.soc == RPI_SOC_BCM2711 && b.step == RPI_STEP_UNKNOWN);
-    CHECK(!rpi_board_supported(&b));
+    CHECK(rpi_board_supported(&b));
     free(f);
 
     // Garbage / truncated / unknown SoC.

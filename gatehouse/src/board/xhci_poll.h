@@ -9,7 +9,10 @@
 // guest as virtio-input (see board_rpi.c and trestle/include/virtio_input.h).
 //
 // What it is, and is not:
-//   * one xHCI controller per object; root-port devices only (no hubs);
+//   * one xHCI controller per object; devices on root ports or behind USB 2
+//     hubs (with transaction translation for low/full speed).  SuperSpeed
+//     hubs are ignored.  Hub ports are polled; the hub's interrupt endpoint
+//     is not used;
 //   * devices present at init are enumerated, and hot-plug is serviced from
 //     xhci_poll(): a connect is debounced for 100 ms and then enumerated, a
 //     disconnect tears the device down;
@@ -30,8 +33,10 @@
 
 #include "trestle.h"
 
-#define XHCI_MAX_DEV     4u
-#define XHCI_MAX_MSC     XHCI_MAX_DEV   // mass-storage devices across all ports
+#define XHCI_MAX_DEV     8u             // hubs included
+#define XHCI_MAX_MSC     4u             // mass-storage devices across all ports
+#define XHCI_HUB_PORTS   8u             // ports driven per hub
+#define XHCI_HUB_SCAN_US 250000u
 #define XHCI_MAX_INTR    6u         // interrupt endpoints across all devices
 #define XHCI_MAX_PORTS   32u
 #define XHCI_POOL_PAGES  128u
@@ -62,6 +67,14 @@ typedef struct {
     u32      ep0_enq, ep0_cycle;
     u16      vid, pid;
     u8       dev_class;
+    // Position in the USB tree.  `port` above is always the root port.
+    u32      route;                 // xHCI route string, a nibble per tier
+    u8       tt_slot, tt_port;      // the HS hub translating for an LS/FS device
+    u8       parent, parent_port;   // parent: dev[] index + 1, 0 = root port
+    // Hubs only.
+    u8       hub_ports;             // 0 = not a hub
+    u8       hub_state[XHCI_HUB_PORTS + 1];
+    u64      hub_since[XHCI_HUB_PORTS + 1];
 } xhci_dev;
 
 // The bulk endpoint pair of one USB mass-storage device.  A controller has
@@ -118,6 +131,7 @@ typedef struct xhci {
 
     u32 last_cc;                    // completion code of the last failed step
     u32 reports, dead_eps;
+    u64 hub_scanned;                // last hub port scan
 
     u8  pool[XHCI_POOL_PAGES * 4096u + 4096u];
     u32 pool_off;

@@ -126,7 +126,7 @@ These aren't bugs you can configure away right now:
 - **No audio, WiFi or Ethernet yet.**
 - **No laptop PS/2 or I2C trackpad drivers yet.**
 - **Physical boards aren't bootable yet.** QEMU is the only complete target;
-  Pi 5 is bring-up code waiting for its first real boot.
+  Pi 4 and Pi 5 are bring-up code waiting for their first real boot.
 
 ## Where next?
 

@@ -4,6 +4,7 @@
 #include "sim_xhci.h"
 #include "brcm_pcie.h"
 #include "xhci_poll.h"
+#include "rpi_hw.h"
 
 typedef struct sim_rp1 sim_rp1;
 sim_rp1 *sim_rp1_new(const brcm_pcie_cfg *cfg);
@@ -114,9 +115,46 @@ static void t_adopt_errors(void)
     CHECK(brcm_pcie_adopt(&g_pcie, c, 0) == BRCM_E_ARG);
 }
 
+// Pi 4: BCM2711 register layout, a VL805 with one 64-bit 4 KiB BAR, DMA 1:1.
+static void t_bcm2711_vl805(void)
+{
+    const brcm_pcie_cfg *c = &brcm_pcie_bcm2711;
+    sim_rp1 *ep;
+    sim_xhci *xs;
+    sim_usb kbd;
+
+    printf("BCM2711: adopt, VL805 BAR0, xHCI with no DMA offset\n");
+    ht_reset();
+    memset(&g_x, 0, sizeof(g_x));
+    ep = sim_rp1_new(c);
+    sim_rp1_ids(ep, 0x34831106u, 0x0c033001u);
+    sim_rp1_set_bar(ep, 0, 0x1000, 1, 0);
+    sim_rp1_set_bar(ep, 1, 0, 0, 0);
+    sim_rp1_set_bar(ep, 3, 0, 0, 0);
+    xs = sim_xhci_new(c->cpu_mem_base, 0, 32, 0, 31);
+    CHECK(brcm_pcie_adopt(&g_pcie, c, brcm_pcie_match_nvme) == BRCM_E_NOMATCH);
+    CHECK(brcm_pcie_adopt(&g_pcie, c, brcm_pcie_match_xhci) == 0);
+    CHECK(g_pcie.vendor == 0x1106 && g_pcie.device == 0x3483);
+    CHECK(g_pcie.bar_cpu[0] == 0x600000000ull && g_pcie.bar_size[0] == 0x1000);
+    CHECK(sim_rp1_bar_addr(ep, 0) == 0xf8000000ull);
+    CHECK(brcm_pcie_dma_offset(&g_pcie) == 0);
+    CHECK(rpi_rd32(c->rc_base + 0x4034) == 0x11);           // RC_BAR2: 4 GiB at 0
+    CHECK(rpi_rd32(c->rc_base + 0x4038) == 0);
+    CHECK((rpi_rd32(c->rc_base + 0x4008) & 0xf8001000u) == (uint32_t)((17u << 27) | 0x1000u));
+    CHECK(rpi_rd32(c->rc_base + 0x402c) == 0 && rpi_rd32(c->rc_base + 0x40ac) == 0);
+    CHECK(rpi_rd32(c->rc_base + 0x400c) == 0xf8000000u);    // outbound PCI base
+    memset(&kbd, 0, sizeof(kbd));
+    kbd.speed = 2; kbd.cfg_desc = kbd_cfg; kbd.cfg_len = sizeof(kbd_cfg);
+    kbd.dev_desc[0] = 18; kbd.dev_desc[1] = 1; kbd.dev_desc[3] = 2; kbd.dev_desc[7] = 8;
+    sim_xhci_attach(xs, 1, &kbd);
+    CHECK(xhci_init(&g_x, g_pcie.bar_cpu[0], 0) == 0);
+    CHECK(xhci_enumerate(&g_x) == 1);
+}
+
 int main(void)
 {
     t_adopt_and_usb();
+    t_bcm2711_vl805();
     t_adopt_errors();
     printf("%s (%d failure%s)\n", ht_failures ? "FAILED" : "ok", ht_failures, ht_failures == 1 ? "" : "s");
     return ht_failures != 0;

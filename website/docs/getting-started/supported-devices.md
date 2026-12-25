@@ -2,14 +2,15 @@
 
 Here's the honest device list. It's split into what boots today (QEMU `virt`),
 what's written and simulator-tested but waiting for a real board (Raspberry
-Pi 5), and what's still just a plan.
+Pi 4 and Pi 5), and what's still just a plan.
 
 !!! warning "QEMU is the only validated boot"
 
     The only end-to-end target today is **QEMU `virt`** on an x86-64 Linux
-    host. Pi 5 has machine data and board backends (SD, NVMe, RP1 USB HID and
-    USB mass storage) that pass simulator tests, but no physical Pi 5 boot has
-    happened yet. Treat the first boot as bring-up.
+    host. Raspberry Pi 4 and Pi 5 have machine data and board backends (SD,
+    NVMe on Pi 5/CM4, RP1/VL805 USB HID and USB mass storage) that pass
+    simulator tests, but no physical Pi 4 or Pi 5 boot has happened yet. Treat
+    the first boot as bring-up.
 
 ## Status badges
 
@@ -27,7 +28,8 @@ Pi 5), and what's still just a plan.
 | `qemu-virt` | QEMU `virt`, GICv3, VMApple identity | <span class="status-ok">Supported</span> | Default target. Full desktop on macOS 27.0 and 27.3. |
 | `qemu-virt-gicv2` | QEMU `virt`, GICv2 + GICv2m | <span class="status-partial">Developer target</span> | Proves the GICv2 path before Pi 5; not in the wizard choices. |
 | `avp` | Apple virtual platform windows | <span class="status-partial">Design reference</span> | The VMApple tree shape Trestle emulates; not bootable on its own. |
-| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-partial">Bring-up (untested)</span> | Machine data, GICv2, runtime CPU/ADT rewriting, SD/NVMe, RP1 USB HID + mass storage (BOT, no hubs/UAS), V3DV service build and install flow. No physical boot yet. |
+| `pi5` | Raspberry Pi 5 / BCM2712 | <span class="status-partial">Bring-up (untested)</span> | Machine data, GICv2, runtime CPU/ADT rewriting, SD/NVMe, RP1 USB HID + mass storage (USB 2 hubs, BOT only, no SuperSpeed hubs/UAS), V3DV service build and install flow. No physical boot yet. |
+| `pi4` | Raspberry Pi 4B / 400 / CM4 / BCM2711 | <span class="status-partial">Bring-up (untested)</span> | Cortex-A72 Armv8.0 with LSE emulation and 4K shadow tables, GICv2, runtime CPU/ADT rewriting, EMMC2 microSD (32-bit register access), VL805 xHCI USB behind PCIe, CM4 NVMe, V3DV service build and install flow. No physical boot yet. |
 | `rk3588` | Rockchip RK3588 | <span class="status-planned">Planned</span> | 4×A55 + 4×A76 machine description; no board front-end/backends yet. |
 | Any physical board today | Real AArch64 hardware | <span class="status-no">Not validated</span> | First hardware bring-up hasn't happened. |
 
@@ -65,9 +67,9 @@ machine description. See [Machines & Boards](../reference/machines.md).
 | `AppleParavirtGPU` / `AppleParavirtIOSurface` | <span class="status-ok">Supported</span> | Stock kexts from the VMApple kernel collection |
 | WindowServer + Metal | <span class="status-ok">Supported</span> | Desktop paints and takes input |
 | reims-vgpu PVG protocol | <span class="status-ok">Supported</span> | Vendored fork with Vulkan backend |
-| Physical GPU backends (V3DV, PanVK, Turnip, native) | <span class="status-partial">Pi 5 V3DV build, untested on hardware</span> | `service/build-mesa.sh` builds the target ICD from `machines/<target>/mesa.json` |
+| Physical GPU backends (V3DV, PanVK, Turnip, native) | <span class="status-partial">Pi 4/5 V3DV build, untested on hardware</span> | `service/build-mesa.sh` builds the target ICD from `machines/<target>/mesa.json` |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | One display port |
-| GPU rendering | <span class="status-ok">Supported</span> | No QEMU host-GPU passthrough: `lantern-service` owns the GPU stack and serves macOS's PVG protocol through reims-vgpu (using Mesa lavapipe under QEMU). On physical boards it uses the target's real GPU through Vulkan (Pi 5 V3DV bring-up). |
+| GPU rendering | <span class="status-ok">Supported</span> | No QEMU host-GPU passthrough: `lantern-service` owns the GPU stack and serves macOS's PVG protocol through reims-vgpu (using Mesa lavapipe under QEMU). On physical boards it uses the target's real GPU through Vulkan (Pi 4/5 V3DV bring-up). |
 
 ### Storage
 
@@ -78,8 +80,8 @@ machine description. See [Machines & Boards](../reference/machines.md).
 | iSC partition | <span class="status-ok">Supported</span> | Built by `tools/mkisc`; macOS 27 needs it |
 | Trust cache injection | <span class="status-ok">Supported</span> | Merged static trust cache on the ESP |
 | Durable xART seed | <span class="status-ok">Supported</span> | `build/xart.img` via the service |
-| Physical NVMe/SATA/USB/SD | <span class="status-partial">Pi 5 bring-up code</span> | BCM2712 microSD, PCIe NVMe and RP1 USB mass storage (BOT only, no UAS/hubs), simulator-tested |
-| External USB storage | <span class="status-partial">Pi 5 bring-up only</span> | Up to four root-port drives; no hubs/UAS |
+| Physical NVMe/SATA/USB/SD | <span class="status-partial">Pi 4/5 bring-up code</span> | BCM2712 microSD, PCIe NVMe and RP1 USB; BCM2711 EMMC2 microSD, CM4 NVMe and VL805 USB mass storage (BOT only, no UAS), simulator-tested |
+| External USB storage | <span class="status-partial">Pi 4/5 bring-up only</span> | Up to four mass-storage devices; USB 2 hubs supported (no SuperSpeed hubs/UAS) |
 
 ### Input
 
@@ -87,7 +89,7 @@ machine description. See [Machines & Boards](../reference/machines.md).
 |---|---|---|
 | USB HID keyboard + absolute pointer | <span class="status-ok">Supported</span> | QEMU xHCI + `usb-kbd` + `usb-tablet` |
 | `AppleVirtIOInput*` front-ends | <span class="status-partial">Via virtio-input options</span> | `INPUT=tablet`, `keyboard`, `mouse`, `both` |
-| Pi 5 RP1 USB HID | <span class="status-partial">Bring-up code</span> | Boot-protocol keyboard/mouse to virtio-input; root ports only; simulator-tested |
+| Pi 4/5 USB HID | <span class="status-partial">Bring-up code</span> | Boot-protocol keyboard/mouse to virtio-input; RP1 (Pi 5) and VL805 (Pi 4) xHCI; USB 2 hubs supported, SuperSpeed hubs ignored; simulator-tested |
 | Laptop PS/2 keyboard | <span class="status-no">Not supported</span> | Needs a VoodooPS2-family native kext |
 | Laptop I2C/HID trackpad | <span class="status-no">Not supported</span> | Needs VoodooI2C/VoodooInput-family work |
 | Touchscreen / Apple multi-touch | <span class="status-no">Not supported</span> | Not part of the stack |

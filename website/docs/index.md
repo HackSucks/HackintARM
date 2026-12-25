@@ -7,7 +7,7 @@ hide:
 <div class="hackintarm-hero" markdown>
 <img class="hero-logo" src="assets/branding/lockup-horizontal-white.svg" alt="HackintARM">
 
-<p class="hero-tag">Experimental · QEMU target works · Pi 5 next</p>
+<p class="hero-tag">Experimental · QEMU target works · Pi 4/5 next</p>
 
 # Run macOS on ARM machines Apple never made.
 
@@ -29,9 +29,9 @@ macOS and give it the virtual Apple machine it expects.
 
     HackintARM is **experimental**. The full desktop works on the QEMU `virt`
     reference target with macOS 27.0 and 27.3. Physical boards are the next
-    step: Raspberry Pi 5 bring-up code exists and is simulator-tested, but it
-    has **not booted on real hardware yet**. This is not a finished installer
-    or a supported product.
+    step: Raspberry Pi 4 and Pi 5 bring-up code exists and is simulator-tested,
+    but neither has **booted on real hardware yet**. This is not a finished
+    installer or a supported product.
 
 ![macOS desktop running under HackintARM](assets/img/desktop.png){ .hackintarm-shot }
 
@@ -43,7 +43,7 @@ macOS and give it the virtual Apple machine it expects.
 | macOS 27.0 (26A428) and 27.3 (26C62) | <span class="status-ok">Working</span> |
 | Setup Assistant, login, Dock, Finder, System Settings | <span class="status-ok">Working</span> |
 | Graphics, display, keyboard and mouse | <span class="status-ok">Working</span> — via Lantern + lantern-service |
-| Physical AArch64 boards | <span class="status-partial">Pi 5 bring-up</span> (untested on hardware); RK3588 <span class="status-planned">planned</span> |
+| Physical AArch64 boards | <span class="status-partial">Pi 4/5 bring-up</span> (untested on hardware); RK3588 <span class="status-planned">planned</span> |
 | Audio, WiFi and Ethernet | <span class="status-no">Not supported yet</span> |
 | Laptop PS/2 and I2C trackpad drivers | <span class="status-no">Not supported yet</span> |
 | CI pre-release artifacts | <span class="status-ok">Automated</span> from `main` |
@@ -70,6 +70,8 @@ macOS and give it the virtual Apple machine it expects.
     <p>The friendly walkthrough: from an empty checkout to the macOS desktop
     with <code>buildnrun</code>.</p>
     <a href="installation/installation-guide/">Installation Guide →</a>
+    <br>
+    <a href="installation/raspberry-pi-4/">Raspberry Pi 4 (Bring-up) →</a>
     <br>
     <a href="installation/raspberry-pi-5/">Raspberry Pi 5 (Bring-up) →</a>
   </div>

@@ -40,6 +40,7 @@ typedef struct {
     int stall_set_idle;            // STALL the first SET_IDLE (and halt EP0)
     int needs_wpr;                 // SS port stays disabled until warm reset
     int fail_config;               // never complete SET_CONFIGURATION
+    int hub_ports;                 // > 0: a working USB 2 hub with this many
 } sim_usb;
 
 sim_xhci *sim_xhci_new(uint64_t base, uint64_t dma_offset, unsigned csz,
@@ -49,6 +50,11 @@ sim_xhci *sim_xhci_new(uint64_t base, uint64_t dma_offset, unsigned csz,
 void sim_xhci_attach(sim_xhci *s, int port, sim_usb *dev);
 void sim_xhci_attach_disk(sim_xhci *s, int port, sim_usb *dev, sim_disk *disk);
 void sim_xhci_detach(sim_xhci *s, int port);
+// Plug into / unplug from port `n` of the (single) hub.  Every accessor that
+// takes a port also takes SIM_HUB_PORT(n).
+#define SIM_HUB_PORT(n) (4 + (n))
+void sim_xhci_hub_attach(sim_xhci *s, int n, sim_usb *dev);
+void sim_xhci_hub_detach(sim_xhci *s, int n);
 // Queue a report on a device's interrupt-IN endpoint (ep address e.g. 0x81);
 // delivered as soon as the driver has a TRB armed.
 void sim_xhci_report(sim_xhci *s, int port, int ep_addr, const uint8_t *data, unsigned len);

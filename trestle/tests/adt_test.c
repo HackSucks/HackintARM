@@ -475,6 +475,16 @@ int main(int argc, char **argv)
     assert(trestle_adt_init(&adt, data, sizeof(data), props,
                             TRESTLE_ARRAY_SIZE(props), nodes,
                             TRESTLE_ARRAY_SIZE(nodes)) == TRESTLE_OK);
+    m = trestle_machine_pi4();
+    build_into(&adt, m);
+    check_platform_contract(&adt, m);
+    assert(m->gic_version == 2);
+    assert(trestle_adt_find(&adt, "/cpus/cpu3") != TRESTLE_ADT_NO_NODE);
+    assert(trestle_adt_find(&adt, "/cpus/cpu4") == TRESTLE_ADT_NO_NODE);
+
+    assert(trestle_adt_init(&adt, data, sizeof(data), props,
+                            TRESTLE_ARRAY_SIZE(props), nodes,
+                            TRESTLE_ARRAY_SIZE(nodes)) == TRESTLE_OK);
     m = trestle_machine_rk3588();
     build_into(&adt, m);
     check_platform_contract(&adt, m);

@@ -33,13 +33,16 @@ backends and macOS-side kexts — not another hypervisor layer.
 | Board | 16K | PAC | Verdict |
 |---|---|---|---|
 | Raspberry Pi 5 (Cortex-A76) | yes | **no** | cheap bring-up; PAC patching; V3DV Vulkan |
+| Raspberry Pi 4 (Cortex-A72) | **no** | **no** | cheap bring-up; 4K shadow tables, LSE emulation; V3DV Vulkan |
 | RK3588 SBC (4×A76 + 4×A55) | yes (A76) | **no** | general box; PAC patching; PanVK; dedicate an A55 to the GPU service |
 | Snapdragon X Elite (Oryon) | yes | **yes** | clean path, no PAC work; Turnip |
 | Armv9 SBC/laptop (X2/A7xx) | yes | yes | ideal if purchasable |
 | Kirin 710A tablet (A73/A53) | **no** | no | 4K-only shadow path (planned; no physical board yet) |
 
 Agreed: a first real target is an **A76-class board (Pi 5 or RK3588)** because it
-is cheap and available; the PAC patcher is what makes it viable.
+is cheap and available; the PAC patcher is what makes it viable. The Pi 4
+(Cortex-A72) is also a bring-up target, exercising the 4K shadow-table and LSE
+emulation compatibility paths.
 
 ---
 

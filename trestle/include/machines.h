@@ -37,6 +37,7 @@ trestle_machine *trestle_machine_avp(void);
 // hardware the port is heading for, and the tests build their trees to keep
 // the GICv2 and heterogeneous paths honest.  Their addresses are marked
 // "planned" until the board is on the bench.
+trestle_machine *trestle_machine_pi4(void);
 trestle_machine *trestle_machine_pi5(void);
 trestle_machine *trestle_machine_rk3588(void);
 

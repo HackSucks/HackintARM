@@ -350,6 +350,7 @@ int xhci_init(xhci *x, u64 base_cpu, u64 dma_offset)
     x->pend_head = x->pend_count = 0;
     x->last_cc = 0;
     x->reports = x->dead_eps = 0;
+    x->hub_scanned = 0;
     for (u32 i = 0; i < XHCI_MAX_DEV; i++) {
         xhci_dev *d = &x->dev[i];
 
@@ -583,6 +584,10 @@ static void dev_remove(xhci *x, xhci_dev *d)
 {
     u8 idx = (u8)(d - x->dev);
 
+    // Whatever hangs off a hub goes first.
+    for (u32 i = 0; i < XHCI_MAX_DEV; i++)
+        if (x->dev[i].used && x->dev[i].parent == idx + 1)
+            dev_remove(x, &x->dev[i]);
     for (u32 i = 0; i < XHCI_MAX_INTR; i++) {
         xhci_intr *ie = &x->intr[i];
 
@@ -608,6 +613,7 @@ static void dev_remove(xhci *x, xhci_dev *d)
     }
     d->used = 0;
     d->slot = 0;
+    d->hub_ports = 0;
 }
 
 static xhci_intr *intr_alloc(xhci *x)
@@ -650,8 +656,20 @@ static void bulk_ctx(const xhci *x, u8 *in_ctx, u32 dci, u32 type, u32 mps,
     c[4] = mps;
 }
 
-static int setup_device(xhci *x, u32 port, u32 speed)
+// Where a device sits.
+typedef struct {
+    u8  port;                       // root port
+    u8  speed;
+    u8  tt_slot, tt_port;
+    u8  parent, parent_port;
+    u32 route;
+} usb_place;
+
+static int hub_setup(xhci *x, xhci_dev *d, u8 config_value);
+
+static int setup_device(xhci *x, const usb_place *at)
 {
+    u32 port = at->port, speed = at->speed;
     xhci_dev *d = 0;
     u32 slot = 0, didx = 0;
     u32 *c;
@@ -678,6 +696,12 @@ static int setup_device(xhci *x, u32 port, u32 speed)
     d->speed = (u8)speed;
     d->vid = d->pid = 0;
     d->dev_class = 0;
+    d->route = at->route;
+    d->tt_slot = at->tt_slot;
+    d->tt_port = at->tt_port;
+    d->parent = at->parent;
+    d->parent_port = at->parent_port;
+    d->hub_ports = 0;
     d->used = 1;
     if (!page_for(x, &d->out_ctx) || !page_for(x, &d->in_ctx) ||
         !page_for(x, &d->ep0_ring) || !page_for(x, &d->buf)) {
@@ -691,8 +715,9 @@ static int setup_device(xhci *x, u32 port, u32 speed)
     c = ctx_at(x, d->in_ctx, 0);
     c[1] = (1u << 0) | (1u << 1);                       // add slot + EP0
     c = ctx_at(x, d->in_ctx, 1);
-    c[0] = (speed << 20) | (1u << 27);
+    c[0] = at->route | (speed << 20) | (1u << 27);
     c[1] = port << 16;
+    c[2] = (u32)at->tt_slot | ((u32)at->tt_port << 8);
     c = ctx_at(x, d->in_ctx, 2);                        // EP0 (DCI 1)
     c[1] = (3u << 1) | (4u << 3) | ((u32)mps << 16);
     c[2] = (u32)dma_of(x, d->ep0_ring) | 1u;
@@ -758,8 +783,12 @@ static int setup_device(xhci *x, u32 port, u32 speed)
             nm = 0;
         }
     }
-    if (is_hub || d->dev_class == 9)
-        rpi_log("usb: hub on a root port: not supported, ignored\n");
+    if (is_hub || d->dev_class == 9) {
+        rc = hub_setup(x, d, d->buf[5]);
+        if (rc >= 0)
+            return rc;
+        goto fail;
+    }
     if (nh == 0 && nm == 0) {
         dev_remove(x, d);                               // nothing we drive
         return 0;
@@ -888,6 +917,199 @@ fail:
     return rc;
 }
 
+// ---- hubs (USB 2) ----------------------------------------------------------
+#define HUB_GET_STATUS      0
+#define HUB_CLEAR_FEATURE   1
+#define HUB_SET_FEATURE     3
+#define HUB_F_PORT_RESET    4u
+#define HUB_F_PORT_POWER    8u
+#define HUB_F_C_CONNECTION  16u
+#define HUB_F_C_RESET       20u
+#define HUB_S_CONNECTION    0x0001u
+#define HUB_S_ENABLE        0x0002u
+#define HUB_S_LOW_SPEED     0x0200u
+#define HUB_S_HIGH_SPEED    0x0400u
+#define HUB_C_CONNECTION    0x0001u
+#define HUB_C_RESET         0x0010u
+
+static int hub_status(xhci *x, xhci_dev *h, u32 p, u32 *st, u32 *chg)
+{
+    int rc = ctrl_xfer(x, h, 0xa3, HUB_GET_STATUS, 0, (u16)p, 4);
+
+    if (rc != 0)
+        return rc;
+    *st = (u32)h->buf[0] | ((u32)h->buf[1] << 8);
+    *chg = (u32)h->buf[2] | ((u32)h->buf[3] << 8);
+    return 0;
+}
+
+static int hub_feature(xhci *x, xhci_dev *h, u8 req, u32 feature, u32 p)
+{
+    return ctrl_xfer(x, h, 0x23, req, (u16)feature, (u16)p, 0);
+}
+
+// Reset a connected hub port and set up what is on it.  Returns HID endpoints
+// started (>= 0) or a negative code.
+static int hub_enum_port(xhci *x, xhci_dev *h, u32 p)
+{
+    usb_place at = { 0 };
+    u32 st = 0, chg = 0, shift = 0;
+    int rc;
+
+    rc = hub_feature(x, h, HUB_SET_FEATURE, HUB_F_PORT_RESET, p);
+    if (rc != 0)
+        return rc;
+    for (u32 ms = 0;; ms += 10) {
+        rpi_udelay(10000);
+        rc = hub_status(x, h, p, &st, &chg);
+        if (rc != 0)
+            return rc;
+        if (chg & HUB_C_RESET)
+            break;
+        if (ms >= 500)
+            return XHCI_E_TIMEOUT;
+    }
+    hub_feature(x, h, HUB_CLEAR_FEATURE, HUB_F_C_RESET, p);
+    rpi_udelay(10000);                          // reset recovery
+    rc = hub_status(x, h, p, &st, &chg);
+    if (rc != 0)
+        return rc;
+    if (!(st & HUB_S_CONNECTION) || !(st & HUB_S_ENABLE))
+        return XHCI_E_NODEV;
+
+    at.port = h->port;
+    at.speed = (st & HUB_S_LOW_SPEED) ? SPEED_LS :
+               (st & HUB_S_HIGH_SPEED) ? SPEED_HS : SPEED_FS;
+    while (shift < 20 && ((h->route >> shift) & 0xfu))
+        shift += 4;
+    if (shift >= 20)
+        return XHCI_E_NODEV;                    // USB's five-hub limit
+    at.route = h->route | (p << shift);
+    if (at.speed != SPEED_HS) {
+        if (h->speed == SPEED_HS) {             // this hub translates
+            at.tt_slot = h->slot;
+            at.tt_port = (u8)p;
+        } else {                                // one further up does
+            at.tt_slot = h->tt_slot;
+            at.tt_port = h->tt_port;
+        }
+    }
+    at.parent = (u8)(h - x->dev + 1);
+    at.parent_port = (u8)p;
+    rpi_loghex("usb: device on hub port : ", p);
+    rpi_loghex("usb:   speed id         : ", at.speed);
+    return setup_device(x, &at);
+}
+
+static void hub_remove_port(xhci *x, xhci_dev *h, u32 p)
+{
+    u8 parent = (u8)(h - x->dev + 1);
+
+    for (u32 i = 0; i < XHCI_MAX_DEV; i++)
+        if (x->dev[i].used && x->dev[i].parent == parent &&
+            x->dev[i].parent_port == p) {
+            rpi_loghex("usb: device removed from hub port : ", p);
+            dev_remove(x, &x->dev[i]);
+        }
+}
+
+// Configure a hub, power its ports and set up what is already plugged in.
+static int hub_setup(xhci *x, xhci_dev *d, u8 config_value)
+{
+    u32 nports, ttt, good_us, st, chg, *c;
+    int rc, started = 0;
+
+    if (d->speed == SPEED_SS) {
+        rpi_log("usb: SuperSpeed hub: not supported, ignored\n");
+        dev_remove(x, d);
+        return 0;
+    }
+    rc = ctrl_xfer(x, d, 0x00, 9, config_value, 0, 0);
+    if (rc != 0)
+        return rc;
+    rc = ctrl_xfer(x, d, 0xa0, 6, 0x2900, 0, 8);        // hub descriptor
+    if (rc != 0)
+        return rc;
+    nports = d->buf[2];
+    if (nports > XHCI_HUB_PORTS)
+        nports = XHCI_HUB_PORTS;
+    ttt = (d->buf[3] >> 5) & 3u;
+    good_us = (u32)d->buf[5] * 2000u;
+
+    // Tell the controller this slot is a hub, or it will not split-transact
+    // for the devices behind it.
+    zero(d->in_ctx, PAGE);
+    rpi_dma_sync(d->out_ctx, PAGE);
+    copy(ctx_at(x, d->in_ctx, 1), ctx_at(x, d->out_ctx, 0), x->csz);
+    c = ctx_at(x, d->in_ctx, 1);
+    c[0] |= 1u << 26;
+    c[1] = (c[1] & 0x00ffffffu) | (nports << 24);
+    if (d->speed == SPEED_HS)
+        c[2] = (c[2] & ~(3u << 16)) | (ttt << 16);
+    c[3] = 0;
+    c = ctx_at(x, d->in_ctx, 0);
+    c[1] = 1u;                                          // slot context only
+    rpi_dma_sync(d->in_ctx, PAGE);
+    rc = cmd(x, TRB_CMD_CONFIG_EP, dma_of(x, d->in_ctx),
+             (u32)d->slot << 24, 0);
+    if (rc != 0)
+        return rc;
+
+    d->hub_ports = (u8)nports;
+    for (u32 p = 1; p <= nports; p++) {
+        d->hub_state[p] = XHCI_PORT_NONE;
+        hub_feature(x, d, HUB_SET_FEATURE, HUB_F_PORT_POWER, p);
+    }
+    rpi_loghex("usb: hub ports          : ", nports);
+    rpi_udelay(good_us + 100000u);                      // power good + debounce
+    for (u32 p = 1; p <= nports; p++) {
+        if (hub_status(x, d, p, &st, &chg) != 0 || !(st & HUB_S_CONNECTION))
+            continue;
+        hub_feature(x, d, HUB_CLEAR_FEATURE, HUB_F_C_CONNECTION, p);
+        rc = hub_enum_port(x, d, p);
+        d->hub_state[p] = XHCI_PORT_HANDLED;
+        if (rc > 0)
+            started += rc;
+    }
+    return started;
+}
+
+// Hot-plug behind one hub: the same three states as a root port.
+static void hub_scan(xhci *x, xhci_dev *h)
+{
+    for (u32 p = 1; p <= h->hub_ports; p++) {
+        u64 now = rpi_now_us();
+        u32 st, chg;
+        int conn, changed;
+
+        if (hub_status(x, h, p, &st, &chg) != 0)
+            return;                     // the hub itself is probably gone
+        conn = (st & HUB_S_CONNECTION) != 0;
+        changed = (chg & HUB_C_CONNECTION) != 0;
+        if (changed)
+            hub_feature(x, h, HUB_CLEAR_FEATURE, HUB_F_C_CONNECTION, p);
+        if (h->hub_state[p] == XHCI_PORT_HANDLED && (!conn || changed)) {
+            hub_remove_port(x, h, p);
+            h->hub_state[p] = XHCI_PORT_NONE;
+        }
+        if (h->hub_state[p] == XHCI_PORT_NONE) {
+            if (conn) {
+                h->hub_state[p] = XHCI_PORT_DEBOUNCE;
+                h->hub_since[p] = now;
+            }
+        } else if (h->hub_state[p] == XHCI_PORT_DEBOUNCE) {
+            if (!conn) {
+                h->hub_state[p] = XHCI_PORT_NONE;
+            } else if (changed) {
+                h->hub_since[p] = now;
+            } else if (now - h->hub_since[p] >= 100000u) {
+                hub_enum_port(x, h, p);
+                h->hub_state[p] = XHCI_PORT_HANDLED;
+            }
+        }
+    }
+}
+
 // ---- ports: enumeration and hot-plug ---------------------------------------
 static u32 portsc_neutral(u32 v)
 {
@@ -929,7 +1151,13 @@ static int enum_port(xhci *x, u32 p)
     speed = (ps >> 10) & 0xfu;
     rpi_loghex("usb: device on port     : ", p);
     rpi_loghex("usb:   speed id         : ", speed);
-    return setup_device(x, p, speed);
+    {
+        usb_place at = { 0 };
+
+        at.port = (u8)p;
+        at.speed = (u8)speed;
+        return setup_device(x, &at);
+    }
 }
 
 int xhci_enumerate(xhci *x)
@@ -1017,6 +1245,12 @@ u32 xhci_poll(xhci *x, xhci_report_cb cb, void *cb_ctx)
         if (((x->port_dirty >> p) & 1u) ||
             x->port_state[p] == XHCI_PORT_DEBOUNCE)
             port_service(x, p);
+    if (rpi_now_us() - x->hub_scanned >= XHCI_HUB_SCAN_US) {
+        x->hub_scanned = rpi_now_us();
+        for (u32 i = 0; i < XHCI_MAX_DEV; i++)
+            if (x->dev[i].used && x->dev[i].hub_ports)
+                hub_scan(x, &x->dev[i]);
+    }
     while (x->pend_count) {
         xhci_report *r = &x->pend[x->pend_head];
 

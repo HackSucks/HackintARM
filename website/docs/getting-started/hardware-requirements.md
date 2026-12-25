@@ -153,6 +153,7 @@ and the repo's `docs/baremetal.md` for the full porting guide.
 | **QEMU `virt`** | Emulated `max` | yes | emulated | GICv3 | <span class="status-ok">Supported reference</span> |
 | **QEMU `virt` GICv2** | Emulated `max` | yes | emulated | GICv2 | <span class="status-partial">Developer test target</span> |
 | **Raspberry Pi 5** | 4× Cortex-A76 | yes | no (PAC patch) | GIC-400 (GICv2) | <span class="status-partial">Bring-up + install flow, untested on hardware</span> |
+| **Raspberry Pi 4** | 4× Cortex-A72 | **no** (4K shadow) | no (PAC patch) | GIC-400 (GICv2) | <span class="status-partial">Bring-up + install flow, untested on hardware</span> |
 | **Rockchip RK3588** | 4× A76 + 4× A55 | yes (A76) | no (PAC patch) | GIC-600 (GICv3) | <span class="status-planned">Planned</span> |
 | **Snapdragon X Elite** | Oryon | yes | yes | GICv3 | <span class="status-planned">Candidate</span> |
 | **Armv9 SBC/laptop** | Cortex-X2 / A7xx | yes | yes | GICv3 | <span class="status-planned">Ideal if available</span> |
@@ -160,12 +161,13 @@ and the repo's `docs/baremetal.md` for the full porting guide.
 
 !!! warning "No physical board has booted macOS yet"
 
-    Pi 5 has board detection, runtime CPU/ADT rewriting, SD/NVMe storage, RP1
-    USB HID/mass-storage backends and a V3DV service build written and
-    simulator-tested, plus an image/install flow. It still needs its first real
-    boot. USB currently has **no hub support**, at most four root-port
-    mass-storage devices, and mass storage uses **Bulk-Only Transport (no
-    UAS)**. Don't buy hardware expecting a plug-and-play install today.
+    Pi 4 and Pi 5 have board detection, runtime CPU/ADT rewriting, SD/NVMe/USB
+    storage backends, USB HID/mass-storage and a V3DV service build written and
+    simulator-tested, plus an image/install flow. They still need their first
+    real boot. USB 2 hubs are supported, but SuperSpeed hubs are not; there are
+    at most four mass-storage devices, and mass storage uses **Bulk-Only
+    Transport (no UAS)**. Don't buy hardware expecting a plug-and-play install
+    today.
 
 ## TL;DR compatibility
 
@@ -174,4 +176,5 @@ and the repo's `docs/baremetal.md` for the full porting guide.
 - **Not supported:** Arm hosts, macOS/Windows build hosts, physical boards,
   audio/WiFi/Ethernet, laptop input.
 - **4K-only CPUs:** covered by incremental shadow page tables, validated under
-  QEMU with `shadow=force`; no physical 4K-only board boot yet.
+  QEMU with `shadow=force`; the Raspberry Pi 4 bring-up code uses them, but no
+  physical 4K-only board boot has happened yet.

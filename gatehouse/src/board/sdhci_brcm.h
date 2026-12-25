@@ -6,8 +6,7 @@
 // Drives the Broadcom/Arasan SDHCI controller that carries the microSD slot:
 //   Raspberry Pi 5 (BCM2712)  "sdio1" / mmc0   host 0x10_00FFF000
 //                                              cfg  0x10_00FFF400
-//   Raspberry Pi 4 (BCM2711)  "emmc2"          host 0xFE340000 (table entry
-//                                              only; see docs/boards-rpi.md)
+//   Raspberry Pi 4 (BCM2711)  "emmc2"          host 0xFE340000, no cfg block
 // Register offsets are the standard SDHCI ones; the cfg block is the
 // brcmstb wrapper Linux's sdhci-brcmstb.c programs (pin select, card-detect
 // override).  The base clock is the 200 MHz fixed "emmc2-clock" of
@@ -31,6 +30,9 @@
 
 #define SDHCI_BRCM_F_NO_HISPEED  (1u << 0)  // stay at 25 MHz
 #define SDHCI_BRCM_F_NO_CARDFORCE (1u << 1) // never override card-detect
+// The controller takes 32-bit register accesses only (BCM2711 EMMC2; Linux
+// sdhci-iproc.c).  Narrow accesses are synthesised from 32-bit ones.
+#define SDHCI_BRCM_F_32BIT_ONLY  (1u << 2)
 
 typedef struct {
     const char *name;
@@ -52,6 +54,9 @@ typedef struct {
     u8  sig_1v8;
     u8  hispeed;
     int last_err;       // most recent failure code, for diagnostics
+    // SDHCI_BRCM_F_32BIT_ONLY: registers held back until COMMAND is written.
+    u32 shadow_blk, shadow_cmd;
+    u8  blk_held, cmd_held;
 } sdhci_brcm;
 
 // Identify and initialise the card.  Returns 0 and fills `s`, or a negative

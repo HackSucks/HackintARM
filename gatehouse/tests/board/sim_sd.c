@@ -20,6 +20,7 @@ struct sim_sd {
     int sdhc, supports_hs;
     int fail_cmd;
     int natural_cd;
+    int strict32;                 // BCM2711 EMMC2: 32-bit accesses only
     int card_1v8;                 // card is latched in 1.8 V signalling
     // card
     int state, app_cmd, rca_set, acmd41_polls, hs_active, bus4;
@@ -390,6 +391,10 @@ static uint32_t host_rd(void *self, uint64_t off, unsigned w)
 {
     sim_sd *s = self;
 
+    if (s->strict32 && (w != 4 || (off & 3))) {
+        printf("  FAIL: %u-byte read at %#x of a 32-bit-only host\n", w, (unsigned)off);
+        ht_failures++;
+    }
     if (off == 0x20 && w == 4)
         return fifo_pop(s);
     if (off == 0x24) {
@@ -418,7 +423,7 @@ static void soft_reset(sim_sd *s, uint8_t mask)
     }
 }
 
-static void host_wr(void *self, uint64_t off, unsigned w, uint32_t v)
+static void host_wr_narrow(void *self, uint64_t off, unsigned w, uint32_t v)
 {
     sim_sd *s = self;
 
@@ -478,6 +483,31 @@ static void host_wr(void *self, uint64_t off, unsigned w, uint32_t v)
     }
 }
 
+static void host_wr(void *self, uint64_t off, unsigned w, uint32_t v)
+{
+    sim_sd *s = self;
+
+    if (!s->strict32) {
+        host_wr_narrow(self, off, w, v);
+        return;
+    }
+    if (w != 4 || (off & 3)) {
+        printf("  FAIL: %u-byte write at %#x of a 32-bit-only host\n", w, (unsigned)off);
+        ht_failures++;
+    }
+    if (off == 0x04 || off == 0x0c) {       // the second half of 0x0c issues
+        host_wr_narrow(self, off, 2, v & 0xffff);
+        host_wr_narrow(self, off + 2, 2, v >> 16);
+    } else if (off == 0x2c) {
+        host_wr_narrow(self, 0x2c, 2, v & 0xffff);
+        host_wr_narrow(self, 0x2e, 1, (v >> 16) & 0xff);
+        if (v >> 24)
+            host_wr_narrow(self, 0x2f, 1, v >> 24);
+    } else {
+        host_wr_narrow(self, off, w, v);
+    }
+}
+
 static uint32_t cfg_rd(void *self, uint64_t off, unsigned w)
 {
     sim_sd *s = self;
@@ -519,6 +549,7 @@ sim_sd *sim_sd_new(uint64_t host_base, uint64_t cfg_base, uint64_t blocks,
     return s;
 }
 
+void sim_sd_set_strict32(sim_sd *s) { s->strict32 = 1; s->natural_cd = 1; }
 void sim_sd_set_fail_cmd(sim_sd *s, int cmd) { s->fail_cmd = cmd; }
 uint8_t *sim_sd_media(sim_sd *s) { return s->media; }
 int sim_sd_highspeed(sim_sd *s) { return s->hs_active && (s->reg[0x28] & 4); }

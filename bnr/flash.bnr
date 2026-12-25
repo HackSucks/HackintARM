@@ -11,9 +11,9 @@ path must be under /dev, its size is checked against the image, and the copy is
 fsync'd. This is the irreversible step: check the path twice.
 
 QEMU virt uses one ESP image (build/esp.img) and one macOS disk
-(build/bnr/combined.img).  Raspberry Pi 5 also boots from the separate FAT32
+(build/bnr/combined.img).  Raspberry Pi 4/5 also boots from the separate FAT32
 ESP image (\EFI\BOOT\BOOTAA64.EFI) and normally keeps the macOS disk on a
-second device; select which image to write here, or use the run step's Pi 5
+second device; select which image to write here, or use the run step's Pi
 installer to write both after confirming the paths.
 
 [option which]

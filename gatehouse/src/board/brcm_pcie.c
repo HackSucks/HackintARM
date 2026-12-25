@@ -9,6 +9,14 @@
 
 // BCM7712-layout register offsets.
 #define MISC_RC_BAR1_CONFIG_LO        0x402c    // + 8 per BAR (BAR1..3)
+// BCM2711 ("generic" layout): the inbound window is RC_BAR2, sized again in
+// MISC_CTRL.SCB0_SIZE.  There is no UBUS remap.
+#define MISC_MISC_CTRL                0x4008
+#define  MISC_CTRL_SCB_ACCESS_EN      (1u << 12)
+#define  MISC_CTRL_SCB0_SIZE_MASK     0xf8000000u
+#define  MISC_CTRL_SCB0_SIZE_SHIFT    27
+#define MISC_RC_BAR2_CONFIG_LO        0x4034
+#define MISC_RC_BAR3_CONFIG_LO        0x403c
 #define MISC_UBUS_BAR1_CONFIG_REMAP   0x40ac    // + 8 per BAR
 #define  UBUS_REMAP_ACCESS_EN         (1u << 0)
 #define MISC_CPU_2_PCIE_MEM_WIN0_LO   0x400c    // + 8 per window
@@ -62,6 +70,21 @@ const brcm_pcie_cfg brcm_pcie_bcm2712_pcie2 = {
     .mem_size = 0x04000000ull,
     .dma_pci_base = 0x1000000000ull,
     .dma_size = 0x1000000000ull,
+};
+
+const brcm_pcie_cfg brcm_pcie_bcm2711 = {
+    .name = "bcm2711-pcie",
+    .rc_base = 0xfd500000ull,
+    // dts: ranges <0x02000000 0x0 0xf8000000  0x6 0x0  0x0 0x04000000>
+    .cpu_mem_base = 0x600000000ull,
+    .pci_mem_base = 0xf8000000ull,
+    .mem_size = 0x04000000ull,
+    // PCI 0 -> CPU 0.  The window is 4 GiB, as the Pi 4 UEFI programs it, but
+    // the bridge cannot reach past 3 GiB (dts dma-ranges); board_rpi.c checks
+    // that every DMA buffer is below that.
+    .dma_pci_base = 0,
+    .dma_size = 0x100000000ull,
+    .bcm2711 = 1,
 };
 
 static u32 rc_rd(const brcm_pcie *p, u32 off) { return rpi_rd32(p->cfg.rc_base + off); }
@@ -159,6 +182,30 @@ static void set_inbound_win(const brcm_pcie *p, u64 pci_base, u64 size,
     rc_wr(p, MISC_UBUS_BAR1_CONFIG_REMAP + 4, (u32)(cpu_base >> 32));
 }
 
+// PCI -> CPU 0 through RC_BAR2.  RC_BAR1 and RC_BAR3 are disabled so that no
+// stale window overlaps it.
+static void set_inbound_win_2711(const brcm_pcie *p, u64 pci_base, u64 size)
+{
+    u32 v;
+
+    rc_wr(p, MISC_RC_BAR1_CONFIG_LO, 0);
+    rc_wr(p, MISC_RC_BAR3_CONFIG_LO, 0);
+    rc_wr(p, MISC_RC_BAR2_CONFIG_LO,
+          ((u32)pci_base & ~0x1fu) | encode_ibar_size(size));
+    rc_wr(p, MISC_RC_BAR2_CONFIG_LO + 4, (u32)(pci_base >> 32));
+    v = rc_rd(p, MISC_MISC_CTRL);
+    v &= ~MISC_CTRL_SCB0_SIZE_MASK;
+    v |= (ilog2_u64(size) - 15u) << MISC_CTRL_SCB0_SIZE_SHIFT;
+    v |= MISC_CTRL_SCB_ACCESS_EN;
+    rc_wr(p, MISC_MISC_CTRL, v);
+}
+
+int brcm_pcie_match_xhci(u32 vendor_device, u32 class_code)
+{
+    (void)vendor_device;
+    return class_code == 0x0c0330u;
+}
+
 int brcm_pcie_match_nvme(u32 vendor_device, u32 class_code)
 {
     (void)vendor_device;
@@ -250,10 +297,16 @@ int brcm_pcie_adopt(brcm_pcie *p, const brcm_pcie_cfg *cfg,
     //    left unused so a BAR is never assigned address 0.
     set_outbound_win(p, 0, cfg->cpu_mem_base, cfg->pci_mem_base,
                      cfg->mem_size);
-    set_inbound_win(p, cfg->dma_pci_base, cfg->dma_size, 0);
+    if (cfg->bcm2711)
+        set_inbound_win_2711(p, cfg->dma_pci_base, cfg->dma_size);
+    else
+        set_inbound_win(p, cfg->dma_pci_base, cfg->dma_size, 0);
 
     // 3. The root port as a PCI-PCI bridge: buses 0 -> 1, memory window.
-    win_base = cfg->pci_mem_base + 0x100000ull;
+    //    Where the window does not start at PCI 0, the first BAR goes at its
+    //    base.  That is where the Pi 4 UEFI puts the VL805, and its xHCI
+    //    driver is still polling that address while we are under it.
+    win_base = cfg->pci_mem_base ? cfg->pci_mem_base : 0x100000ull;
     win_limit = cfg->pci_mem_base + cfg->mem_size - 1;
     rp_wr32(p, PCI_PRIMARY_BUS, 0x00010100u);       // pri 0, sec 1, sub 1
     rp_wr32(p, PCI_MEM_BASE,

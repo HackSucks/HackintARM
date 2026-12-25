@@ -1,0 +1,25 @@
+{
+  "target": "pi4",
+  "gpu": "VideoCore VI",
+  "vulkan_driver": "v3dv",
+  "meson_options": {
+    "gallium-drivers": "v3d,vc4",
+    "vulkan-drivers": "broadcom",
+    "platforms": "drm",
+    "glx": "disabled",
+    "egl": "enabled",
+    "gles2": "enabled",
+    "llvm": "disabled",
+    "lto": "enabled"
+  },
+  "disabled_drivers": [
+    "llvmpipe",
+    "lavapipe",
+    "swrast",
+    "zink",
+    "panvk",
+    "turnip",
+    "radv",
+    "anv"
+  ]
+}

@@ -287,7 +287,7 @@ int rpi_detect_fdt(const void *fdt, u64 max_size, rpi_board *out)
 
 int rpi_board_supported(const rpi_board *b)
 {
-    return b && b->soc == RPI_SOC_BCM2712;
+    return b && (b->soc == RPI_SOC_BCM2711 || b->soc == RPI_SOC_BCM2712);
 }
 
 const char *rpi_soc_name(rpi_soc soc)

@@ -21,21 +21,24 @@ graphics, keyboard and mouse. See [What Works](what-works.md).
 
 ### What doesn't work yet?
 
-- Physical AArch64 board boot. Pi 5 has bring-up backends for SD, NVMe and RP1
-  USB HID/mass storage and needs testing on hardware; RK3588 is planned.
+- Physical AArch64 board boot. Pi 4 and Pi 5 have bring-up backends for SD,
+  NVMe and USB HID/mass storage and need testing on hardware; RK3588 is
+  planned.
 - Audio, WiFi and Ethernet.
 - Laptop PS/2 and I2C trackpad drivers.
 - iCloud, iMessage, App Store and other SEP-gated activation services.
 - Physical bring-up of a 4K-only SoC (shadow page tables work under QEMU with
-  `shadow=force`, no real 4K board yet).
+  `shadow=force`; the Pi 4 bring-up code uses them, no physical 4K board boot
+  yet).
 
 ### Why only QEMU for now?
 
 The architecture is complete and validated on QEMU: PAC rewriting, GICv2/v3,
 stage 2, virtual PCIe, virtio-blk, the paravirtual GPU and the co-located
-service. Pi 5 has board detection, microSD, NVMe and RP1 USB HID/mass storage
-(BOT only, no hubs/UAS) tested against register-level simulators. It still
-needs its first hardware boot, a board service DTB and display bring-up. See
+service. Pi 4 and Pi 5 have board detection, microSD, NVMe (Pi 5/CM4) and
+RP1/VL805 USB HID/mass storage (USB 2 hubs, BOT only, no UAS/SuperSpeed hubs)
+tested against register-level simulators. They still need their first hardware
+boot, a board service DTB and display bring-up. See
 [Supported Devices](../getting-started/supported-devices.md) and
 [Machines & Boards](machines.md).
 
@@ -108,18 +111,20 @@ owns the display/GPU path, speaks macOS's paravirtual GPU protocol through
 reims-vgpu, and renders with Vulkan. On QEMU there is no host-GPU passthrough,
 so that Vulkan backend is Mesa's software lavapipe. On physical boards it uses
 the target's real GPU through Vulkan: `service/build-mesa.sh` builds the single
-ICD named in `machines/<target>/mesa.json` (Pi 5 picks V3DV). The Pi 5 V3DV
-build exists, but physical GPU/KMS validation hasn't happened yet.
+ICD named in `machines/<target>/mesa.json` (Pi 4/5 pick V3DV). The V3DV build
+exists, but physical GPU/KMS validation hasn't happened yet.
 
-### Can I install on a Pi 5 / RK3588 / phone today?
+### Can I install on a Pi 4 / Pi 5 / RK3588 / phone today?
 
-Not as a finished install. Pi 5 is the first bring-up target: `machines/pi5`,
-runtime CPU/ADT rewriting, board detection, SD/NVMe storage, RP1 USB HID/mass
-storage and a V3DV service build compile and pass simulator tests, and the
-build/launcher flow produces `combined.img` and `esp.img`
-(`tools/bnr/pi5-install.sh`). No physical Pi 5 boot yet, and the board service
-DTB/display path still needs bring-up. USB mass storage is BOT-only (no UAS),
-no hubs, max four root-port devices. RK3588 and others are planned.
+Not as a finished install. Pi 4 and Pi 5 are the first bring-up targets:
+`machines/pi4` and `machines/pi5`, runtime CPU/ADT rewriting, board detection,
+SD/NVMe storage, RP1/VL805 USB HID/mass storage and a V3DV service build
+compile and pass simulator tests, and the build/launcher flow produces
+`combined.img` and `esp.img` (`tools/bnr/pi5-install.sh`). No physical Pi 4 or
+Pi 5 boot yet, and the board service DTB/display path still needs bring-up.
+USB mass storage is BOT-only (no UAS), supports USB 2 hubs, and allows at most
+four mass-storage devices; SuperSpeed hubs are ignored. RK3588 and others are
+planned.
 
 ### How do I keep my account when rebuilding?
 

@@ -73,7 +73,7 @@ Lantern implements the VMApple paravirtual GPU contract used by the stock
   The standalone `lantern/host` launcher (`HOST=1`) is legacy/diagnostic only.
 
 On QEMU, `lantern-service` uses Mesa lavapipe as its software Vulkan ICD. On
-physical boards it uses the target's Vulkan driver (Pi 5: V3DV). The service
+physical boards it uses the target's Vulkan driver (Pi 4/5: V3DV). The service
 handles guest mode changes and scales/letterboxes frames into the scanout, and
 can report its physical display size with the mode's aspect so macOS picks a
 sensible desktop scale.

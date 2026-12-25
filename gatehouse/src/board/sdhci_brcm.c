@@ -97,27 +97,93 @@ const sdhci_brcm_cfg sdhci_cfg_bcm2712_sdio1 = {
     .flags = 0,
 };
 
-// BCM2711 EMMC2 (the Pi 4 microSD slot).  Present so the driver is one table
-// entry away on that SoC; no machine file uses it yet, because the Pi 4 still
-// needs its own machine map and PCIe/USB backends (docs/boards-rpi.md).
-// Unverified on hardware.
+// BCM2711 EMMC2 (the Pi 4 microSD slot).  Unverified on hardware.  VERIFY the
+// base clock: the firmware sets it, and a faster one than this overclocks the
+// card.
 const sdhci_brcm_cfg sdhci_cfg_bcm2711_emmc2 = {
     .name = "bcm2711-emmc2",
     .host = 0xfe340000ull,
     .cfg = 0,
     .base_clk_hz = 100000000u,
-    .flags = 0,
+    .flags = SDHCI_BRCM_F_32BIT_ONLY,
 };
 
 // ---- register helpers ------------------------------------------------------
 #define H(s) ((s)->cfg.host)
+#define NARROW_OK(s) (!((s)->cfg.flags & SDHCI_BRCM_F_32BIT_ONLY))
 
 static u32 r32(sdhci_brcm *s, u32 o) { return rpi_rd32(H(s) + o); }
-static u16 r16(sdhci_brcm *s, u32 o) { return rpi_rd16(H(s) + o); }
-static u8  r8(sdhci_brcm *s, u32 o)  { return rpi_rd8(H(s) + o); }
-static void w32(sdhci_brcm *s, u32 o, u32 v) { rpi_wr32(H(s) + o, v); }
-static void w16(sdhci_brcm *s, u32 o, u16 v) { rpi_wr16(H(s) + o, v); }
-static void w8(sdhci_brcm *s, u32 o, u8 v)   { rpi_wr8(H(s) + o, v); }
+
+static void w32(sdhci_brcm *s, u32 o, u32 v)
+{
+    rpi_wr32(H(s) + o, v);
+    // The iproc core can drop back-to-back writes that are closer than a few
+    // SD clocks.  It only matters at identification speed.
+    if (!NARROW_OK(s) && o != SDHCI_BUFFER && s->clock_hz <= 400000u)
+        rpi_udelay(s->clock_hz ? 4000000u / s->clock_hz + 1u : 10u);
+}
+
+// The 32-bit word holding offset `o`, as software last wrote it.
+static u32 word_of(sdhci_brcm *s, u32 o)
+{
+    if ((o & ~3u) == SDHCI_BLOCK_SIZE && s->blk_held)
+        return s->shadow_blk;
+    if ((o & ~3u) == SDHCI_TRANSFER_MODE && s->cmd_held)
+        return s->shadow_cmd;
+    return r32(s, o & ~3u);
+}
+
+static u16 r16(sdhci_brcm *s, u32 o)
+{
+    if (NARROW_OK(s))
+        return rpi_rd16(H(s) + o);
+    return (u16)(word_of(s, o) >> ((o & 2u) * 8u));
+}
+
+static u8 r8(sdhci_brcm *s, u32 o)
+{
+    if (NARROW_OK(s))
+        return rpi_rd8(H(s) + o);
+    return (u8)(r32(s, o & ~3u) >> ((o & 3u) * 8u));
+}
+
+static void w16(sdhci_brcm *s, u32 o, u16 v)
+{
+    u32 shift = (o & 2u) * 8u, word;
+
+    if (NARROW_OK(s)) {
+        rpi_wr16(H(s) + o, v);
+        return;
+    }
+    word = (word_of(s, o) & ~(0xffffu << shift)) | ((u32)v << shift);
+    if (o == SDHCI_BLOCK_SIZE || o == SDHCI_BLOCK_COUNT) {
+        s->shadow_blk = word;
+        s->blk_held = 1;
+    } else if (o == SDHCI_TRANSFER_MODE) {
+        s->shadow_cmd = word;
+        s->cmd_held = 1;
+    } else {
+        if (o == SDHCI_COMMAND) {
+            // Writing this word issues the command, so the block registers go
+            // first and the transfer mode goes with it.
+            if (s->blk_held)
+                w32(s, SDHCI_BLOCK_SIZE, s->shadow_blk);
+            s->blk_held = s->cmd_held = 0;
+        }
+        w32(s, o & ~3u, word);
+    }
+}
+
+static void w8(sdhci_brcm *s, u32 o, u8 v)
+{
+    u32 shift = (o & 3u) * 8u;
+
+    if (NARROW_OK(s)) {
+        rpi_wr8(H(s) + o, v);
+        return;
+    }
+    w32(s, o & ~3u, (r32(s, o & ~3u) & ~(0xffu << shift)) | ((u32)v << shift));
+}
 
 static int fail(sdhci_brcm *s, int code)
 {
@@ -433,6 +499,7 @@ int sdhci_brcm_init(sdhci_brcm *s, const sdhci_brcm_cfg *cfg)
     s->clock_hz = 0;
     s->ccs = s->bus4 = s->sig_1v8 = s->hispeed = 0;
     s->last_err = 0;
+    s->blk_held = s->cmd_held = 0;
 
     // Did firmware leave the card in 1.8 V signalling?  A card only leaves
     // that state on a power cycle, which we must not perform.

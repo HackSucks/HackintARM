@@ -4,12 +4,15 @@
 // gatehouse/src/board/board_rpi.c - identify the Raspberry Pi and register its
 // storage backends.  See docs/boards-rpi.md.
 //
-// What gets registered, on a supported (BCM2712) board:
+// What gets registered:
 //   virtual PCI slot 1   virtio-blk   <- NVMe on the external PCIe x1 connector
 //   virtual PCI slot 2   virtio-blk   <- the microSD card
 //   virtual PCI slot 3   virtio-input <- USB keyboards (RP1 xHCI, boot protocol)
 //   virtual PCI slot 4   virtio-input <- USB mice
 //   virtual PCI slots 5-8 virtio-blk  <- up to four USB mass-storage drives
+// The slots are the same on both SoCs.  On BCM2711 (Pi 4) there is one PCIe
+// controller, so slot 1 is only filled on a CM4 with an NVMe in its x1 slot,
+// and slots 3-8 are the VL805 xHCI of a Pi 4B/400.
 // Every function is optional and independent: a board with only an SD card
 // gets slot 2, a board with only an NVMe gets slot 1.  Which one macOS boots
 // from is a property of the volume, not of this code.
@@ -112,8 +115,7 @@ void gh_board_rpi_early(EFI_SYSTEM_TABLE *st)
         }
     }
     if (!rpi_board_supported(&g_board))
-        gh_log("board: not supported by this build (no BCM2711 backends); "
-               "no storage backends\n");
+        gh_log("board: not supported by this build; no storage backends\n");
 }
 
 const gh_cpu_topology *gh_board_rpi_cpu_topology(void)
@@ -123,16 +125,33 @@ const gh_cpu_topology *gh_board_rpi_cpu_topology(void)
     return &g_board.cpu_topology;
 }
 
+static int is_2711(void) { return g_board.soc == RPI_SOC_BCM2711; }
+
+// BCM2711's PCIe bridge cannot reach DRAM above 3 GiB.  Every DMA buffer lives
+// inside one of our static objects, so check the objects.
+static int dma_reachable(const void *p, u64 len)
+{
+    if (!is_2711() || (u64)(usize)p + len <= 0xc0000000ull)
+        return 1;
+    gh_loghex("board: DMA buffer above 3 GiB, PCIe device skipped: ",
+              (u64)(usize)p);
+    return 0;
+}
+
 static int add_nvme(trestle_pci_host *host)
 {
     int rc;
 
-    rc = brcm_pcie_adopt_nvme(&g_pcie, &brcm_pcie_bcm2712_pcie1);
+    if (!dma_reachable(&g_nvme, sizeof(g_nvme)))
+        return 0;
+    rc = brcm_pcie_adopt_nvme(&g_pcie, is_2711() ? &brcm_pcie_bcm2711
+                                                 : &brcm_pcie_bcm2712_pcie1);
+    if (is_2711() && rc == BRCM_E_NOMATCH)
+        return 0;                       // a Pi 4B's VL805: see add_usb_input
     if (rc != 0) {
         gh_loghex("board: pcie1/NVMe     : not available, code ", (u64)(i64)rc);
         if (rc == BRCM_E_NOLINK)
-            gh_log("board:   PCIe link is down; firmware must train it "
-                   "(dtparam=pciex1)\n");
+            gh_log("board:   PCIe link is down; firmware must train it\n");
         return 0;
     }
     gh_loghex("board: NVMe vendor    : ", g_pcie.vendor);
@@ -161,7 +180,8 @@ static int add_nvme(trestle_pci_host *host)
 
 static int add_sd(trestle_pci_host *host)
 {
-    int rc = sdhci_brcm_init(&g_sd, &sdhci_cfg_bcm2712_sdio1);
+    int rc = sdhci_brcm_init(&g_sd, is_2711() ? &sdhci_cfg_bcm2711_emmc2
+                                              : &sdhci_cfg_bcm2712_sdio1);
 
     if (rc != 0) {
         gh_loghex("board: microSD        : not available, code ", (u64)(i64)rc);
@@ -370,12 +390,28 @@ static int add_usb_disk(trestle_pci_host *host)
     return n;
 }
 
-static int add_usb_input(trestle_pci_host *host)
+// Find the xHCI controllers and their DMA offset.  Returns how many.
+static int find_usb(u64 base[RP1_USB_CTRLS], u64 *dma_off, int *dwc3)
 {
-    u64 bar, dma_off;
-    u8 keys[32], rel[2], btn[35];
-    int rc, ctrls = 0, n_devices = 0;
+    int rc;
 
+    if (is_2711()) {
+        if (!dma_reachable(g_xhci, sizeof(g_xhci)))
+            return 0;
+        // The VL805's firmware is already loaded: UEFI did it, and adopting
+        // the link instead of resetting it keeps it that way.
+        rc = brcm_pcie_adopt(&g_rp1, &brcm_pcie_bcm2711, brcm_pcie_match_xhci);
+        if (rc != 0) {
+            gh_loghex("board: VL805 (USB)    : not available, code ",
+                      (u64)(i64)rc);
+            return 0;
+        }
+        base[0] = g_rp1.bar_cpu[0];
+        *dma_off = brcm_pcie_dma_offset(&g_rp1);
+        *dwc3 = 0;
+        gh_loghex("board: VL805 BAR0 (cpu): ", base[0]);
+        return base[0] ? 1 : 0;
+    }
     rc = brcm_pcie_adopt(&g_rp1, &brcm_pcie_bcm2712_pcie2,
                          brcm_pcie_match_rp1);
     if (rc != 0) {
@@ -384,19 +420,30 @@ static int add_usb_input(trestle_pci_host *host)
             gh_log("board:   RP1 PCIe link is down\n");
         return 0;
     }
-    bar = g_rp1.bar_cpu[1];
-    if (!bar) {
+    if (!g_rp1.bar_cpu[1]) {
         gh_log("board: RP1: no peripheral BAR\n");
         return 0;
     }
-    gh_loghex("board: RP1 BAR1 (cpu) : ", bar);
-    dma_off = brcm_pcie_dma_offset(&g_rp1);
+    gh_loghex("board: RP1 BAR1 (cpu) : ", g_rp1.bar_cpu[1]);
+    for (u32 i = 0; i < RP1_USB_CTRLS; i++)
+        base[i] = g_rp1.bar_cpu[1] + RP1_XHCI_OFF(i);
+    *dma_off = brcm_pcie_dma_offset(&g_rp1);
+    *dwc3 = 1;
+    return RP1_USB_CTRLS;
+}
 
-    for (u32 i = 0; i < RP1_USB_CTRLS; i++) {
+static int add_usb_input(trestle_pci_host *host)
+{
+    u64 base[RP1_USB_CTRLS], dma_off = 0;
+    u8 keys[32], rel[2], btn[35];
+    int rc, ctrls = 0, n_devices = 0, found, dwc3 = 0;
+
+    found = find_usb(base, &dma_off, &dwc3);
+    for (u32 i = 0; i < (u32)found; i++) {
         int n;
 
-        g_xhci[i].dwc3 = 1;
-        rc = xhci_init(&g_xhci[i], bar + RP1_XHCI_OFF(i), dma_off);
+        g_xhci[i].dwc3 = dwc3;
+        rc = xhci_init(&g_xhci[i], base[i], dma_off);
         if (rc != 0) {
             gh_loghex("board: xHCI init failed, code ", (u64)(i64)rc);
             continue;

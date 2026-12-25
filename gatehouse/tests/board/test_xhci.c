@@ -65,7 +65,7 @@ static void t_basic(unsigned csz)
     sim_usb kbd = mk(2, kbd_cfg, sizeof(kbd_cfg), 0, 8, 0xc31c);       // LS keyboard
     sim_usb mouse = mk(1, mouse_cfg, sizeof(mouse_cfg), 0, 64, 0xc077);// FS mouse, EP0 = 64
     sim_usb combo = mk(4, combo_cfg, sizeof(combo_cfg), 0, 9, 0xc52b); // SS composite dongle
-    sim_usb hub = mk(3, hub_cfg, sizeof(hub_cfg), 9, 64, 0x0101);      // HS hub: unsupported
+    sim_usb hub = mk(3, hub_cfg, sizeof(hub_cfg), 9, 64, 0x0101);      // HS hub: no class requests
     int rc;
 
     printf("xhci: LS keyboard, FS mouse (EP0 resize), SS composite, hub  [%u-byte contexts]\n", csz);
@@ -96,7 +96,7 @@ static void t_basic(unsigned csz)
     CHECK(sim_xhci_boot_protocol(sim, 1, 0) && sim_xhci_boot_protocol(sim, 2, 0));
     CHECK(sim_xhci_boot_protocol(sim, 3, 0) && sim_xhci_boot_protocol(sim, 3, 1));
     CHECK(sim_xhci_set_idle_seen(sim, 1, 0));
-    CHECK(sim_xhci_cmd_count(sim, 14) == 1 && sim_xhci_cmd_count(sim, 16) == 1);   // stall recovery ran
+    CHECK(sim_xhci_cmd_count(sim, 14) == 2 && sim_xhci_cmd_count(sim, 16) == 2);   // SET_IDLE + the mute hub
     CHECK(sim_xhci_cmd_count(sim, 13) == 1);                                       // only the FS mouse resized EP0
     CHECK(sim_xhci_ep0_mps(sim, 2) == 64 && sim_xhci_ep0_mps(sim, 1) == 8);
     CHECK(sim_xhci_ep_interval(sim, 1, 0x81) == 6);                                // LS 10 ms -> 2^6
@@ -331,6 +331,84 @@ static void t_hotplug(void)
     CHECK(sim_xhci_erdp_ok(sim));
 }
 
+// The Pi 4B shape: every USB 2 device sits behind one HS hub.
+static void t_hub(unsigned csz, int hub_speed)
+{
+    sim_xhci *sim;
+    sim_usb hub = mk(hub_speed, hub_cfg, sizeof(hub_cfg), 9, 64, 0x0101);
+    sim_usb kbd = mk(2, kbd_cfg, sizeof(kbd_cfg), 0, 8, 0xc31c);       // LS
+    sim_usb mouse = mk(1, mouse_cfg, sizeof(mouse_cfg), 0, 64, 0xc077);// FS
+    sim_usb disk = mk(hub_speed, bot_cfg, sizeof(bot_cfg), 0, 64, 0x5678);
+    uint8_t a[8] = { 0, 0, 0x04, 0, 0, 0, 0, 0 };
+    u32 pool;
+
+    printf("xhci: hub with keyboard, mouse, disk; hot-plug behind it  [%u, hub speed %d]\n", csz, hub_speed);
+    ht_reset();
+    memset(&g_x, 0, sizeof(g_x));
+    sim = sim_xhci_new(BASE, DMA_OFF, csz, 0, 31);                     // VL805-like scratchpads
+    hub.hub_ports = 4;
+    sim_xhci_attach(sim, 1, &hub);
+    sim_xhci_hub_attach(sim, 1, &kbd);
+    sim_xhci_hub_attach(sim, 3, &mouse);
+    CHECK(xhci_init(&g_x, BASE, DMA_OFF) == 0);
+    CHECK(xhci_enumerate(&g_x) == 2);
+    CHECK(sim_xhci_slots_in_use(sim) == 3 && alive_eps(&g_x) == 2);
+    sim_xhci_report(sim, SIM_HUB_PORT(1), 0x81, a, 8);
+    CHECK(poll_all(&g_x) == 1 && g_cap.kind == XHCI_KIND_KEYBOARD && g_cap.data[0][2] == 0x04);
+
+    // Hot-plug a disk into the hub: scan, debounce, enumerate.
+    sim_xhci_hub_attach(sim, 4, &disk);
+    for (int i = 0; i < 4; i++) { ht_advance_us(260000); poll_all(&g_x); }
+    CHECK(sim_xhci_slot_for_port(sim, SIM_HUB_PORT(4)) != 0 && g_x.msc[0].alive);
+
+    // Unplug and replug the keyboard: no pool growth.
+    pool = g_x.pool_off;
+    for (int i = 0; i < 6; i++) {
+        sim_xhci_hub_detach(sim, 1);
+        ht_advance_us(260000);
+        poll_all(&g_x);
+        CHECK(sim_xhci_slot_for_port(sim, SIM_HUB_PORT(1)) == 0);
+        sim_xhci_hub_attach(sim, 1, &kbd);
+        for (int k = 0; k < 3; k++) { ht_advance_us(260000); poll_all(&g_x); }
+        CHECK(sim_xhci_slot_for_port(sim, SIM_HUB_PORT(1)) != 0);
+    }
+    CHECK(g_x.pool_off == pool);
+
+    // Pulling the hub takes everything behind it.
+    sim_xhci_detach(sim, 1);
+    poll_all(&g_x);
+    CHECK(sim_xhci_slots_in_use(sim) == 0 && alive_eps(&g_x) == 0 && !g_x.msc[0].alive);
+}
+
+// Worst case for the page pool: VL805 scratchpads, a hub, four disks, kbd, mouse.
+static void t_hub_full(void)
+{
+    sim_xhci *sim;
+    sim_usb hub = mk(3, hub_cfg, sizeof(hub_cfg), 9, 64, 0x0101);
+    sim_usb kbd = mk(2, kbd_cfg, sizeof(kbd_cfg), 0, 8, 0xc31c);
+    sim_usb mouse = mk(1, mouse_cfg, sizeof(mouse_cfg), 0, 64, 0xc077);
+    sim_usb d[4];
+
+    printf("xhci: hub + four disks + keyboard + mouse fit the page pool\n");
+    ht_reset();
+    memset(&g_x, 0, sizeof(g_x));
+    sim = sim_xhci_new(BASE, DMA_OFF, 64, 0, 31);
+    hub.hub_ports = 4;
+    sim_xhci_attach(sim, 1, &hub);
+    sim_xhci_hub_attach(sim, 1, &kbd);
+    sim_xhci_hub_attach(sim, 2, &mouse);
+    for (int i = 0; i < 4; i++)
+        d[i] = mk(3, bot_cfg, sizeof(bot_cfg), 0, 64, (uint16_t)(0x5000 + i));
+    sim_xhci_hub_attach(sim, 3, &d[0]);
+    sim_xhci_hub_attach(sim, 4, &d[1]);
+    sim_xhci_attach(sim, 3, &d[2]);
+    sim_xhci_attach(sim, 4, &d[3]);
+    CHECK(xhci_init(&g_x, BASE, DMA_OFF) == 0);
+    CHECK(xhci_enumerate(&g_x) == 2);
+    for (int i = 0; i < 4; i++)
+        CHECK(g_x.msc[i].alive);
+}
+
 #include "virtio_input.h"
 static trestle_virtio_input g_kb;
 static int g_ev_n; static uint16_t g_ev_type[32], g_ev_code[32];
@@ -381,6 +459,10 @@ int main(void)
     t_basic(64);
     t_short_packet_and_filtering();
     t_init_errors();
+    t_hub(32, 3);
+    t_hub(64, 3);
+    t_hub(32, 1);
+    t_hub_full();
     t_hotplug();
     t_end_to_end_typing();
     printf("%s (%d failure%s)\n", ht_failures ? "FAILED" : "ok", ht_failures, ht_failures == 1 ? "" : "s");

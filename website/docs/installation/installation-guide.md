@@ -142,8 +142,9 @@ kernel. Everything is incremental and resumable.
 
     QEMU `virt` has no real GPU, so the service renders with Mesa's lavapipe
     inside the guest. Physical boards build their own Vulkan driver from
-    `machines/<target>/mesa.json` with `service/build-mesa.sh` (Pi 5 uses
-    V3DV). See [Raspberry Pi 5](raspberry-pi-5.md).
+    `machines/<target>/mesa.json` with `service/build-mesa.sh` (Pi 4/5 use
+    V3DV). See [Raspberry Pi 4](raspberry-pi-4.md) and
+    [Raspberry Pi 5](raspberry-pi-5.md).
 
 ---
 
@@ -195,7 +196,7 @@ Outputs land in `build/bnr/ipsw/`:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `machine` | `qemu-virt` | Target machine. `pi5` is the untested bring-up target; `rk3588` is planned. |
+| `machine` | `qemu-virt` | Target machine. `pi4` and `pi5` are the untested bring-up targets; `rk3588` is planned. |
 | `out` | `build/bnr/combined.img` | Combined APFS disk output |
 | `size` | `40 GiB` | APFS container size: `40` or `48` GiB |
 | `data_src` | *(empty)* | Existing image whose Data volume (account, home, first-login state) to preserve |
@@ -261,8 +262,8 @@ The `run` stage defaults are tuned for the reference target.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `target` | `qemu` | `qemu` or `bare` (Pi 5 install hand-off) |
-| `machine` | `auto` | Follows the last Build machine, or pick `qemu-virt`/`pi5`/`rk3588` |
+| `target` | `qemu` | `qemu` or `bare` (Pi 4/5 install hand-off) |
+| `machine` | `auto` | Follows the last Build machine, or pick `qemu-virt`/`pi4`/`pi5`/`rk3588` |
 | `image` | last build output | Root disk image to attach |
 | `cpus` | `6` | vCPUs, 1–8 in QEMU (the machine table ceiling is 32 physical cores) |
 | `mem` | `6G` | Guest RAM: `4G`, `6G` or `8G` |

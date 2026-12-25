@@ -24,7 +24,7 @@ REIMS      ?= $(BUILD)/reims-aarch64
 # Vulkan ICD for the target.  machines/$(TARGET)/mesa.json names the one
 # driver: qemu-virt has no Vulkan driver and uses the dev-only lavapipe
 # closure (service/fetch-lavapipe.sh, controlled by LAVAPIPE); boards with a
-# real GPU (pi5 V3DV, rk3588 PanVK) build/stage their ICD with
+# real GPU (pi4/pi5 V3DV, rk3588 PanVK) build/stage their ICD with
 # service/build-mesa.sh from the same mesa.json (controlled by MESA).
 LAVAPIPE   ?= 1
 MESA       ?= 1
@@ -189,7 +189,7 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init $(ICD_DEP)
 	# dev-only lavapipe closure (service/fetch-lavapipe.sh) unless
 	# LAVAPIPE=0, which builds the shipping shape the size gate measures.
 	# A target with a real GPU in machines/$(TARGET)/mesa.json stages only
-	# its own driver's closure (pi5: V3DV, not lavapipe) unless MESA=0.
+	# its own driver's closure (pi4/pi5: V3DV, not lavapipe) unless MESA=0.
 	if [ -n "$(VULKAN_DRIVER)" ]; then \
 	  if [ "$(MESA)" = 1 ]; then \
 	    [ -d "$(MESA_ROOT)/usr" ] || { \

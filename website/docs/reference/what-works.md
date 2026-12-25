@@ -45,7 +45,7 @@ unsupported.
 | On-the-fly boot-arg editor | <span class="status-ok">Working</span> | Hold E while pressing a macOS entry |
 | Startup sound (WAV/MP3) | <span class="status-partial">HDA validated under QEMU; I2S/TDM via `[audio]`</span> | `boot-chime=1`; `\startup.wav` or `\startup.mp3` |
 | Multiple displays / hotplug | <span class="status-no">Not supported</span> | Single display port |
-| GPU rendering | <span class="status-ok">Working</span> | `lantern-service` owns the GPU and serves macOS's PVG protocol through reims-vgpu; QEMU renders with lavapipe (no host-GPU passthrough), while physical boards use the target's real Vulkan GPU (Pi 5 V3DV bring-up). |
+| GPU rendering | <span class="status-ok">Working</span> | `lantern-service` owns the GPU and serves macOS's PVG protocol through reims-vgpu; QEMU renders with lavapipe (no host-GPU passthrough), while physical boards use the target's real Vulkan GPU (Pi 4/5 V3DV bring-up). |
 
 ## Input and platform
 
@@ -60,13 +60,13 @@ unsupported.
 | Co-located `lantern-service` | <span class="status-ok">Working</span> | Time-shares core 0 with XNU; no host process |
 | Durable xART seed | <span class="status-ok">Working</span> | `build/xart.img` via service |
 | Configurable identity | <span class="status-ok">Working</span> | `model`, `chip`, `serial-number` in config.txt |
-| 4K-only CPU shadow page tables | <span class="status-partial">QEMU `shadow=force` validated</span> | Automatic incremental 16K→4K on `TGran16 == 0`; no physical 4K board yet |
+| 4K-only CPU shadow page tables | <span class="status-partial">QEMU `shadow=force` validated</span> | Automatic incremental 16K→4K on `TGran16 == 0`; Pi 4 bring-up uses them, no physical 4K board boot yet |
 
 ## Not working / limitations
 
 | Feature | Status | Details |
 |---|---|---|
-| Physical-board boot | <span class="status-partial">Pi 5 bring-up needs hardware testing</span> | Pi 5 board detection, runtime CPU/ADT rewriting, SD/NVMe and RP1 USB backends, V3DV service build and install flow exist and pass simulator tests. No physical boot yet. RK3588 planned. |
+| Physical-board boot | <span class="status-partial">Pi 4/5 bring-up needs hardware testing</span> | Pi 4 and Pi 5 board detection, runtime CPU/ADT rewriting, SD/NVMe/USB backends, V3DV service build and install flow exist and pass simulator tests. No physical boot yet. RK3588 planned. |
 | iCloud / iMessage / App Store | <span class="status-no">Not working</span> | No SEP-backed D-key/UIK or activation chain; `mobileactivationd` fails with `Invalid UIK/UCRT` |
 | Apple account / activation | <span class="status-no">Limited</span> | SEP-gated services fail; local login/desktop unaffected |
 | Audio in macOS | <span class="status-no">Not yet</span> | Bootloader chime works; no macOS audio backend |
@@ -77,7 +77,7 @@ unsupported.
 | Laptop I2C trackpad | <span class="status-no">Not yet</span> | Needs native I2C/HID work |
 | Accelerated 3D performance | <span class="status-partial">Software only under QEMU</span> | Guest lavapipe is slow; TCG is slow |
 | Real Mac-style sleep/wake | <span class="status-no">Not validated</span> | Not part of the tested path |
-| Physical storage backends | <span class="status-partial">Pi 5 bring-up code</span> | Pi 5 SD/NVMe/USB mass storage behind Trestle virtio-blk; BOT-only, root-port only, max four devices, no hubs/UAS; not booted on hardware |
+| Physical storage backends | <span class="status-partial">Pi 4/5 bring-up code</span> | Pi 4/5 SD/NVMe/USB mass storage behind Trestle virtio-blk; BOT-only, max four devices, USB 2 hubs supported (no UAS/SuperSpeed hubs); not booted on hardware |
 
 ## Good to know
 

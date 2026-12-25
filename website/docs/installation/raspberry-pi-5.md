@@ -3,7 +3,8 @@
 This is the Pi 5 bring-up page. **Pi 5 is not a finished install yet.** The
 machine description, runtime CPU discovery/ADT rewriting, board storage/USB
 backends and V3DV service build exist and pass simulator tests, but **no
-physical Pi 5 boot has been completed**. Keep a serial console handy.
+physical Pi 5 boot has been completed**. Keep a serial console handy. For the
+BCM2711 Pi 4 see the [Pi 4 page](raspberry-pi-4.md).
 
 !!! warning "Untested on real hardware"
 
@@ -23,7 +24,8 @@ physical Pi 5 boot has been completed**. Keep a serial console handy.
 - Storage for the macOS disk and normally a **separate** device for the ESP.
   `combined.img` is a whole GPT disk; `esp.img` is a whole 512 MiB FAT32 image.
 - A 3-pin debug serial connection at 115200 for the first boot.
-- USB keyboard/mouse directly on the root ports (no hubs).
+- USB keyboard/mouse directly on the root ports or behind a USB 2 hub
+  (SuperSpeed hubs are ignored).
 - Your own IPSW; the repo contains no Apple binaries.
 
 ## Build the Pi 5 images
@@ -94,7 +96,8 @@ The **Write to disk** stage can write either image individually.
 ## Boot and bring-up
 
 1. Connect the ESP and macOS disk, attach the serial console, keyboard and
-   mouse directly to root ports, then power on with Pi 5 UEFI firmware.
+   mouse (directly to root ports or behind a USB 2 hub), then power on with
+   Pi 5 UEFI firmware.
 2. Pick the UEFI boot entry for the ESP (or let firmware find
    `\EFI\BOOT\BOOTAA64.EFI`). Gatehouse starts, shows the picker if GOP is
    available, and boots the macOS entry.
@@ -109,12 +112,12 @@ The **Write to disk** stage can write either image individually.
 
 ## Pi 5 caveats
 
-- **No USB hubs.** Only devices directly on RP1 root ports.
+- **USB 2 hubs only.** SuperSpeed hubs are ignored; hub ports are polled.
 - **No UAS.** Mass storage uses Bulk-Only Transport + SCSI; UAS-only drives
   won't attach, dual-mode drives must offer BOT. One command in flight.
 - **Max four USB mass-storage drives** (slots 5–8), LUN 0 only.
-- **Boot-protocol HID only** for root-port keyboards/mice; no report-mode
-  media keys/wheel, no isochronous audio/video, no hubs.
+- **Boot-protocol HID only** for keyboards/mice; no report-mode media
+  keys/wheel, no isochronous audio/video.
 - **USB hotplug visibility is best-effort.** Attach drives before power-on for
   predictable macOS disk enumeration; new PCI functions/capacity changes need
   guest PCI rescan. New keyboards/mice work through the existing virtio-input

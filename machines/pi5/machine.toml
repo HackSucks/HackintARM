@@ -12,9 +12,8 @@
 # 2/4/8/16 GB boards) have the same peripheral map for everything this file
 # describes; RAM size is read from the firmware memory map at boot (see [ram]),
 # and the stepping is detected at runtime for logging (gatehouse/src/board/
-# rpi_detect.c).  The Pi 4 (BCM2711, Cortex-A72) has no machine file: its
-# GIC-400, PCIe root complex, VL805 USB and storage wiring differ from
-# BCM2712/RP1 (docs/boards-rpi.md).
+# rpi_detect.c).  The Pi 4 (BCM2711) is a different peripheral map and has its
+# own file, machines/pi4.
 id = "pi5"
 kind = "board"
 description = """
