@@ -78,6 +78,9 @@ python3 machines/gen_gh.py --machine "$MACHINE" --check \
 step "Host shadow page-table core test"
 make -C gatehouse test-shadow
 
+step "Host LSE decode/emulation core test"
+make -C gatehouse test-lse
+
 step "Host core parser tests (config, FDT, Mach-O, ADT, boot_args)"
 make -C gatehouse test-core
 

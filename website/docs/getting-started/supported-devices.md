@@ -109,6 +109,7 @@ machine description. See [Machines & Boards](../reference/machines.md).
 | EL2 virtualization | <span class="status-ok">Supported</span> | QEMU `virtualization=on`; Trestle at EL2 |
 | Stage 2 page tables | <span class="status-ok">Supported</span> | RAM XN, MMIO trap windows |
 | PAC / arm64e | <span class="status-ok">Supported</span> | Native on PAuth CPUs; identity rewriter on A76-class |
+| LSE atomics on Armv8.0 | <span class="status-ok">Supported</span> | Runtime `ID_AA64ISAR0_EL1.Atomic` check; LL/SC emulation on Cortex-A72-class cores |
 | GICv2 and GICv3 | <span class="status-ok">Supported</span> | Published from machine descriptions |
 | SMP | <span class="status-ok">Supported</span> | Multi-vCPU XNU bring-up |
 | 16 KiB stage-1 | <span class="status-ok">Supported</span> | Native on 16K CPUs |

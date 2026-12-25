@@ -23,6 +23,7 @@ backends and macOS-side kexts — not another hypervisor layer.
 | AArch64 with EL2 | XNU runs at EL1; Gatehouse/Trestle need EL2 | essentially all AArch64 SoCs |
 | **16 KB stage-1 granule, or 4K shadow support** | XNU arm64 is 16K-only; no 4K build exists for macOS userspace | Direct on 16K cores (check `ID_AA64MMFR0_EL1.TGran16`, not the vendor's Linux default); 4K-only cores use Gatehouse's incremental 16K→4K shadow page tables automatically |
 | **PAC, or a PAC plan** | modern system binaries are arm64e-only | PAC is *optional* in Armv8.3, *mandatory* only in Armv9 |
+| **LSE atomics, or the LSE compatibility path** | XNU and arm64e userland use Armv8.1 atomic instructions unconditionally | Gatehouse detects `ID_AA64ISAR0_EL1.Atomic` and emulates them on Armv8.0 cores such as Cortex-A72 (Pi 4) |
 | GICv2/v3 | the VMApple XNU binds **GIC** (AppleARMGICv2/v3); the AVP tree is `gic,vmappl1` + `ARM,gicv3` | the machine file states `[gic] version` and the tree carries the matching compatible/regions; no AIC shim is needed for the VMApple kernel (that is only true of native Apple Silicon macOS) |
 | UEFI / unlockable boot | Trestle/Gatehouse loader + ADT | locked secure-boot SoCs are out |
 | Storage controller + xHCI + display/GPU | usable desktop | storage and xHCI can be Trestle-backed or native; GPU needs an open Vulkan driver |
@@ -223,6 +224,39 @@ userland on a Cortex-A76-class model, alongside SHA3.
   the hook is emulated; anything undecodable falls back to XNU's SIGILL.
 - **DIT/SSBS/TCO** and **range `TLBI`** are rewritten to NOP / mov-zero /
   `hvc` when the CPU lacks them, with runtime ID-register checks.
+- **PAN (Armv8.1), UAO (Armv8.2)** are rewritten to NOP when
+  `ID_AA64MMFR1_EL1.PAN` / `ID_AA64MMFR2_EL1.UAO` are zero.  Without PAN,
+  privileged user accesses are always allowed, so writes have no architectural
+  effect.  `mrs uao` reports zero, while `mrs pan` reports one because XNU's
+  context-switch path asserts that PAN is enabled on entry; the CPU has no
+  PAN permission checks to conflict with that answer either way.
+- **LRCPC `LDAPR` (Armv8.3)** is rewritten to the stronger `LDAR` form when
+  `ID_AA64ISAR1_EL1.LRCPC` is zero; Armv8.0 already has `LDAR`.
+- **Armv8.1 LSE atomics** (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/
+  `LDUMAX`/`LDUMIN`, `SWP`, `CAS`, `CASP`, and the `ST*` aliases) are
+  UNDEFINED on Armv8.0 cores such as Cortex-A72.  Gatehouse checks
+  `ID_AA64ISAR0_EL1.Atomic`; when it is zero, kernel text is rewritten to an
+  `hvc` side-table entry and user text is left in place for the EL0
+  undefined-instruction hook.  Both paths decode the instruction and run an
+  `LDXR`/`STXR` (or `LDXP`/`STXP` for `CASP`) loop.  EL2 normally runs with
+  its MMU and caches off (Device memory, where exclusives are not guaranteed),
+  so around the loop it briefly enables a small identity-mapped EL2 stage-1
+  view of guest RAM as Normal write-back inner-shareable and turns on EL2's
+  data cache; the EL2 image itself stays Device.  The touched line is cleaned
+  and invalidated before the uncached view is restored, so the operation is
+  atomic and coherent with guest cacheable mappings.  Because the EL2 write
+  bypasses the stage-2 read-only protection on guest page-table pages, the
+  kernel path reports the written bytes to the shadow layer, which mirrors
+  any changed 16 KiB PTE into the active 4 KiB shadow roots (XNU's pmap uses
+  LSE atomics for some PTE updates).  The module is `gatehouse/src/lse.c` with
+  a host-tested decode/ALU core in `lse_core.c`.
+- **Armv8.2 dot product** (`SDOT`/`UDOT`/`USDOT` three-same and the
+  `SDOT`/`UDOT`/`USDOT`/`SUDOT` indexed-element forms) is absent on
+  Cortex-A72.  macOS executes it unconditionally (for example in
+  `com.apple.iokit.EndpointSecurity`).  When `ID_AA64ISAR0_EL1.DP` is zero,
+  kernel text is replaced with an `hvc` whose handler emulates the byte
+  multiply-accumulate using the saved SIMD `Q` registers; user sites are
+  emulated from the EL0 undefined-instruction hook.
 
 Fallback (debugging only, not production): trap and return the pointer unchanged
 ("always authenticates").
@@ -248,6 +282,9 @@ selects them automatically from `ID_AA64MMFR0_EL1.TGran16`:
   LSE `CAS` commit are emulated directly; rarer unemulatable writes fall back
   to one hardware single-step over that single 16K page (without touching
   `PSTATE.D`, so guest exceptions cannot capture a modified DAIF state).
+  When the LSE lowering has already replaced a kernel `CAS`/`SWP` with an
+  `hvc`, the EL2 emulator forwards the changed words to this layer so the
+  shadow is updated even though the store bypassed stage-2 permissions.
 - Trapped guest 16K VA/range TLBIs widen to four 4K hardware TLBIs per 16K
   page; whole-ASID and all flushes use the corresponding 4K forms.
 - The traps are armed only for XNU. The service guest never runs with shadow

@@ -60,7 +60,7 @@ boot_args = "debug=0x14e -v -noprogress serial=3 cpus=1 kextlog=0xfff keepsyms=1
 [soc]
 base = 0x08000000
 size = 0x38000000
-timebase_hz = 1000000000
+timebase_hz = 62500000
 
 # DRAM.  A template: Gatehouse reads the firmware memory map at boot, picks the
 # largest usable run and rewrites this, /pram and /arm-io in place.  The QEMU

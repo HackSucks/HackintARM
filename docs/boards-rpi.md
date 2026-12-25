@@ -19,11 +19,14 @@ PCI.
 |---|---|---|
 | Pi 5, 2 / 4 / 8 / 16 GB | BCM2712 (C0, C1, D0), 4x Cortex-A76 | bring-up: `machines/pi5` (untested on hardware) |
 | CM5, CM5 Lite, Pi 500 | BCM2712 | same SoC; storage wiring differs, not covered |
-| Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | **not supported** |
+| Pi 4B, 400, CM4 | BCM2711, 4x Cortex-A72 | **not supported yet** (LSE compatibility added; needs `machines/pi4`) |
 
 **Pi 4 (BCM2711, Cortex-A72).** Not covered by this drop, and no longer ruled
 out by the 16 KiB-granule floor now that the project supports a 4 KiB granule.
-What carries over: the SD driver has an unverified BCM2711 `emmc2` table entry
+The other Armv8.0 gap is handled: Cortex-A72 has no FEAT_LSE, so Gatehouse
+detects `ID_AA64ISAR0_EL1.Atomic == 0` and emulates LSE atomics with LL/SC
+(`gatehouse/src/lse.c`, see [baremetal.md](baremetal.md)). What carries over:
+the SD driver has an unverified BCM2711 `emmc2` table entry
 (`sdhci_cfg_bcm2711_emmc2`), and `xhci_poll`, `usb_hid` and virtio-input are
 controller-agnostic. What does not: it needs its own `machines/pi4` (GIC-400,
 BCM2711 map), the Pi 4's USB is a VL805 xHCI behind PCIe (a standard PCI

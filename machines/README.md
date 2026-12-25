@@ -73,7 +73,7 @@ target_type = "VMA2MACOS"
 [soc]
 base = 0x08000000         # gPESoCBasePhys: every device "reg" is relative to it
 size = 0x38000000         # the /arm-io window, up to the start of RAM
-timebase_hz = 1000000000  # CNTFRQ: the kernel's whole time base
+timebase_hz = 62500000    # CNTFRQ: the kernel's whole time base
 
 [ram]
 base = 0x40000000         # a template; the boot's firmware map overrides it

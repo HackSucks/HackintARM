@@ -1769,6 +1769,58 @@ static int sh_guest_store_updates(u64 tpa, u64 ipa, u64 value, u32 size,
 	return 0;
 }
 
+void gh_shadow_lse_write(u64 pa, u32 size, const u64 *old_q)
+{
+	u64 tpa, old_word;
+	u32 off, first, last, e, i;
+	u32 ns;
+	int removed = 0;
+	int dirty = 0;
+
+	if (!sh_active || size == 0u || size > 16u || !old_q)
+		return;
+	tpa = pa & ~(SH_GUEST_PAGE - 1ULL);
+	sh_lock_acquire();
+	ns = (u32)sh_snap_bindings(tpa, &removed);
+	if (removed)
+		dirty = 1;
+	if (ns == 0)
+		goto out;
+	off = (u32)(pa - tpa);
+	first = off / 8u;
+	last = (off + size - 1u) / 8u;
+	if (last < first || last - first > 1u)
+		goto out;
+	for (e = first; e <= last; e++) {
+		u64 nd = 0;
+
+		if (sh_guest_read64(tpa + 8ULL * e, &nd))
+			continue;
+		old_word = old_q[e - first];
+		if (nd == old_word)
+			continue;
+		for (i = 0; i < ns; i++) {
+			struct sh_binding sb;
+
+			sb.guest_pa = sh_snaps[i].guest_pa;
+			sb.va_base = sh_snaps[i].va_base;
+			sb.root_idx = sh_snaps[i].root_idx;
+			sb.next = -1;
+			sb.level = sh_snaps[i].level;
+			sb.valid = 1;
+			sb.pad[0] = sb.pad[1] = 0;
+			if (sh_update_entry(sh_snaps[i].root_idx, &sb, e,
+			    nd, old_word))
+				sh_err("shadow PTE update failed");
+		}
+		dirty = 1;
+	}
+out:
+	if (dirty)
+		sh_sync_publish();
+	sh_lock_release();
+}
+
 static void sh_arm_step(unsigned core, u64 tpa)
 {
 	u64 spsr, mdcr, mdscr;

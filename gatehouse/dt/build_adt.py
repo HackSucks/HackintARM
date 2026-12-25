@@ -833,7 +833,8 @@ def build(machine=None, lantern=True, gsrp="syscfg", cpus=None,
     # number the machine reports in CNTFRQ_EL0.  This is where XNU gets its
     # time base from (see TIMEBASE_HZ above), so it has to match the counter
     # this machine actually runs.  The authentic AVP declares 24 MHz for all
-    # six; only the *value* is machine-specific, and QEMU's counter is 1 GHz.
+    # six; only the *value* is machine-specific, and Gatehouse rewrites it
+    # from CNTFRQ_EL0 at boot so every CPU model gets its real counter rate.
     # ---------------------------------------------------------------------
     # One node per CPU.  reg is the *physical* cpu id (MPIDR_EL1 AFF1:AFF0);
     # XNU requires it (ml_parse_cpu_topology: ML_READPROP_MANDATORY) and later

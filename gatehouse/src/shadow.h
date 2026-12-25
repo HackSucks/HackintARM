@@ -53,6 +53,16 @@ int gh_shadow_dabt(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs,
 int gh_shadow_step_done(void);
 
 /*
+ * Mirror a write performed by the EL2 LSE emulator.  Those writes bypass the
+ * stage-2 read-only protection on guest page-table pages, so when an atomic
+ * instruction (for example CAS/CASL updating a PTE) touches a bound guest
+ * table page, the changed descriptors must be propagated to active shadows.
+ * `old_q` holds the 8-byte-aligned words covering the write range before the
+ * operation.  The guest memory must already contain the new value.
+ */
+void gh_shadow_lse_write(u64 pa, u32 size, const u64 *old_q);
+
+/*
  * Execute the hardware 4K TLBI(s) equivalent to one guest VA TLBI operand.
  * `guest_shift` is the guest's translation granule shift (12 or 14);
  * `all_asids`, `last_level` and `local` select the variant.  Also used by

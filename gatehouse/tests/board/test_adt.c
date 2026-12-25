@@ -261,7 +261,7 @@ static void t_hetero_grow(void)
     CHECK(topo.cluster_count == 2 && topo.explicit_clusters);
 
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &topo,
-        3, 0x20000) == 0);
+        62500000, 3, 0x20000) == 0);
     CHECK(outsz > 0 && outsz < sizeof(out));
     CHECK(nend(out, 0) == outsz);
     CHECK(r32(out + 4) == 3);
@@ -289,6 +289,8 @@ static void t_hetero_grow(void)
             r32(v) == 0x400u + (uint32_t)i);
         CHECK(get(out, c, "clock-frequency", &v, &l) == 0 && l == 8 &&
             r64(v) == (cl ? 2400000000ull : 1800000000ull));
+        CHECK(get(out, c, "timebase-frequency", &v, &l) == 0 && l == 8 &&
+            r64(v) == 62500000);
         CHECK(get(out, c, "state", &v, &l) == 0 &&
             !strcmp((const char *)v, i == 0 ? "running" : "waiting"));
         CHECK(get(out, c, "compatible", &v, &l) == 0 &&
@@ -340,7 +342,7 @@ static void t_pi5_explicit(void)
     CHECK(topo.cluster_count == 4 && topo.explicit_clusters);
 
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &topo,
-        2, 0) == 0 && nend(out, 0) == outsz);
+        62500000, 2, 0) == 0 && nend(out, 0) == outsz);
     size_t cpus = path(out, "cpus", NULL);
     CHECK(cpus != 0 && r32(out + cpus + 4) == 4);
     // regs are the Pi 5 MPIDR affinities 0x000, 0x100, 0x200, 0x300.
@@ -381,7 +383,7 @@ static void t_linear_shrink(void)
     topo.cpus[0].compatible_len = 0;
     CHECK(!topo.explicit_clusters);
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &topo,
-        3, 0x20000) == 0 && nend(out, 0) == outsz);
+        62500000, 3, 0x20000) == 0 && nend(out, 0) == outsz);
     size_t cpus = path(out, "cpus", NULL);
     CHECK(cpus != 0 && r32(out + cpus + 4) == 1);
     size_t c = pend(out, cpus);
@@ -433,7 +435,7 @@ static void t_bootargs_append_and_errors(void)
     npatch(&a, root, 1, 2);
 
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &topo,
-        2, 0) == 0 && nend(out, 0) == outsz);
+        62500000, 2, 0) == 0 && nend(out, 0) == outsz);
     size_t ch = path(out, "chosen", NULL);
     const uint8_t *v;
     uint32_t l;
@@ -444,19 +446,19 @@ static void t_bootargs_append_and_errors(void)
     gh_cpu_topology bad = topo;
     bad.count = 0;
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &bad,
-        2, 0) != 0);
+        62500000, 2, 0) != 0);
     bad.count = GH_CPU_MAX + 1;
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &bad,
-        2, 0) != 0);
+        62500000, 2, 0) != 0);
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, 64, &outsz, &topo,
-        2, 0) != 0);
+        62500000, 2, 0) != 0);
     CHECK(gh_adt_rewrite_cpus(a.b, a.n, out, sizeof(out), &outsz, &topo,
-        3, 0) != 0);
+        62500000, 3, 0) != 0);
     uint8_t broken[32768];
     memcpy(broken, a.b, a.n);
     broken[4] = 0xff;
     CHECK(gh_adt_rewrite_cpus(broken, a.n, out, sizeof(out), &outsz, &topo,
-        2, 0) != 0);
+        62500000, 2, 0) != 0);
 }
 
 int main(void)

@@ -270,6 +270,7 @@ typedef struct {
     u64                  src_size;
     adt_out              out;
     const gh_cpu_topology *topo;
+    u64                  timebase_hz;
     u32                  gic_version;
     u64                  gic_redist_frame;
     int                  failed;
@@ -371,6 +372,16 @@ static void emit_cpu_props(rw_ctx *c, const u8 *t_hdr, u32 cpu_index,
         out_prop_u32(o, t_hdr, "reg", cpu->mpidr);
     } else if (prop_name_is(t_hdr, "clock-frequency") && cpu->clock_hz) {
         out_prop_u64(o, t_hdr, "clock-frequency", (u64)cpu->clock_hz);
+    } else if (c->timebase_hz && prop_name_is(t_hdr, "timebase-frequency")) {
+        out_prop_u64(o, t_hdr, "timebase-frequency", c->timebase_hz);
+    } else if (c->timebase_hz && prop_name_is(t_hdr, "memory-frequency")) {
+        out_prop_u64(o, t_hdr, "memory-frequency", c->timebase_hz);
+    } else if (c->timebase_hz && prop_name_is(t_hdr, "peripheral-frequency")) {
+        out_prop_u64(o, t_hdr, "peripheral-frequency", c->timebase_hz);
+    } else if (c->timebase_hz && prop_name_is(t_hdr, "fixed-frequency")) {
+        out_prop_u64(o, t_hdr, "fixed-frequency", c->timebase_hz);
+    } else if (c->timebase_hz && prop_name_is(t_hdr, "bus-frequency")) {
+        out_prop_u64(o, t_hdr, "bus-frequency", c->timebase_hz);
     } else if (prop_name_is(t_hdr, "compatible") &&
                cpu->compatible_len > 0) {
         u32 src_len = cpu->compatible_len;
@@ -593,7 +604,7 @@ static void emit_node(rw_ctx *c, u64 src_node, node_kind kind)
 }
 
 int gh_adt_rewrite_cpus(const u8 *dt, u64 size, u8 *dst, u64 cap,
-    u64 *out_size, const gh_cpu_topology *topo,
+    u64 *out_size, const gh_cpu_topology *topo, u64 timebase_hz,
     u32 gic_version, u64 gic_redist_frame)
 {
     rw_ctx c;
@@ -617,6 +628,7 @@ int gh_adt_rewrite_cpus(const u8 *dt, u64 size, u8 *dst, u64 cap,
     c.out.len = 0;
     c.out.err = 0;
     c.topo = topo;
+    c.timebase_hz = timebase_hz;
     c.gic_version = gic_version;
     c.gic_redist_frame = gic_redist_frame;
     c.failed = 0;

@@ -25,6 +25,8 @@
 #include "gh.h"
 #include "pauth.h"
 #include "shadow.h"
+#include "lse.h"
+#include "lse_core.h"
 
 #define GH_PAC_HVC_BASE     0x6800u
 #define GH_PAC_HVC_MASK     0xfe00u
@@ -72,6 +74,10 @@ static u64 g_tlbi_rewritten;
 static u64 g_tlbi_emulated;
 static u64 g_compat_rewritten;
 static u64 g_sha3_rewritten;
+static u64 g_dot_rewritten;
+static u64 g_lse_rewritten;
+static u64 g_lse_undef_sites;
+static u64 g_lse_unsupported;
 static u64 g_undef_sites;
 static u64 g_undef_emulated;
 
@@ -143,14 +149,15 @@ static int pac_rewrite_enabled(int is_user)
  */
 int gh_pac_rewriting(void)
 {
-	return pac_rewrite_enabled(0) || pac_rewrite_enabled(1);
+	return pac_rewrite_enabled(0) || pac_rewrite_enabled(1) ||
+	    !gh_lse_supported();
 }
 
 /* True when some instruction may fault at EL0 and needs the kernel hook. */
 int gh_pac_needs_undef_hook(void)
 {
 	return pac_rewrite_enabled(0) || pac_rewrite_enabled(1) ||
-	    !pac_has_sha3();
+	    !pac_has_sha3() || !gh_lse_supported();
 }
 
 static int pac_has_dit(void)
@@ -227,6 +234,62 @@ static int pac_has_sha3(void)
 		__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
 		/* ID_AA64ISAR0_EL1.SHA3[35:32]. */
 		cached = ((isar0 >> 32) & 0xfu) != 0;
+	}
+	return cached;
+}
+
+static int pac_has_dotprod(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		u64 isar0;
+
+		__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+		/* ID_AA64ISAR0_EL1.DP[47:44]: signed/unsigned dot product. */
+		cached = ((isar0 >> 44) & 0xfu) != 0;
+	}
+	return cached;
+}
+
+static int pac_has_pan(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		u64 mmfr1;
+
+		__asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+		/* ID_AA64MMFR1_EL1.PAN[23:20]. */
+		cached = ((mmfr1 >> 20) & 0xfu) != 0;
+	}
+	return cached;
+}
+
+static int pac_has_uao(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		u64 mmfr2;
+
+		__asm__ volatile("mrs %0, id_aa64mmfr2_el1" : "=r"(mmfr2));
+		/* ID_AA64MMFR2_EL1.UAO[7:4]. */
+		cached = ((mmfr2 >> 4) & 0xfu) != 0;
+	}
+	return cached;
+}
+
+static int pac_has_lrcpc(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		u64 isar1;
+
+		__asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(isar1));
+		/* ID_AA64ISAR1_EL1.LRCPC[23:20]. */
+		cached = ((isar1 >> 20) & 0xfu) != 0;
 	}
 	return cached;
 }
@@ -322,6 +385,129 @@ static void pac_emulate_sha3(u32 var, u32 rd, u32 rn, u32 rm, u32 ra,
 }
 
 /*
+ * Decode the Armv8.2 dot-product family: SDOT/UDOT/USDOT (three same) and
+ * SDOT/UDOT/USDOT/SUDOT (vector x indexed element).  `sn`/`sm` are 1 when the
+ * corresponding input bytes are unsigned, 0 when signed.  `q` selects 2S
+ * (64-bit) versus 4S (128-bit) accumulators; for lane forms `idx` selects one
+ * of the four 32-bit elements (four bytes) of Vm.
+ */
+static int pac_dot_decode(u32 insn, u32 *sn, u32 *sm, u32 *q, u32 *lane,
+    u32 *idx, u32 *rd, u32 *rn, u32 *rm)
+{
+	u32 u = (insn >> 29) & 1u;
+
+	*rd = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	*rm = (insn >> 16) & 0x1fu;
+	*q = (insn >> 30) & 1u;
+
+	if ((insn & 0x9fe0f400u) == 0x0e809400u) {
+		u32 mixed = (insn >> 11) & 1u;
+
+		if (mixed == 0u) {
+			*sn = u;
+			*sm = u;
+		} else if (u == 0u) {
+			*sn = 1u;		/* USDOT: unsigned x signed */
+			*sm = 0u;
+		} else {
+			return 0;
+		}
+		*lane = 0u;
+		*idx = 0u;
+		return 1;
+	}
+	if ((insn & 0x9f000400u) == 0x0f000000u) {
+		u32 size = (insn >> 22) & 3u;
+		u32 opc = (insn >> 12) & 0xfu;
+
+		if (size == 2u && opc == 0xeu) {
+			*sn = u;
+			*sm = u;
+		} else if (size == 2u && opc == 0xfu && u == 0u) {
+			*sn = 1u;		/* USDOT lane */
+			*sm = 0u;
+		} else if (size == 0u && opc == 0xfu && u == 0u) {
+			*sn = 0u;		/* SUDOT lane */
+			*sm = 1u;
+		} else {
+			return 0;
+		}
+		*lane = 1u;
+		*idx = ((insn >> 21) & 1u) | (((insn >> 11) & 1u) << 1);
+		return 1;
+	}
+	return 0;
+}
+
+static int pac_s8(u8 v)
+{
+	return (v & 0x80u) ? (int)v - 256 : (int)v;
+}
+
+static void pac_put_bytes(u8 *b, u64 lo, u64 hi)
+{
+	u32 i;
+
+	for (i = 0; i < 8u; i++) {
+		b[i] = (u8)(lo >> (8u * i));
+		b[8u + i] = (u8)(hi >> (8u * i));
+	}
+}
+
+static void pac_get_bytes(const u8 *b, u64 *lo, u64 *hi)
+{
+	u64 l = 0, h = 0;
+	u32 i;
+
+	for (i = 0; i < 8u; i++) {
+		l |= (u64)b[i] << (8u * i);
+		h |= (u64)b[8u + i] << (8u * i);
+	}
+	*lo = l;
+	*hi = h;
+}
+
+static void pac_emulate_dot(u32 sn, u32 sm, u32 q, u32 lane, u32 idx,
+    u32 rd, u32 rn, u32 rm, u64 *regs)
+{
+	u8 nb[16], mb[16], db[16];
+	u64 nlo, nhi, mlo, mhi, dlo, dhi;
+	u32 lanes = q ? 4u : 2u;
+	u32 i, j;
+
+	pac_q_read(regs, rn, &nlo, &nhi);
+	pac_q_read(regs, rm, &mlo, &mhi);
+	pac_q_read(regs, rd, &dlo, &dhi);
+	pac_put_bytes(nb, nlo, nhi);
+	pac_put_bytes(mb, mlo, mhi);
+	pac_put_bytes(db, dlo, dhi);
+	for (i = 0; i < lanes; i++) {
+		u32 acc = (u32)db[4u * i] |
+		    ((u32)db[4u * i + 1u] << 8) |
+		    ((u32)db[4u * i + 2u] << 16) |
+		    ((u32)db[4u * i + 3u] << 24);
+
+		for (j = 0; j < 4u; j++) {
+			u32 ni = 4u * i + j;
+			u32 mi = lane ? 4u * idx + j : ni;
+			int a = sn ? (int)nb[ni] : pac_s8(nb[ni]);
+			int b = sm ? (int)mb[mi] : pac_s8(mb[mi]);
+
+			acc += (u32)(a * b);
+		}
+		db[4u * i] = (u8)acc;
+		db[4u * i + 1u] = (u8)(acc >> 8);
+		db[4u * i + 2u] = (u8)(acc >> 16);
+		db[4u * i + 3u] = (u8)(acc >> 24);
+	}
+	pac_get_bytes(db, &dlo, &dhi);
+	if (!q)
+		dhi = 0;
+	pac_q_write(regs, rd, dlo, dhi);
+}
+
+/*
  * Instructions XNU executes unconditionally while restoring thread state that
  * are only defined when an optional PSTATE feature is implemented.  The
  * feature is purely a timing/speculation control, so ignoring the write and
@@ -375,6 +561,53 @@ static int pac_compat_rewrite(u32 insn, u32 *out)
 		}
 		if (insn == 0xd503409fu || insn == 0xd503419fu) {
 			*out = nop;			/* msr tco, #0/#1 */
+			return 1;
+		}
+	}
+	if (!pac_has_pan()) {
+		/* FEAT_PAN (Armv8.1): PSTATE.PAN write/read.  Without PAN,
+		 * privileged access to user pages is always allowed, so writes
+		 * have no observable effect.  XNU's context-switch path asserts
+		 * that PAN is enabled on entry to the context switch, so report
+		 * PAN as set rather than clear. */
+		if ((insn & 0xfffff0ffu) == 0xd500409fu) {
+			*out = nop;			/* msr pan, #imm */
+			return 1;
+		}
+		if ((insn & 0xffffffe0u) == 0xd5184260u) {
+			*out = nop;			/* msr pan, xN */
+			return 1;
+		}
+		if ((insn & 0xffffffe0u) == 0xd5384260u) {
+			*out = 0xd2800020u | rd;	/* mov xN, #1 */
+			return 1;
+		}
+	}
+	if (!pac_has_uao()) {
+		/* FEAT_UAO (Armv8.2): same story as PAN; with PAN absent the
+		 * override has no observable effect. */
+		if ((insn & 0xfffff0ffu) == 0xd500407fu) {
+			*out = nop;			/* msr uao, #imm */
+			return 1;
+		}
+		if ((insn & 0xffffffe0u) == 0xd5184280u) {
+			*out = nop;			/* msr uao, xN */
+			return 1;
+		}
+		if ((insn & 0xffffffe0u) == 0xd5384280u) {
+			*out = 0xaa1f03e0u | rd;	/* mrs xN, uao */
+			return 1;
+		}
+	}
+	if (!pac_has_lrcpc()) {
+		/* FEAT_LRCPC (Armv8.3): LDAPR is the RCpc acquire load.
+		 * A full LDAR is stronger than required and is available on
+		 * Armv8.0, so rewrite it in place. */
+		if ((insn & 0x3ffffc00u) == 0x38bfc000u) {
+			u32 size = (insn >> 30) & 3u;
+
+			*out = 0x08dffc00u | (size << 30) |
+			    (insn & 0x3ffu);
 			return 1;
 		}
 	}
@@ -567,6 +800,24 @@ static void pac_set_sp_el1(u64 v)
 	__asm__ volatile("msr sp_el1, %0\n\tisb" :: "r"(v) : "memory");
 }
 
+/* Page rewrites and side-table allocation can race when several cores first
+ * fetch different (or the same) pages.  EL2 traps have interrupts masked, so
+ * a plain spin lock is enough. */
+static volatile int g_pac_lock;
+
+static void pac_lock(void)
+{
+	while (__atomic_exchange_n(&g_pac_lock, 1, __ATOMIC_ACQUIRE)) {
+		while (__atomic_load_n(&g_pac_lock, __ATOMIC_RELAXED))
+			__asm__ volatile("yield" ::: "memory");
+	}
+}
+
+static void pac_unlock(void)
+{
+	__atomic_store_n(&g_pac_lock, 0, __ATOMIC_RELEASE);
+}
+
 /*
  * Patch one 4 KiB page.  `va` is the guest virtual address the page is
  * executing at; it is only used to key the HVC side table.  `is_user` says
@@ -579,6 +830,7 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 	u32 off;
 	int changed = 0;
 
+	pac_lock();
 	pac_clean_range(page, 4096);
 	for (off = 0; off < 4096; off += 4) {
 		u32 insn = pac_rd32(page + off);
@@ -604,6 +856,49 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 			g_compat_rewritten++;
 			changed++;
 			continue;
+		}
+
+		if (!gh_lse_supported()) {
+			struct gh_lse_insn lse;
+
+			if (gh_lse_decode(insn, &lse)) {
+				/*
+				 * Leave every LSE instruction in place.  On
+				 * Armv8.0 it raises UNDEFINED, and the kernel's
+				 * undefined-instruction hook emulates it.  An
+				 * EL1 site is patched to an HVC on first
+				 * execution so later hits take the direct path;
+				 * not rewriting pages here keeps data words in
+				 * executable sections (literal pools) intact.
+				 */
+				g_lse_undef_sites++;
+				continue;
+			}
+		}
+
+		if (!pac_has_dotprod()) {
+			u32 dsn, dsm, dq, dlane, didx, drd, drn, drm;
+
+			if (pac_dot_decode(insn, &dsn, &dsm, &dq, &dlane,
+			    &didx, &drd, &drn, &drm)) {
+				if (!is_user && g_pac_emu_n < GH_PAC_HVC_MAX) {
+					u32 idx = g_pac_emu_n++;
+					u32 imm = GH_PAC_HVC_BASE | idx;
+
+					g_pac_emu[idx].pc = vpage + off;
+					g_pac_emu[idx].insn = insn;
+					pac_wr32(page + off, ARM64_HVC(imm));
+					g_dot_rewritten++;
+					changed++;
+				} else if (is_user) {
+					/* Left for the EL0 undefined-instruction
+					 * hook in the kernel path. */
+					g_undef_sites++;
+				} else {
+					g_pac_unsupported++;
+				}
+				continue;
+			}
 		}
 
 		if (!pac_has_sha3()) {
@@ -682,12 +977,21 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 		gh_uart_puthex(g_compat_rewritten);
 		gh_uart_puts(" sha3=");
 		gh_uart_puthex(g_sha3_rewritten);
+		gh_uart_puts(" dot=");
+		gh_uart_puthex(g_dot_rewritten);
+		gh_uart_puts(" lse=");
+		gh_uart_puthex(g_lse_rewritten);
+		gh_uart_puts(" lseundef=");
+		gh_uart_puthex(g_lse_undef_sites);
+		gh_uart_puts(" lseunsup=");
+		gh_uart_puthex(g_lse_unsupported);
 		gh_uart_puts(" undef=");
 		gh_uart_puthex(g_undef_sites);
 		gh_uart_puts(" undefemu=");
 		gh_uart_puthex(g_undef_emulated);
 		gh_uart_putc('\n');
 	}
+	pac_unlock();
 	return changed;
 }
 
@@ -703,6 +1007,8 @@ int gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs)
 	int writeback;
 	u64 addr, pa, val, sp;
 
+	if (gh_lse_emulate_hvc(imm, regs))
+		return 1;
 	if ((imm & GH_TLBI_HVC_MASK) == GH_TLBI_HVC_BASE) {
 		u32 var = (imm >> 5) & 0xfu;
 		u32 rt = imm & 0x1fu;
@@ -717,6 +1023,16 @@ int gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs)
 	if (imm >= g_pac_emu_n)
 		return 0;
 	e = &g_pac_emu[imm];
+	{
+		u32 dsn, dsm, dq, dlane, didx, drd, drn, drm;
+
+		if (pac_dot_decode(e->insn, &dsn, &dsm, &dq, &dlane,
+		    &didx, &drd, &drn, &drm)) {
+			pac_emulate_dot(dsn, dsm, dq, dlane, didx, drd, drn,
+			    drm, regs);
+			return 1;
+		}
+	}
 	{
 		u32 sv, srd, srn, srm, sra, simm;
 
@@ -793,6 +1109,8 @@ int gh_pac_emulate_hvc(u32 imm, u64 elr, u64 *regs)
 #define GH_SS_SP          256u
 #define GH_SS_PC          264u
 #define GH_SS_CPSR        272u
+#define GH_SS_FAR         280u
+#define GH_SS_ESR         288u
 #define GH_SAVED_STATE64  21u	/* ARM_SAVED_STATE64 */
 
 static int pac_state_rd32(u64 state, u32 off, u32 *out)
@@ -872,15 +1190,100 @@ static int pac_state_wrreg(u64 state, u32 r, u64 v)
 	return pac_state_wr64(state, off, v);
 }
 
+/* Register view for the shared LSE emulation core.  Register 31 is SP when
+ * read as a base register; the core never passes 31 for an operand. */
+static int pac_lse_read(void *ctx, u32 r, u64 *v)
+{
+	u64 state = (u64)ctx;
+
+	if (r < 31u)
+		return pac_state_rdreg(state, r, v);
+	if (r == 31u)
+		return pac_state_rd64(state, GH_SS_SP, v);
+	return -1;
+}
+
+static int pac_lse_write(void *ctx, u32 r, u64 v)
+{
+	if (r == 31u)
+		return 0;
+	return pac_state_wrreg((u64)ctx, r, v);
+}
+
 static int pac_user_rd32(u64 va, u32 *out)
 {
 	u64 pa;
 
-	if (gh_guest_pa_el0(va, &pa) != 0)
+	/* Fetching an instruction from a user page is not an EL0 data read:
+	 * XNU maps user text execute-only, so AT S1E0R is denied while the
+	 * page is still fetchable.  Fall back to the EL1 read translation. */
+	if (gh_guest_pa_el0(va, &pa) == 0) {
+		pac_clean_range(pa, 4);
+		*out = pac_rd32(pa);
+		return 0;
+	}
+	if (gh_guest_pa_el1(va, &pa) == 0) {
+		pac_clean_range(pa, 4);
+		*out = pac_rd32(pa);
+		return 0;
+	}
+	return -1;
+}
+
+static int pac_kernel_rd32(u64 va, u32 *out)
+{
+	u64 pa;
+
+	if ((va & 3u) || gh_guest_pa_el1(va, &pa) != 0)
 		return -1;
 	pac_clean_range(pa, 4);
 	*out = pac_rd32(pa);
 	return 0;
+}
+
+static int pac_kernel_rd64(u64 va, u64 *out)
+{
+	u64 v = 0;
+	unsigned i;
+
+	for (i = 0; i < 8u; i++) {
+		u64 pa;
+
+		if (gh_guest_pa_el1(va + i, &pa) != 0)
+			return -1;
+		pac_clean_range(pa, 1);
+		v |= (u64)*(volatile u8 *)pa << (8u * i);
+	}
+	*out = v;
+	return 0;
+}
+
+/*
+ * Replace a kernel LSE instruction with the HVC that names its side-table
+ * entry, once the undefined-instruction hook has emulated its first
+ * execution.  Done under the rewriter lock so two cores cannot allocate
+ * slots or patch the same word concurrently.
+ */
+static void pac_lse_lazy_patch(u64 va, u32 insn)
+{
+	u64 pa;
+	u32 imm;
+
+	if (gh_guest_pa_el1(va, &pa) != 0)
+		return;
+	pac_lock();
+	pac_clean_range(pa, 4);
+	if (pac_rd32(pa) == insn) {
+		if (gh_lse_hvc_alloc(insn, va, &imm)) {
+			pac_wr32(pa, ARM64_HVC(imm));
+			pac_clean_range(pa, 4);
+			pac_sync_icache();
+			g_lse_rewritten++;
+		} else {
+			g_lse_unsupported++;
+		}
+	}
+	pac_unlock();
 }
 
 static int pac_user_rd64(u64 va, u64 *out)
@@ -913,6 +1316,9 @@ static u64 pac_undef_resign(u64 state, u64 elr, u64 *regs)
 	u64 pc, lr, x16, x17;
 	u32 cpsr;
 
+	/* The HVC replaced a `bl`; restore the LR value that the call would
+	 * have left behind before resuming at elr. */
+	regs[30] = elr;
 	if (!gh_sign_thread_state_va)
 		return elr;
 	if (pac_state_rd64(state, GH_SS_PC, &pc) != 0 ||
@@ -927,7 +1333,6 @@ static u64 pac_undef_resign(u64 state, u64 elr, u64 *regs)
 	regs[3] = lr;
 	regs[4] = x16;
 	regs[5] = x17;
-	regs[30] = elr;
 	return gh_sign_thread_state_va;
 }
 
@@ -949,14 +1354,96 @@ static u64 pac_undef_fallback(u64 pc, u32 insn, u64 elr, u64 *regs)
 	return gh_undef_handler_va ? gh_undef_handler_va : elr;
 }
 
+/*
+ * Resume an EL1 (kernel) context directly after emulating its faulting
+ * instruction.  Early in boot XNU has TPIDR_EL1 cleared, and its normal
+ * exception-return path dereferences it; restoring the saved thread state
+ * straight into the EL2 trap frame avoids that path and is equivalent to the
+ * instruction having executed natively.
+ */
+static u64 pac_kernel_resume(u64 state, u64 *regs, u64 pc)
+{
+	u64 v, sp;
+	u32 cpsr, fpsr, fpcr;
+	unsigned i;
+
+	for (i = 0; i < 31u; i++) {
+		if (pac_state_rd64(state, GH_SS_X + 8u * i, &v) != 0)
+			v = 0;
+		regs[i] = v;
+	}
+	for (i = 0; i < 32u; i++) {
+		u64 lo = 0, hi = 0;
+
+		if (pac_state_rd64(state, 320u + 16u * i, &lo) != 0)
+			lo = 0;
+		if (pac_state_rd64(state, 328u + 16u * i, &hi) != 0)
+			hi = 0;
+		regs[GH_PAC_HVC_QOFF + 2u * i] = lo;
+		regs[GH_PAC_HVC_QOFF + 2u * i + 1u] = hi;
+	}
+	if (pac_state_rd32(state, 832u, &fpsr) != 0)
+		fpsr = 0;
+	if (pac_state_rd32(state, 836u, &fpcr) != 0)
+		fpcr = 0;
+	regs[96] = (u64)fpcr;		/* frame + 768: FPCR */
+	regs[97] = (u64)fpsr;		/* frame + 776: FPSR */
+	if (pac_state_rd64(state, GH_SS_SP, &sp) != 0)
+		sp = 0;
+	if (pac_state_rd32(state, GH_SS_CPSR, &cpsr) != 0)
+		cpsr = 0x3c4u;
+	if ((cpsr & 0xfu) == 4u)
+		__asm__ volatile("msr sp_el0, %0" :: "r"(sp) : "memory");
+	else if ((cpsr & 0xfu) == 5u)
+		__asm__ volatile("msr sp_el1, %0" :: "r"(sp) : "memory");
+	__asm__ volatile("msr spsr_el2, %0\n\tisb" :: "r"((u64)cpsr)
+	    : "memory");
+	return pc + 4;
+}
+
+static void pac_state_q_save(u64 state, u32 r, u64 *regs)
+{
+	u64 lo = regs[GH_PAC_HVC_QOFF + 2u * r];
+	u64 hi = regs[GH_PAC_HVC_QOFF + 2u * r + 1u];
+
+	(void)pac_state_wr64(state, 320u + 16u * r, lo);
+	(void)pac_state_wr64(state, 328u + 16u * r, hi);
+}
+
+/*
+ * Deliver a data abort for a user instruction that we trapped before its
+ * memory access could fault.  XNU's normal synchronous-exception handler is
+ * re-entered with the same saved state and a fabricated abort; when it
+ * returns, the user retries the instruction and our emulator sees the page
+ * that vm_fault()/COW just fixed up.  LR points at the continuation of the
+ * patched `bl handle_uncategorized` so the outer sleh_synchronous unwinds
+ * normally afterwards.
+ */
+static u64 pac_user_replay_abort(u64 state, u64 pc, u64 far, u32 esr,
+    u64 elr, u64 *regs)
+{
+	if (!gh_sleh_synchronous_va)
+		return pac_undef_fallback(pc, 0, elr, regs);
+	(void)pac_state_wr64(state, GH_SS_PC, pc);
+	(void)pac_state_wr64(state, GH_SS_FAR, far);
+	(void)pac_state_wr64(state, GH_SS_ESR, (u64)esr);
+	regs[0] = state;
+	regs[1] = (u64)esr;
+	regs[2] = far;
+	regs[3] = 0;
+	regs[30] = elr;
+	return gh_sleh_synchronous_va;
+}
+
 u64 gh_emulate_user_undef(u64 elr, u64 *regs)
 {
 	u64 state = regs[0];
 	u64 pc = 0, base, addr, val, nv, mv;
 	u32 flavor, cpsr, insn = 0, rt, rn, rd;
 	u32 sv, srd, srn, srm, sra, simm;
+	struct gh_lse_insn lse;
 	i64 off;
-	int wb;
+	int wb, is_user, is_kernel;
 
 	if (state == 0)
 		return pac_undef_fallback(pc, insn, elr, regs);
@@ -966,26 +1453,126 @@ u64 gh_emulate_user_undef(u64 elr, u64 *regs)
 	if (pac_state_rd64(state, GH_SS_PC, &pc) != 0 ||
 	    pac_state_rd32(state, GH_SS_CPSR, &cpsr) != 0)
 		return pac_undef_fallback(pc, insn, elr, regs);
-	/* Only 64-bit EL0 faults are emulated; EL1 is XNU's panic path. */
-	if ((cpsr & (0x3u << 2)) != 0 || (cpsr & (1u << 4)) != 0)
+	/* EL0 (64-bit user) and EL1 (kernel) faults are emulated. */
+	is_user = (cpsr & 0xfu) == 0u;
+	is_kernel = ((cpsr & 0xfu) == 0x4u || (cpsr & 0xfu) == 0x5u) &&
+	    (cpsr & (1u << 4)) == 0u;
+	if (!is_user && !is_kernel)
 		return pac_undef_fallback(pc, insn, elr, regs);
-	if (pac_user_rd32(pc, &insn) != 0)
-		return pac_undef_fallback(pc, insn, elr, regs);
+	if (is_user) {
+		if (pac_user_rd32(pc, &insn) != 0)
+			return pac_undef_fallback(pc, insn, elr, regs);
+	} else {
+		if (pac_kernel_rd32(pc, &insn) != 0)
+			return pac_undef_fallback(pc, insn, elr, regs);
+	}
+
+	/*
+	 * A core can execute a stale cached copy of an LSE instruction at a
+	 * site we already rewrote to an HVC.  The UNDEF handler then reads the
+	 * HVC word from memory; recover the original LSE instruction from the
+	 * side table and emulate it instead of treating the HVC as unknown.
+	 */
+	if ((insn & 0xffe0001fu) == 0xd4000002u) {
+		u32 orig;
+
+		if (gh_lse_hvc_lookup((insn >> 5) & 0xffffu, &orig))
+			insn = orig;
+	}
 
 	/* Backstop for a speculation barrier whose page was not scanned. */
 	if (pac_is_spec_barrier(insn)) {
+		if (is_kernel) {
+			g_undef_emulated++;
+			return pac_kernel_resume(state, regs, pc);
+		}
 		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		g_undef_emulated++;
 		return pac_undef_resign(state, elr, regs);
 	}
 
+	if (gh_lse_decode(insn, &lse)) {
+		struct gh_lse_regs view;
+		int lr;
+
+		if (is_user) {
+			u64 ub;
+			u32 total, fsc = 0;
+			u64 upa;
+
+			if (pac_lse_read((void *)state, lse.rn, &ub) != 0)
+				return pac_undef_fallback(pc, insn, elr, regs);
+			total = (u32)lse.size * (lse.pair ? 2u : 1u);
+			if ((ub & ((u64)total - 1ull)) != 0) {
+				u32 aesr = (0x24u << 26) | (1u << 25) |
+				    (1u << 6) | 0x21u;	/* alignment fault */
+
+				return pac_user_replay_abort(state, pc, ub,
+				    aesr, elr, regs);
+			}
+			if (gh_guest_pa_el0w_fsc(ub, &upa, &fsc) != 0) {
+				u32 aesr = (0x24u << 26) | (1u << 25) |
+				    (1u << 6) | (fsc & 0x3fu);
+
+				return pac_user_replay_abort(state, pc, ub,
+				    aesr, elr, regs);
+			}
+		}
+		view.ctx = (void *)state;
+		view.read = pac_lse_read;
+		view.write = pac_lse_write;
+		lr = gh_lse_emulate_insn(insn, &view,
+		    is_user ? gh_guest_pa_el0w : gh_guest_pa_el1w,
+		    is_user ? 0 : 1);
+		if (lr != 1)
+			return pac_undef_fallback(pc, insn, elr, regs);
+		if (is_kernel) {
+			pac_lse_lazy_patch(pc, insn);
+			g_undef_emulated++;
+			return pac_kernel_resume(state, regs, pc);
+		}
+		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
+			return pac_undef_fallback(pc, insn, elr, regs);
+		g_undef_emulated++;
+		return pac_undef_resign(state, elr, regs);
+	}
+
+	{
+		u32 dsn, dsm, dq, dlane, didx, drd, drn, drm;
+
+		if (pac_dot_decode(insn, &dsn, &dsm, &dq, &dlane, &didx,
+		    &drd, &drn, &drm)) {
+			if (is_kernel) {
+				u64 ret = pac_kernel_resume(state, regs, pc);
+
+				pac_emulate_dot(dsn, dsm, dq, dlane, didx, drd,
+				    drn, drm, regs);
+				g_undef_emulated++;
+				return ret;
+			}
+			if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
+				return pac_undef_fallback(pc, insn, elr, regs);
+			pac_emulate_dot(dsn, dsm, dq, dlane, didx, drd, drn,
+			    drm, regs);
+			pac_state_q_save(state, drd, regs);
+			g_undef_emulated++;
+			return pac_undef_resign(state, elr, regs);
+		}
+	}
+
 	if (pac_sha3_decode(insn, &sv, &srd, &srn, &srm, &sra, &simm)) {
-		/* The Q registers are live in the EL2 frame and restored on
-		 * eret, so writing them here updates the user's SIMD state. */
+		if (is_kernel) {
+			u64 ret = pac_kernel_resume(state, regs, pc);
+
+			pac_emulate_sha3(sv, srd, srn, srm, sra, simm, regs);
+			g_undef_emulated++;
+			return ret;
+		}
 		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		pac_emulate_sha3(sv, srd, srn, srm, sra, simm, regs);
+		pac_state_q_save(state, srd, regs);
 		g_undef_emulated++;
 		return pac_undef_resign(state, elr, regs);
 	}
@@ -994,13 +1581,18 @@ u64 gh_emulate_user_undef(u64 elr, u64 *regs)
 		if (pac_state_rdreg(state, rn, &base) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		addr = base + (u64)off;
-		if (pac_user_rd64(addr, &val) != 0)
-			return pac_undef_fallback(pc, insn, elr, regs);
-		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
+		if ((is_user ? pac_user_rd64(addr, &val) :
+		    pac_kernel_rd64(addr, &val)) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		if (pac_state_wrreg(state, rt, val) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		if (wb && pac_state_wrreg(state, rn, addr) != 0)
+			return pac_undef_fallback(pc, insn, elr, regs);
+		if (is_kernel) {
+			g_undef_emulated++;
+			return pac_kernel_resume(state, regs, pc);
+		}
+		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		g_undef_emulated++;
 		return pac_undef_resign(state, elr, regs);
@@ -1015,9 +1607,13 @@ u64 gh_emulate_user_undef(u64 elr, u64 *regs)
 		if (pac_state_rdreg(state, rn, &nv) != 0 ||
 		    pac_state_rdreg(state, 31u, &mv) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
-		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
-			return pac_undef_fallback(pc, insn, elr, regs);
 		if (pac_state_wrreg(state, rd, nv ^ mv) != 0)
+			return pac_undef_fallback(pc, insn, elr, regs);
+		if (is_kernel) {
+			g_undef_emulated++;
+			return pac_kernel_resume(state, regs, pc);
+		}
+		if (pac_state_wr64(state, GH_SS_PC, pc + 4) != 0)
 			return pac_undef_fallback(pc, insn, elr, regs);
 		g_undef_emulated++;
 		return pac_undef_resign(state, elr, regs);

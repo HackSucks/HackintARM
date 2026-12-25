@@ -65,8 +65,8 @@ BOARD_SRCS := src/board/rpi_detect.c src/board/sdhci_brcm.c \
 SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c \
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
-        src/pci.c src/shadow.c src/shadow_core.c src/picker.c src/audio.c \
-        $(BOARD_SRCS)
+        src/pci.c src/shadow.c src/shadow_core.c src/lse.c src/lse_core.c \
+        src/picker.c src/audio.c $(BOARD_SRCS)
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o
@@ -108,7 +108,7 @@ LDFLAGS := /machine:arm64 /subsystem:efi_application /entry:efi_main \
            /nodefaultlib /out:$(TARGET) /debug:none /opt:noref \
            /base:0x40200000 /map:$(TARGET).map
 
-.PHONY: all clean trestle-coff test-shadow test-core
+.PHONY: all clean trestle-coff test-shadow test-lse test-core
 all: $(TARGET)
 
 # Host unit test for the pure 16K walker / 4K shadow emitter (no EL2, no
@@ -119,6 +119,13 @@ test-shadow:
 	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I src \
 		src/shadow_core.c tests/shadow_test.c -o build/shadow_test
 	./build/shadow_test
+
+# Host unit test for the ARMv8.1 LSE decoder and ALU.
+test-lse: $(GH_MACHINE_H)
+	@mkdir -p build
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -I src -I include -I build \
+		src/lse_core.c tests/lse_test.c -o build/lse_test
+	./build/lse_test
 
 # Host unit tests for the freestanding config/FDT/Mach-O/ADT/boot_args code.
 test-core: $(GH_MACHINE_H)

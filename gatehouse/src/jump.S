@@ -200,6 +200,11 @@ gh_jump_to_kernel:
 	 */
 	bl	gh_stage2_init
 
+	/* Build the temporary EL2 identity map used by LSE LL/SC emulation on
+	 * cores without FEAT_LSE.  Caches/MMU are still off here, so the
+	 * tables land in memory cleanly for every core. */
+	bl	gh_lse_init
+
 	/*
 	 * Power the secondaries on and park them at EL2.  The platform's PSCI
 	 * is an SMC and an SMC at EL2 is UNDEFINED, so this has to happen here,

@@ -30,6 +30,7 @@
 /* EL1 addresses used by the EL0 undefined-instruction hook. */
 u64 gh_undef_handler_va;
 u64 gh_sign_thread_state_va;
+u64 gh_sleh_synchronous_va;
 
 static u32 rd32(const u8 *p)
 {
@@ -2170,6 +2171,69 @@ static u64 find_jop_sign_thread_state(const u8 *img, u64 span, u64 delta)
 	return (u64)-1;
 }
 
+/*
+ * sleh_synchronous calls a per-CPU helper with TPIDR_EL1 as its argument.
+ * Once the kernel is far enough along, that helper takes a fast path that
+ * dereferences the argument unconditionally, which faults when a secondary
+ * CPU takes an early exception before it has set TPIDR_EL1.  The same helper
+ * has an existing slow path that checks x0 == 0 first; make the version branch
+ * select it unconditionally so early secondary-CPU faults reach the undef hook.
+ */
+static int patch_early_tpidr_helper(u8 *img, u64 span, u64 sleh_call)
+{
+	u64 fn = find_function_entry(img, sleh_call);
+	u64 p;
+
+	if (fn == (u64)-1) {
+		return 0;
+	}
+	for (p = fn; p + 12 <= span && p < fn + 0x400; p += 4) {
+		u32 bl, br;
+		i64 imm, bimm, rel;
+		u64 helper, q, target;
+
+		if (rd32(img + p) != 0xd538d096u ||	/* mrs x22, tpidr_el1 */
+		    rd32(img + p + 4) != 0xaa1603e0u ||	/* mov x0, x22 */
+		    (rd32(img + p + 8) & 0xfc000000u) != 0x94000000u) {
+			continue;
+		}
+		bl = rd32(img + p + 8);
+		imm = (i64)(bl & 0x03ffffffu);
+		if (imm & (1 << 25)) {
+			imm -= (1 << 26);
+		}
+		helper = p + 8 + (u64)(imm << 2);
+		if (helper >= span) {
+			return 0;
+		}
+		for (q = helper; q + 8 <= span && q < helper + 0x80; q += 4) {
+			if (rd32(img + q) != 0x71004d1fu) {	/* cmp w8, #0x13 */
+				continue;
+			}
+			br = rd32(img + q + 4);
+			if ((br & 0xff00001fu) != 0x54000003u) {	/* b.cc */
+				continue;
+			}
+			bimm = (i64)((br >> 5) & 0x7ffffu);
+			if (bimm & (1 << 18)) {
+				bimm -= (1 << 19);
+			}
+			target = q + 4 + (u64)(bimm << 2);
+			if (target >= span ||
+			    (rd32(img + target) & 0x7f00001fu) != 0x34000000u) {
+				return 0;
+			}
+			rel = ((i64)target - (i64)(q + 4)) >> 2;
+			wr32(img + q + 4, 0x14000000u |
+			    ((u32)rel & 0x03ffffffu));
+			gh_loghex("undef: tpidr-null path: ", q + 4);
+			return 1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
 static int patch_user_undef_hook(u8 *img, u64 span, const gh_macho *m)
 {
 	static const char fmt[] =
@@ -2215,6 +2279,36 @@ static int patch_user_undef_hook(u8 *img, u64 span, const gh_macho *m)
 		gh_uart_puts("user undef: JOP sign function not found\n");
 	} else {
 		gh_loghex("JOP sign state  : ", gh_sign_thread_state_va);
+	}
+	(void)patch_early_tpidr_helper(img, span, calls[0]);
+	/*
+	 * The common synchronous-exception vector calls a per-CPU helper before
+	 * reading ESR_EL1/FAR_EL1/ELR_EL1 for sleh_synchronous().  On a core
+	 * without LSE that helper's own atomics trap as undefined instructions;
+	 * our emulation resumes directly from EL2, leaving ESR_EL1/ELR_EL1 with
+	 * the nested trap's values.  The outer handler then sees the wrong
+	 * exception class.  Reload the three registers from the already-spilled
+	 * context instead, which is immune to nested exceptions.
+	 */
+	{
+		u64 sleh_fn = find_function_entry(img, calls[0]);
+		u64 scalls[4];
+		u32 sn = 0;
+
+		if (sleh_fn != (u64)-1) {
+			gh_sleh_synchronous_va = delta + sleh_fn;
+			sn = find_bl_callers(img, span, delta, delta + sleh_fn,
+			    scalls, 4);
+		}
+		if (sn == 1 && scalls[0] >= 20 &&
+		    rd32(img + scalls[0] - 20) == 0xd5385201u && /* mrs x1, esr_el1 */
+		    rd32(img + scalls[0] - 16) == 0xd5386002u &&  /* mrs x2, far_el1 */
+		    rd32(img + scalls[0] - 12) == 0xd538403eu) {  /* mrs x30, elr_el1 */
+			wr32(img + scalls[0] - 20, 0xf9409001u); /* ldr x1,[x0,#288] */
+			wr32(img + scalls[0] - 16, 0xf9408c02u);  /* ldr x2,[x0,#280] */
+			wr32(img + scalls[0] - 12, 0xf940841eu);  /* ldr x30,[x0,#264] */
+			gh_loghex("user undef reload: ", scalls[0] - 20);
+		}
 	}
 	gh_loghex("user undef hook : ", (u64)n);
 	return (int)n;

@@ -101,6 +101,9 @@ void gh_pac_begin_step(u64 pa, u64 va);
 void gh_pac_step_done(void);
 int  gh_guest_pa_el1(u64 va, u64 *pa);
 int  gh_guest_pa_el0(u64 va, u64 *pa);
+int  gh_guest_pa_el1w(u64 va, u64 *pa);
+int  gh_guest_pa_el0w(u64 va, u64 *pa);
+int  gh_guest_pa_el0w_fsc(u64 va, u64 *pa, u32 *fsc);
 
 /*
  * HVC installed over the kernel's `bl handle_uncategorized` call site.  An
@@ -112,6 +115,7 @@ int  gh_guest_pa_el0(u64 va, u64 *pa);
 #define GH_UNDEF_HVC        0x6a00u
 extern u64 gh_undef_handler_va;
 extern u64 gh_sign_thread_state_va;
+extern u64 gh_sleh_synchronous_va;
 /* IOMobileFramebufferLegacy default-fb field offsets, found per kernel. */
 extern u64 gh_fb_off_w;
 extern u64 gh_fb_off_h;

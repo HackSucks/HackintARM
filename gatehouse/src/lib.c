@@ -265,47 +265,84 @@ void gh_el2_unexpected_c(u64 esr, u64 far, u64 elr, u64 spsr, u64 cel, u64 hcr)
  * wrote, and so the guest refetches after a write.  Accesses must be naturally
  * aligned (-mstrict-align and Device memory both demand it).
  */
-static int gh_guest_pa(u64 va, u64 *pa)
+static int gh_guest_pa_mode_fsc(u64 va, u64 *pa, int el0, int write,
+    u32 *fsc)
 {
 	u64 par, saved;
 
 	/* PAR_EL1 is EL1 state the guest may be using; leave it as found. */
 	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
-	__asm__ volatile("at s1e1r, %1\n\t"
-			 "isb\n\t"
-			 "mrs %0, par_el1"
-			 : "=r"(par) : "r"(va) : "memory");
+	if (el0) {
+		if (write)
+			__asm__ volatile("at s1e0w, %1\n\t"
+					 "isb\n\t"
+					 "mrs %0, par_el1"
+					 : "=r"(par) : "r"(va) : "memory");
+		else
+			__asm__ volatile("at s1e0r, %1\n\t"
+					 "isb\n\t"
+					 "mrs %0, par_el1"
+					 : "=r"(par) : "r"(va) : "memory");
+	} else {
+		if (write)
+			__asm__ volatile("at s1e1w, %1\n\t"
+					 "isb\n\t"
+					 "mrs %0, par_el1"
+					 : "=r"(par) : "r"(va) : "memory");
+		else
+			__asm__ volatile("at s1e1r, %1\n\t"
+					 "isb\n\t"
+					 "mrs %0, par_el1"
+					 : "=r"(par) : "r"(va) : "memory");
+	}
 	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
 	if (par & 1u) {
-		return -1;		/* PAR_EL1.F: translation fault */
+		if (fsc)
+			*fsc = (u32)((par >> 1) & 0x3fu);
+		return -1;		/* PAR_EL1.F: fault, FST in bits [6:1] */
 	}
 	*pa = (par & 0x0000fffffffff000ull) | (va & 0xfffull);
 	return 0;
 }
 
-/* Public EL1 form for the PAC emulation path (pac.c).  The guest is a
- * kernel EL1 context there, so the AT S1E1R walk is the right one. */
+static int gh_guest_pa_mode(u64 va, u64 *pa, int el0, int write)
+{
+	return gh_guest_pa_mode_fsc(va, pa, el0, write, 0);
+}
+
+static int gh_guest_pa(u64 va, u64 *pa)
+{
+	return gh_guest_pa_mode(va, pa, 0, 0);
+}
+
+/* Public EL1 form for the PAC/LSE emulation path.  The guest is a kernel
+ * EL1 context there, so the AT S1E1R walk is the right one. */
 int gh_guest_pa_el1(u64 va, u64 *pa)
 {
-	return gh_guest_pa(va, pa);
+	return gh_guest_pa_mode(va, pa, 0, 0);
+}
+
+/* Write-permission-checking form for emulated read-modify-write atomics. */
+int gh_guest_pa_el1w(u64 va, u64 *pa)
+{
+	return gh_guest_pa_mode(va, pa, 0, 1);
 }
 
 /* Same, but with EL0 permissions: reads the *current process's* user memory. */
 int gh_guest_pa_el0(u64 va, u64 *pa)
 {
-	u64 par, saved;
+	return gh_guest_pa_mode(va, pa, 1, 0);
+}
 
-	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
-	__asm__ volatile("at s1e0r, %1\n\t"
-			 "isb\n\t"
-			 "mrs %0, par_el1"
-			 : "=r"(par) : "r"(va) : "memory");
-	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
-	if (par & 1u) {
-		return -1;
-	}
-	*pa = (par & 0x0000fffffffff000ull) | (va & 0xfffull);
-	return 0;
+int gh_guest_pa_el0w(u64 va, u64 *pa)
+{
+	return gh_guest_pa_mode(va, pa, 1, 1);
+}
+
+/* Write-permission check that also reports PAR_EL1.FST on failure. */
+int gh_guest_pa_el0w_fsc(u64 va, u64 *pa, u32 *fsc)
+{
+	return gh_guest_pa_mode_fsc(va, pa, 1, 1, fsc);
 }
 
 static void gh_dc_civac(u64 pa)

@@ -1322,6 +1322,14 @@ static int resolve_cpu_topology(const struct gh_config *cfg, u32 fallback,
  * variable-length properties, so the old tree must not be edited in place
  * while growing or shrinking /cpus.
  */
+static u64 gh_rd_timebase_hz(void)
+{
+	u64 v = 0;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v ? v : GH_TIMEBASE_HZ;
+}
+
 static int rewrite_dt_cpus(u64 dt_phys, u64 *dtsize,
     const gh_cpu_topology *topo)
 {
@@ -1329,6 +1337,7 @@ static int rewrite_dt_cpus(u64 dt_phys, u64 *dtsize,
 	UINTN pages = (GH_DT_MAX + GH_EFI_PAGE - 1) / GH_EFI_PAGE;
 	EFI_STATUS s;
 	u64 out_size = 0;
+	u64 timebase = gh_rd_timebase_hz();
 
 	if (!dt_phys || !dtsize || !*dtsize || !topo)
 		return 0;
@@ -1339,7 +1348,7 @@ static int rewrite_dt_cpus(u64 dt_phys, u64 *dtsize,
 		return -1;
 	}
 	if (gh_adt_rewrite_cpus((const u8 *)dt_phys, *dtsize,
-	    (u8 *)scratch, GH_DT_MAX, &out_size, topo,
+	    (u8 *)scratch, GH_DT_MAX, &out_size, topo, timebase,
 	    GH_GIC_VERSION, GH_GIC_REDIST_FRAME) != 0) {
 		gh_log("device tree     : CPU topology rewrite failed\n");
 		BS->FreePages(scratch, pages);
@@ -1348,6 +1357,7 @@ static int rewrite_dt_cpus(u64 dt_phys, u64 *dtsize,
 	gh_memcpy((void *)dt_phys, (void *)scratch, out_size);
 	*dtsize = out_size;
 	BS->FreePages(scratch, pages);
+	gh_loghex("device tree     : timebase hz ", timebase);
 	gh_loghex("device tree     : rewritten, size ", *dtsize);
 	return 0;
 }

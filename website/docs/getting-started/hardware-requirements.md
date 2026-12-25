@@ -139,6 +139,7 @@ and the repo's `docs/baremetal.md` for the full porting guide.
 | AArch64 with **EL2** | XNU runs at EL1; Gatehouse/Trestle at EL2 | Most modern app SoCs have EL2 |
 | **16 KiB stage-1, or 4K shadow support** | macOS arm64 is 16K-only | Direct on 16K cores (`ID_AA64MMFR0_EL1.TGran16`); 4K cores use Gatehouse's incremental shadow tables automatically |
 | PAC support or a CPU the PAC patch handles | System binaries are arm64e | Native PAuth needs no patch; A76-class uses the identity PAC rewriter |
+| LSE atomics or the LSE compatibility path | XNU/arm64e use Armv8.1 atomics | Native on A76-class; Gatehouse emulates them with LL/SC on Armv8.0 cores such as Cortex-A72 |
 | GICv2 or GICv3 | XNU binds `AppleARMGICv2`/`v3` | No Apple AIC shim needed for the VMApple kernel |
 | UEFI or another way to start Gatehouse | Loader is a PE32+ UEFI app | Locked secure-boot SoCs are out |
 | Root storage controller | macOS needs its root disk before userland | Trestle virtio-blk backend over NVMe/SATA/USB/SD is the shape |
