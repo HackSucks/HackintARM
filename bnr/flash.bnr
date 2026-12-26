@@ -11,15 +11,18 @@ path must be under /dev, its size is checked against the image, and the copy is
 fsync'd. This is the irreversible step: check the path twice.
 
 QEMU virt uses one ESP image (build/esp.img) and one macOS disk
-(build/bnr/combined.img).  Raspberry Pi 4/5 also boots from the separate FAT32
-ESP image (\EFI\BOOT\BOOTAA64.EFI) and normally keeps the macOS disk on a
-second device; select which image to write here, or use the run step's Pi
-installer to write both after confirming the paths.
+(build/bnr/combined.img).  A Raspberry Pi 5 build puts everything on one GPT
+USB image: build/bnr/combined.img starts with the FAT32 EFI boot partition
+(eotics UEFI firmware, DTBs, config.txt, \EFI\BOOT\BOOTAA64.EFI, Gatehouse,
+service, kernel) followed by the APFS containers.  Choose "disk" to write that
+single image to one USB device.  build/esp.img is still written as the raw FAT
+partition for inspection.  Raspberry Pi 4 keeps the two-image layout (macOS
+disk plus separate FAT32 ESP); use the run step's installer or write both.
 
 [option which]
 type = choice
 label = Image to write
-choices = disk | macOS disk (combined.img), esp | UEFI ESP (esp.img)
+choices = disk | macOS disk / Pi 5 single USB image (combined.img), esp | UEFI ESP (esp.img, Pi 4/legacy)
 default = disk
 
 [option image]

@@ -20,8 +20,19 @@ carries every machine.  QEMU virt is the validated reference target.  Raspberry
 Pi 5 (BCM2712) and Pi 4 (BCM2711) are implemented bring-up code: board
 detection, microSD/NVMe and RP1/VL805 USB backends, runtime CPU topology/ADT
 rewriting and a V3DV service build are present, but neither has been booted on
-physical hardware yet.  Building pi4 or pi5 also builds its service kernel/initramfs and
-stages them on the ESP.  RK3588 remains a planned machine description.
+physical hardware yet.  Building pi4 or pi5 also builds its service
+kernel/initramfs and stages them on the ESP.  RK3588 remains a planned machine
+description.
+
+A Pi 5 build produces ONE GPT USB image (`build/bnr/combined.img`): partition 1
+is the FAT32 boot/ESP carrying the eotics Pi 5 UEFI firmware (`RPI_EFI.fd`,
+`config.txt`, C1/D0 device trees), `\EFI\BOOT\BOOTAA64.EFI`, Gatehouse, the
+generated `\gatehouse\service.dtb`, kernel, kexts and the co-located service;
+partitions 2 and 3 are Apple_APFS_ISC and Apple_APFS.  `build/esp.img` is still
+written as the raw FAT partition for inspection.  On the first boot you must
+enter UEFI setup and set Device Manager -> Raspberry Pi Configuration ->
+ACPI / Device Tree -> System Table Mode -> Device Tree; otherwise Gatehouse
+shows the "System Table Mode is not DT mode!!" error instead of hanging.
 
 The disk image and ESP are written atomically.  If the disk inputs have not
 changed since a previous successful build, the expensive APFS image is reused
@@ -57,6 +68,11 @@ when = machine == pi4 || machine == pi5
 any = pkg-config
 hint = install pkg-config (Mesa's configure checks)
 when = machine == pi4 || machine == pi5
+
+[require unzip]
+any = unzip
+hint = install unzip (extracts the pinned eotics Pi 5 UEFI release)
+when = machine == pi5
 
 [require readelf]
 any = readelf
@@ -97,6 +113,9 @@ run:
     OUT="$OPT_OUT" SIZE="$size" DATA_SRC="$OPT_DATA_SRC" QUIET_OOBE="$quiet" \
       MACHINE="$OPT_MACHINE" tools/bnr/assemble.sh "$BNR_IPSW"
     bnr_log "image: $OPT_OUT (ESP for $OPT_MACHINE)"
-    if [ "$OPT_MACHINE" = pi4 ] || [ "$OPT_MACHINE" = pi5 ]; then
-      bnr_log "Pi board images: $OPT_OUT + build/esp.img (see run/flash or tools/bnr/pi5-install.sh)"
+    if [ "$OPT_MACHINE" = pi5 ]; then
+      bnr_log "Pi 5 single USB image: $OPT_OUT (ESP embedded; raw build/esp.img also written)"
+      bnr_log "First boot: UEFI setup (Esc) -> Device Manager -> Raspberry Pi Configuration -> ACPI / Device Tree -> System Table Mode -> Device Tree"
+    elif [ "$OPT_MACHINE" = pi4 ]; then
+      bnr_log "Pi 4 images: $OPT_OUT + build/esp.img (see run/flash or tools/bnr/pi5-install.sh)"
     fi

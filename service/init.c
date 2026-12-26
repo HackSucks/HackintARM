@@ -16,6 +16,7 @@
 // needs -- get resources, pick a connected connector, create a dumb buffer,
 // map it, add an fb, set the CRTC -- and nothing that would grow the image.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -204,6 +205,65 @@ dr_ioctl(unsigned long req, void *arg)
 		r = ioctl(g_card, req, arg);
 	} while (r == -1 && errno == EINTR);
 	return r;
+}
+
+/* Does this DRM card expose a KMS connector and CRTC?  Pi 5 has both V3D
+ * (render-only, no connectors) and simpledrm (the firmware framebuffer), so
+ * the first /dev/dri/cardN is not necessarily the display device. */
+static int
+drm_card_has_display(int fd)
+{
+	struct drm_mode_card_res res;
+	int saved = g_card;
+	int rc;
+
+	memset(&res, 0, sizeof(res));
+	g_card = fd;
+	rc = dr_ioctl(DRM_IOCTL_MODE_GETRESOURCES, &res);
+	g_card = saved;
+	return rc == 0 && res.count_connectors > 0 && res.count_crtcs > 0;
+}
+
+static int
+open_display_card(void)
+{
+	int tries;
+
+	for (tries = 0; tries < 50; tries++) {
+		DIR *dir = opendir("/dev/dri");
+		struct dirent *de;
+
+		if (dir) {
+			while ((de = readdir(dir)) != NULL) {
+				const char *name = de->d_name;
+				const char *p;
+				char path[128];
+				int fd;
+
+				if (strncmp(name, "card", 4) != 0 || !name[4])
+					continue;
+				for (p = name + 4; *p; p++)
+					if (*p < '0' || *p > '9')
+						break;
+				if (*p)
+					continue;
+				snprintf(path, sizeof(path), "/dev/dri/%s", name);
+				fd = open(path, O_RDWR | O_CLOEXEC);
+				if (fd < 0)
+					continue;
+				if (drm_card_has_display(fd)) {
+					fprintf(stderr, "init: display DRM %s\n",
+					    path);
+					closedir(dir);
+					return fd;
+				}
+				close(fd);
+			}
+			closedir(dir);
+		}
+		usleep(100000);
+	}
+	return -1;
 }
 
 // Paint an identifying pattern: a red/green/blue/white bar row and a black
@@ -1919,18 +1979,9 @@ main(void)
 	 * path, as on bare metal.
 	 */
 	(void)boot_fb_init();
-	g_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+	g_card = open_display_card();
 	if (g_card < 0) {
-		// The DRM node can appear a moment after init starts.
-		int tries;
-
-		for (tries = 0; tries < 50 && g_card < 0; tries++) {
-			usleep(100000);
-			g_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-		}
-	}
-	if (g_card < 0) {
-		perror("open /dev/dri/card0");
+		perror("open /dev/dri/card*");
 	} else if (modeset_pattern() == 0) {
 		fprintf(stderr, "init: display owned; service idle\n");
 	}

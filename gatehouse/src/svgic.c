@@ -29,18 +29,18 @@
  * modelled; anything else reads as zero and ignores writes.
  */
 static u32 sv_ctlr;
-static u32 sv_igroupr[8];
-static u32 sv_isen[8];
-static u32 sv_ispend[8];
-static u32 sv_isact[8];
+static u32 sv_igroupr[GH_PV_WORDS];
+static u32 sv_isen[GH_PV_WORDS];
+static u32 sv_ispend[GH_PV_WORDS];
+static u32 sv_isact[GH_PV_WORDS];
 static u8  sv_ipri[1024];
-static u32 sv_icfgr[32];
+static u32 sv_icfgr[64];
 #if GH_GIC_VERSION >= 3
-static u64 sv_irouter[64];
+static u64 sv_irouter[1024];
 #else
-static u32 sv_itarget[64];	/* GICv2 GICD_ITARGETSR, one byte per SPI */
+static u32 sv_itarget[256];	/* GICv2 GICD_ITARGETSR, one byte per SPI */
 #endif
-static u32 sv_igrpmodr[8];
+static u32 sv_igrpmodr[GH_PV_WORDS];
 
 /* Core 0 redistributor shadow (PPIs/SGIs).  A GICv2 has no redistributor. */
 #if GH_GIC_VERSION >= 3
@@ -54,10 +54,10 @@ static u8  sv_gicr_ipri[32];
 static u32 sv_gicr_icfgr[8];
 #endif
 
-/* The service's own SPI INTIDs (bit per INTID, 0..255). */
-static u32 sv_own[8];
+/* The service's own SPI INTIDs (bit per INTID, 0..1023). */
+static u32 sv_own[GH_PV_WORDS];
 /* XNU's SPI enables, saved when the service is lent the core. */
-static u32 xnu_isen[8];
+static u32 xnu_isen[GH_PV_WORDS];
 static int sv_ok;
 
 #define SV_TIMER_PPI 27
@@ -100,7 +100,8 @@ static void svgic_phys_cfg(u32 id);
 
 int gh_svgic_owns_intid(u32 id)
 {
-	return id < 256u && (sv_own[id / 32u] & (1u << (id % 32u))) != 0;
+	return id < GH_PV_WORDS * 32u &&
+	    (sv_own[id / 32u] & (1u << (id % 32u))) != 0;
 }
 
 /* Apply one of the service's INTIDs to the physical distributor afresh.  The
@@ -190,7 +191,7 @@ static void svgic_parse_dtb(const u8 *dtb, u64 size)
 					if (type != 0)	/* not an SPI */
 						continue;
 					intid = num + 32;
-					if (intid < 256) {
+					if (intid < GH_PV_WORDS * 32u) {
 						sv_own[intid / 32] |=
 						    1u << (intid % 32);
 						n++;
@@ -321,7 +322,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 	volatile u8 *db = (volatile u8 *)(u64)GH_GICD_BASE;
 	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
 	u64 off, base;
-	u32 byte, id, w;
+	u32 byte, id;
 
 	if (!sv_ok)
 		return 0;
@@ -481,7 +482,6 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		return 1;
 	}
 
-	w = (u32)((off >> 2) & 7);
 	byte = (u32)(off & 3);
 	if (off >= 0x0080 && off < 0x0100) {		/* IGROUPR */
 		u32 nw = (u32)((off - 0x0080) >> 2);
@@ -563,8 +563,10 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		return 1;
 	}
 	if (off >= 0x0380 && off < 0x0400) {		/* ICACTIVER */
+		u32 nw = (u32)((off - 0x0380) >> 2);
+
 		if (wr)
-			sv_isact[w] &= ~((u32)*val);
+			sv_isact[nw] &= ~((u32)*val);
 		*val = 0;
 		return 1;
 	}
@@ -576,7 +578,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 			for (i = 0; i < size; i++) {
 				id = b + i;
 				sv_ipri[id] = (u8)(*val >> (8 * i));
-				if (id < 256 &&
+				if (id < GH_PV_WORDS * 32u &&
 				    (sv_own[id / 32] & (1u << (id % 32))))
 					db[0x400 + id] = sv_ipri[id];
 			}
@@ -590,7 +592,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		}
 		return 1;
 	}
-	if (off >= 0x0c00 && off < 0x0c80) {		/* ICFGR */
+	if (off >= 0x0c00 && off < 0x0d00) {		/* ICFGR */
 		u32 idx = (u32)((off - 0x0c00) >> 2);
 
 		if (wr) {
@@ -605,7 +607,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 				for (k = 0; k < 16; k++) {
 					u32 i2 = lo + k;
 
-					if (i2 < 256 &&
+					if (i2 < GH_PV_WORDS * 32u &&
 					    (sv_own[i2 / 32] &
 					     (1u << (i2 % 32)))) {
 						u32 sh = k * 2;
@@ -640,9 +642,10 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 
 		if (wr) {
 			sv_irouter[idx] = *val;
-			if (idx < 64) {
+			if (idx < 1024) {
 				id = idx + 32;
-				if (sv_own[id / 32] & (1u << (id % 32)))
+				if (id < GH_PV_WORDS * 32u &&
+				    (sv_own[id / 32] & (1u << (id % 32))))
 					((volatile u64 *)(u64)GH_GICD_BASE)
 					    [(0x6000 / 8) + idx] = *val;
 			}
@@ -652,7 +655,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 		return 1;
 	}
 #else
-	if (off >= 0x0800 && off < 0x0a00) {		/* ITARGETSR */
+	if (off >= 0x0800 && off < 0x0c00) {		/* ITARGETSR */
 		u32 idx = (u32)(off - 0x0800);
 
 		if (wr) {
@@ -660,7 +663,7 @@ int gh_svgic_mmio(u64 ipa, u32 size, int wr, u64 *val)
 
 			sv_itarget[idx / 4] = svgic_word(
 			    &sv_itarget[idx / 4], idx & 3, size, wr, *val);
-			for (k = 0; k < size && idx + k < 256; k++) {
+			for (k = 0; k < size && idx + k < 1024; k++) {
 				u32 i2 = idx + k;
 
 				if (sv_own[i2 / 32] &
@@ -688,19 +691,19 @@ void gh_svgic_lend(void)
 	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
 	int i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < (int)GH_PV_WORDS; i++)
 		xnu_isen[i] = d[(0x0100 + 4 * i) / 4];
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < (int)GH_PV_WORDS; i++)
 		d[(0x0180 + 4 * i) / 4] = 0xffffffffu;
 
-	for (i = 32; i < 256; i++) {
+	for (i = 32; i < (int)(GH_PV_WORDS * 32u); i++) {
 		u32 bit = 1u << (i % 32);
 
 		if (!(sv_own[i / 32] & bit))
 			continue;
 		svgic_phys_cfg((u32)i);
 	}
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < (int)GH_PV_WORDS; i++) {
 		u32 en = sv_isen[i] & sv_own[i];
 
 		if (en)
@@ -716,18 +719,18 @@ void gh_svgic_lend(void)
 void gh_svgic_yield(void)
 {
 	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
-	u32 now[8];
+	u32 now[GH_PV_WORDS];
 	int i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < (int)GH_PV_WORDS; i++)
 		now[i] = d[(0x0100 + 4 * i) / 4];
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < (int)GH_PV_WORDS; i++) {
 		u32 dis = sv_isen[i] & sv_own[i];
 
 		if (dis)
 			d[(0x0180 + 4 * i) / 4] = dis;
 	}
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < (int)GH_PV_WORDS; i++) {
 		u32 en = xnu_isen[i] | (now[i] & ~sv_own[i]);
 
 		if (en)
@@ -741,6 +744,6 @@ void gh_svgic_yield_ready(void)
 {
 	int i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < (int)GH_PV_WORDS; i++)
 		xnu_isen[i] = 0;
 }

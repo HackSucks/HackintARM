@@ -188,6 +188,15 @@ static void test_fdt(void)
     CHECK(gh_fdt_setprop(dt, "missing", "bootargs", "abc", 4) == -1);
     // A top-level node after another top-level node is still found.
     CHECK(gh_fdt_setprop(dt, "other", "bootargs", "QQQ", 4) == 0);
+    // Nested paths patch a child node without touching same-named siblings.
+    CHECK(gh_fdt_setprop_path(dt, "chosen/child", "bootargs", "CHLD", 4) == 0);
+    {
+        int found = 0;
+        for (size_t i = 0; i + 4 <= len; i++)
+            if (memcmp(dt + i, "CHLD", 4) == 0) { found = 1; break; }
+        CHECK(found);
+    }
+    CHECK(gh_fdt_setprop_path(dt, "chosen/missing", "bootargs", "NOPE", 4) == -1);
 
     memcpy(bad, dt, len);
     be32(bad + 4, 8);                   // totalsize < header

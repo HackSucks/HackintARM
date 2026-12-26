@@ -34,6 +34,36 @@
 static inline void mmio_w32(u64 a, u32 v) { *(volatile u32 *)a = v; }
 static inline u32  mmio_r32(u64 a) { return *(volatile u32 *)a; }
 
+/*
+ * In-memory copy of everything Gatehouse prints, flushed to
+ * \gatehouse\boot.log on the ESP by main.c.  A board without a serial
+ * header still gets a persistent boot log on the USB stick.
+ */
+#define GH_LOG_CAP_MAX (64u * 1024u)
+static char gh_log_cap[GH_LOG_CAP_MAX];
+static u64 gh_log_cap_len;
+
+static void gh_log_capture(char c)
+{
+	if (gh_log_cap_len < sizeof(gh_log_cap))
+		gh_log_cap[gh_log_cap_len++] = c;
+}
+
+const char *gh_log_capture_data(void)
+{
+	return gh_log_cap;
+}
+
+u64 gh_log_capture_size(void)
+{
+	return gh_log_cap_len;
+}
+
+void gh_log_capture_reset(void)
+{
+	gh_log_cap_len = 0;
+}
+
 void gh_uart_init(void)
 {
 	mmio_w32(PL011_BASE + UART_CR, 0);
@@ -48,13 +78,19 @@ void gh_uart_init(void)
 	mmio_w32(PL011_BASE + UART_CR, CR_UARTEN | CR_TXE | CR_RXE);
 }
 
-void gh_uart_putc(char c)
+static void uart_tx(char c)
 {
-	if (c == '\n') {
-		gh_uart_putc('\r');
-	}
 	while (mmio_r32(PL011_BASE + UART_FR) & FR_TXFF) { }
 	mmio_w32(PL011_BASE + UART_DR, (u32)(unsigned char)c);
+}
+
+void gh_uart_putc(char c)
+{
+	gh_log_capture(c);
+	if (c == '\n') {
+		uart_tx('\r');
+	}
+	uart_tx(c);
 }
 
 void gh_uart_puts(const char *s)

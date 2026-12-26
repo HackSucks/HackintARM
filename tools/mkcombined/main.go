@@ -820,6 +820,7 @@ func main() {
 	var decmpfsInjects multiFlag
 	flag.Var(&decmpfsInjects, "inject-decmpfs", "xattrfile|forkfile|dstpath: install a decmpfs-compressed file verbatim, repeatable")
 	iscPath := flag.String("isc", "", "iSC container (tools/mkisc -container) to place before the main container in a GPT disk")
+	espPath := flag.String("esp", "", "FAT32 ESP image to place as the first partition of a GPT disk")
 	dry := flag.Bool("dry", false, "walk only")
 	flatten := flag.Bool("flathardlinks", false, "write hard-linked names as independent files instead of APFS sibling links")
 	flag.Parse()
@@ -1039,13 +1040,49 @@ func main() {
 		totalLBAs uint64
 		parts     []gptPart
 	)
-	if *iscPath != "" {
-		st, err := os.Stat(*iscPath)
-		must(err)
-		if st.Size()%gptLBASize != 0 || st.Size()%gptPartStart != 0 {
-			must(fmt.Errorf("iSC container size %d is not a multiple of 1 MiB", st.Size()))
+	if *iscPath != "" || *espPath != "" {
+		var espSize, iscSize int64
+		if *espPath != "" {
+			st, err := os.Stat(*espPath)
+			must(err)
+			if st.Size()%gptLBASize != 0 || st.Size()%gptPartStart != 0 {
+				must(fmt.Errorf("ESP image size %d is not a multiple of 1 MiB", st.Size()))
+			}
+			espSize = st.Size()
 		}
-		offset = int64(gptPartStart) + st.Size()
+		if *iscPath != "" {
+			st, err := os.Stat(*iscPath)
+			must(err)
+			if st.Size()%gptLBASize != 0 || st.Size()%gptPartStart != 0 {
+				must(fmt.Errorf("iSC container size %d is not a multiple of 1 MiB", st.Size()))
+			}
+			iscSize = st.Size()
+		}
+		cursor := int64(gptPartStart)
+		espOff, iscOff := cursor, cursor+espSize
+		if *espPath != "" {
+			parts = append(parts, gptPart{
+				// Microsoft basic data: accepted as the FAT boot
+				// partition by the Pi bootloader and UEFI alike.
+				typ:    "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+				unique: "49534300-0000-4000-8000-0000000000e0",
+				name:   "HackintARM",
+				first:  uint64(cursor) / gptLBASize,
+				end:    uint64(cursor)/gptLBASize + uint64(espSize)/gptLBASize - 1,
+			})
+			cursor += espSize
+		}
+		if *iscPath != "" {
+			parts = append(parts, gptPart{
+				typ:    "69646961-6700-11AA-AA11-00306543ECAC",
+				unique: "49534300-0000-4000-8000-0000000000e1",
+				name:   "Apple_APFS_ISC",
+				first:  uint64(cursor) / gptLBASize,
+				end:    uint64(cursor)/gptLBASize + uint64(iscSize)/gptLBASize - 1,
+			})
+			cursor += iscSize
+		}
+		offset = cursor
 		mainLBAs := uint64(*size) / gptLBASize
 		mainFirst := uint64(offset) / gptLBASize
 		total := offset + *size + gptPartStart
@@ -1054,27 +1091,29 @@ func main() {
 			totalLBAs += 2048 - totalLBAs%2048
 		}
 		totalLen = int64(totalLBAs) * gptLBASize
-		parts = []gptPart{
-			{
-				typ:    "69646961-6700-11AA-AA11-00306543ECAC",
-				unique: "49534300-0000-4000-8000-0000000000e1",
-				name:   "Apple_APFS_ISC",
-				first:  gptPartStart / gptLBASize,
-				end:    gptPartStart/gptLBASize + uint64(st.Size())/gptLBASize - 1,
-			},
-			{
-				typ:    "7C3457EF-0000-11AA-AA11-00306543ECAC",
-				unique: "49534300-0000-4000-8000-0000000000e2",
-				name:   "Apple_APFS",
-				first:  mainFirst,
-				end:    mainFirst + mainLBAs - 1,
-			},
-		}
+		parts = append(parts, gptPart{
+			typ:    "7C3457EF-0000-11AA-AA11-00306543ECAC",
+			unique: "49534300-0000-4000-8000-0000000000e2",
+			name:   "Apple_APFS",
+			first:  mainFirst,
+			end:    mainFirst + mainLBAs - 1,
+		})
 		must(writeGPT(f, totalLBAs, parts))
-		must(copyAt(f, gptPartStart, *iscPath))
+		if *espPath != "" {
+			must(copyAt(f, espOff, *espPath))
+		}
+		if *iscPath != "" {
+			must(copyAt(f, iscOff, *iscPath))
+		}
 		cw = &offsetWriter{f: f, off: offset}
-		fmt.Fprintf(os.Stderr, "GPT: iSC %d MiB at 0x%x, main %d MiB at 0x%x, disk %d MiB\n",
-			st.Size()>>20, int64(gptPartStart), *size>>20, offset, totalLen>>20)
+		if *espPath != "" {
+			fmt.Fprintf(os.Stderr, "GPT: ESP %d MiB at 0x%x", espSize>>20, espOff)
+		}
+		if *iscPath != "" {
+			fmt.Fprintf(os.Stderr, ", iSC %d MiB at 0x%x", iscSize>>20, iscOff)
+		}
+		fmt.Fprintf(os.Stderr, ", main %d MiB at 0x%x, disk %d MiB\n",
+			*size>>20, offset, totalLen>>20)
 	}
 
 	fmt.Fprintf(os.Stderr, "writing %s (%d bytes, %d volumes)...\n", *out, *size, len(specs))

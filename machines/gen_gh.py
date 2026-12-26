@@ -43,7 +43,8 @@ def generate(m, out):
       % m.id)
     w("/* Do not edit: change the machine file and rebuild. */\n")
     w("#ifndef GH_MACHINE_H\n#define GH_MACHINE_H\n\n")
-    w('#define GH_MACHINE_ID "%s"\n\n' % m.id)
+    w('#define GH_MACHINE_ID "%s"\n' % m.id)
+    w('#define GH_MACHINE_BOARD %d\n\n' % (1 if m.kind == "board" else 0))
 
     w("/* The console Gatehouse owns before XNU has one. */\n")
     w("#define GH_UART0_BASE           %s\n\n" % ull(uart.phys))

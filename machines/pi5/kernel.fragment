@@ -52,6 +52,9 @@ CONFIG_PREEMPT=y
 # the service drives the GPU through V3DV and KMS.  Other GPU drivers off.
 CONFIG_DRM=y
 CONFIG_DRM_KMS_HELPER=y
+# Firmware framebuffer published by Gatehouse as /chosen/framebuffer@0; the
+# service scans out to it until V3DV takes over.
+CONFIG_DRM_SIMPLEDRM=y
 CONFIG_DRM_V3D=y
 CONFIG_DRM_FBDEV_EMULATION=n
 CONFIG_DRM_PANTHOR=n

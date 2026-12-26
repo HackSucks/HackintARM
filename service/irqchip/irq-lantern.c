@@ -37,7 +37,7 @@
 #include <linux/interrupt.h>
 #include <asm/exception.h>
 
-#define LAN_NR_PEND_WORDS	4u
+#define LAN_NR_PEND_WORDS	32u
 #define LAN_NR_IRQS		(LAN_NR_PEND_WORDS * 32u)
 
 #define LAN_PEND(n)		(0x000u + 4u * (n))

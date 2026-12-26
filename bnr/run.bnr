@@ -19,16 +19,24 @@ The first login under TCG is slow (tens of minutes); a spinner or black frame
 is not a hang.
 
 Raspberry Pi 4/5 are bare-metal bring-up targets: there is no QEMU command
-line for them.  Build with machine=pi4 or machine=pi5 to produce
-build/bnr/combined.img (the macOS disk) and build/esp.img (the FAT32 UEFI ESP
-containing \EFI\BOOT\BOOTAA64.EFI).  The machine option defaults to auto,
-which follows the machine recorded by the last Build step; the image path also
-follows the last build output unless you override it.  The board's UEFI
-firmware boots the ESP; the macOS disk and ESP can be on separate SD/USB/NVMe
-devices.  This step verifies the images and either writes them to the two
-devices you name (after confirm=yes) or prints the exact install commands.  No
-physical Pi 4 or Pi 5 boot has been validated yet; treat the first boot as
-bring-up.
+line for them.  Build with machine=pi5 to produce ONE self-contained GPT USB
+image at build/bnr/combined.img: FAT32 ESP first (eotics UEFI firmware, C1/D0
+DTBs, config.txt, \EFI\BOOT\BOOTAA64.EFI, Gatehouse, service, macOS kernel),
+then Apple_APFS_ISC and Apple_APFS.  Write that single image to one USB device
+from this step (confirm=yes, disk=/dev/sdX).  On the first boot enter UEFI
+setup (Esc) and select Device Manager -> Raspberry Pi Configuration ->
+ACPI / Device Tree -> System Table Mode -> Device Tree; the setting is saved
+into RPI_EFI.fd on the USB.  If it is left on ACPI, Gatehouse displays the exact
+"System Table Mode is not DT mode!!" error and writes \gatehouse\boot.log.
+
+Pi 4 still uses two images (build/bnr/combined.img and build/esp.img on
+separate devices); build/esp.img is also kept as the raw FAT partition image
+from Pi 5 builds for inspection.  The machine option defaults to auto, which
+follows the machine recorded by the last Build step; the image path also
+follows the last build output unless you override it.  This step verifies the
+images and either writes the device(s) you name (after confirm=yes) or prints
+the exact install commands.  No physical Pi 4 or Pi 5 boot has been validated
+yet; treat the first boot as bring-up.
 
 [option target]
 type = choice
@@ -95,9 +103,9 @@ when = target == bare
 
 [option esp]
 type = path
-label = Raspberry Pi UEFI ESP device
+label = Raspberry Pi UEFI ESP device (Pi 4 / legacy)
 default =
-help = Optional block device under /dev for build/esp.img (for example /dev/sdY). Use a different device from the macOS disk.
+help = Optional block device under /dev for build/esp.img on two-image layouts (for example /dev/sdY). Leave empty for the Pi 5 single-USB image, which already contains the ESP.
 when = target == bare
 
 [option confirm]
@@ -154,7 +162,11 @@ run:
       [ -f build/esp.img ] || bnr_die "build/esp.img missing; build with machine=$machine first"
       if [ -n "$OPT_DISK" ] || [ -n "$OPT_ESP" ]; then
         [ "$OPT_CONFIRM" = yes ] || bnr_die "set confirm=yes to write $OPT_DISK $OPT_ESP (irreversible)"
-        DISK_IMG="$image" tools/bnr/pi5-install.sh --disk "$OPT_DISK" --esp "$OPT_ESP" --yes
+        if [ -n "$OPT_ESP" ]; then
+          DISK_IMG="$image" tools/bnr/pi5-install.sh --disk "$OPT_DISK" --esp "$OPT_ESP" --yes
+        else
+          DISK_IMG="$image" tools/bnr/pi5-install.sh --disk "$OPT_DISK" --yes
+        fi
       else
         DISK_IMG="$image" tools/bnr/pi5-install.sh --check
       fi

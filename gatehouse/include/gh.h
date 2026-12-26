@@ -32,6 +32,11 @@ void gh_uart_puts(const char *s);
 void gh_uart_puthex(u64 v);
 void gh_uart_putdec(u64 v);
 
+/* In-memory capture of the UART log, persisted to \gatehouse\boot.log. */
+const char *gh_log_capture_data(void);
+u64 gh_log_capture_size(void);
+void gh_log_capture_reset(void);
+
 /* lib.c */
 void *gh_memset(void *d, int c, u64 n);
 void *gh_memcpy(void *d, const void *s, u64 n);
@@ -218,7 +223,7 @@ extern u64 gh_fb_off_flag;
  */
 /* GH_PV_BASE is the machine's GIC distributor (gh_machine.h). */
 #define GH_PV_SIZE              0x00001000ull
-#define GH_PV_WORDS             4u	/* 128 INTIDs */
+#define GH_PV_WORDS             32u	/* 1024 INTIDs */
 #define GH_PV_ACK               0x100u
 #define GH_PV_MASK              0x104u
 #define GH_PV_UNMASK            0x108u
@@ -462,6 +467,9 @@ int gh_sched_service_booted(void);
 
 /* fdt.c - overwrite a top-level node's property in a flattened device tree. */
 int gh_fdt_setprop(u8 *dt, const char *node_name, const char *prop,
+    const void *val, u32 len);
+/* Same, but node_path may be a slash-separated path ("chosen/framebuffer@0"). */
+int gh_fdt_setprop_path(u8 *dt, const char *node_path, const char *prop,
     const void *val, u32 len);
 
 /* el2.S - full D/I-cache clean+invalidate and TLB purge (overcommit handover). */

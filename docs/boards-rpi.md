@@ -76,14 +76,51 @@ children, GIC geometry (GICv3 redistributor run size; GICv2 geometry is fixed)
 and `/chosen/boot-args` `cpus=N` before XNU sees the tree. A heterogeneous SoC
 keeps its cluster properties and clock information.
 
-## Service GPU path (V3DV)
+## Service GPU path (V3DV and display)
 
-`machines/pi5/kernel.fragment` enables the BCM2712 platform, V3D DRM driver and
-the service's threading/memory requirements while staying at the single-vCPU
-service shape. `machines/pi5/mesa.json` selects V3DV; `service/build-mesa.sh`
-cross-builds the aarch64-musl Mesa ICD and `service/Makefile` stages only that
-ICD closure (not QEMU's lavapipe). The physical display/KMS path and a
-board-specific service DTB still need hardware validation.
+`machines/pi5/kernel.fragment` enables the BCM2712 platform, V3D DRM driver,
+`CONFIG_DRM_SIMPLEDRM`, the BCM2712 PM/power/reset support and the service's
+threading/memory requirements while staying at the single-vCPU service shape.
+`service/patches/0003-mfd-bcm2835-pm-add-BCM2712-power-and-reset.patch` adds
+master's BCM2712 PM handling to the 6.18 service kernel so `bcm2835-power`
+creates the V3D power domain/reset provider without ASB registers. The service
+`/init` scans `/dev/dri/card*` and picks the KMS card that has a connector and
+CRTC: V3D is render-only, while simpledrm exposes the firmware framebuffer.
+`machines/pi5/mesa.json` selects V3DV; `service/build-mesa.sh` cross-builds the
+aarch64-musl Mesa ICD and `service/Makefile` stages only that ICD closure (not
+QEMU's lavapipe).
+
+`gatehouse/dt/build_board_service_dtb.py` generates `\gatehouse\service.dtb`
+from the D0 board DTB at build time. It keeps one CPU, the BCM2712 PM,
+firmware mailbox/clocks/reset, PL011 and V3D nodes (`status = "okay"`), drops
+PCIe/RP1 so XNU owns them, replaces the physical GIC with Gatehouse's
+`lantern,irqchip` at the Pi 5 distributor address (0x10_7fff9000), and adds a
+`simple-framebuffer` child under `/chosen`. Gatehouse rewrites that node's
+`reg`, `width`, `height`, `stride` and pixel format from the UEFI GOP before
+booting the service, so Linux `simpledrm` owns the display until V3DV takes
+over. The physical display/GPU path still needs hardware validation.
+
+## Pi 5 UEFI and single-USB image
+
+A Pi 5 build stages the pinned `eotics-com/rpi5-uefi` release
+(`tools/bnr/fetch-rpi5-uefi.sh`), both `bcm2712-rpi-5-b.dtb` and
+`bcm2712d0-rpi-5-b.dtb` (the EEPROM bootloader auto-selects D0 on D0 boards),
+and `config.txt` at the FAT root, together with Gatehouse and the service
+files. The output `build/bnr/combined.img` is one GPT disk: FAT32 ESP first,
+then `Apple_APFS_ISC` and `Apple_APFS`; `build/esp.img` remains the raw ESP
+image for inspection. `tools/bnr/pi5-install.sh --disk /dev/sdX --yes` verifies
+the GPT/FAT layout and writes the single image.
+
+The eotics firmware defaults to ACPI System Table mode, which does not publish
+the Device Tree table Gatehouse needs. Before the first macOS boot, enter UEFI
+setup (<kbd>Esc</kbd>) and set **Device Manager → Raspberry Pi Configuration →
+ACPI / Device Tree → System Table Mode → Device Tree**. The setting is written
+back into `RPI_EFI.fd` on the USB (there is no EEPROM NVRAM); rebuilding the
+image resets it. If DT mode is missing, Gatehouse displays the exact error
+`System Table Mode is not DT mode!! Please reboot, go into UEFI settings and
+select DT mode.` on HDMI/ConOut and saves its boot log to `\gatehouseoot.log`
+on the FAT partition, so no UART is required to diagnose it. Pi 4 still uses
+the two-image (ESP + macOS disk) flow.
 
 ## Files
 
@@ -91,6 +128,7 @@ board-specific service DTB still need hardware validation.
 |---|---|
 | `rpi_hw.h` | MMIO, microsecond clock, `dc civac` DMA sync, with a host-test switch |
 | `rpi_detect.{h,c}` | revision code and firmware-DT decoding: SoC, stepping, RAM class |
+| `gatehouse/dt/build_board_service_dtb.py` | builds the Pi 5 service DTB from the D0 board DTB |
 | `sdhci_brcm.{h,c}` | microSD as a `trestle_block_ops` (polled PIO) |
 | `brcm_pcie.{h,c}` | adopt a trained BCM2712/BCM2711 PCIe link, program windows, map the endpoint BAR |
 | `nvme_poll.{h,c}` | NVMe as a `trestle_block_ops` (polled, one I/O queue) |

@@ -120,8 +120,13 @@ Not as a finished install. Pi 4 and Pi 5 are the first bring-up targets:
 `machines/pi4` and `machines/pi5`, runtime CPU/ADT rewriting, board detection,
 SD/NVMe storage, RP1/VL805 USB HID/mass storage and a V3DV service build
 compile and pass simulator tests, and the build/launcher flow produces
-`combined.img` and `esp.img` (`tools/bnr/pi5-install.sh`). No physical Pi 4 or
-Pi 5 boot yet, and the board service DTB/display path still needs bring-up.
+`combined.img` and `esp.img` for Pi 4; Pi 5 builds one GPT `combined.img` with
+the FAT32 ESP embedded (`tools/bnr/pi5-install.sh --disk /dev/sdX --yes`).
+The Pi 5 first boot needs UEFI System Table Mode set to Device Tree
+(Device Manager -> Raspberry Pi Configuration -> ACPI / Device Tree);
+otherwise Gatehouse displays "System Table Mode is not DT mode!!" and writes
+`\gatehouse\boot.log`. No physical Pi 4 or Pi 5 boot has completed yet, and
+the board display/GPU path still needs bring-up.
 USB mass storage is BOT-only (no UAS), supports USB 2 hubs, and allows at most
 four mass-storage devices; SuperSpeed hubs are ignored. RK3588 and others are
 planned.

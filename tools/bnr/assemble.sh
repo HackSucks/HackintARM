@@ -48,6 +48,18 @@ CPUS=${CPUS:-}
 BUILD_ESP=${BUILD_ESP:-1}
 MACHINE_KIND=$(python3 -c 'import sys; sys.path.insert(0, "machines"); import machine; print(machine.load(sys.argv[1]).kind)' "$MACHINE") || \
 	die "cannot load machine description: $MACHINE"
+# Raspberry Pi 5 boots from one GPT USB image: FAT32 ESP (UEFI firmware,
+# Gatehouse and the macOS boot files) followed by Apple_APFS_ISC and
+# Apple_APFS.  Set SINGLE_IMAGE=0 to make the old separate-disk layout.
+if [ -z "${SINGLE_IMAGE:-}" ]; then
+	case "$MACHINE" in
+		pi5) SINGLE_IMAGE=1 ;;
+		*) SINGLE_IMAGE=0 ;;
+	esac
+fi
+if [ "$BUILD_ESP" != 1 ]; then
+	SINGLE_IMAGE=0
+fi
 
 SYSTEMOS=${SYSTEMOS_IMG:-$WORK/systemos.dmg}
 APPOS=${APPOS_IMG:-$WORK/appos.dmg}
@@ -110,15 +122,132 @@ if [ "$BUILD_ESP" = 1 ]; then
 	# is built by the deps stage and copied onto the ESP by boot_lantern.sh.
 	if [ "$MACHINE_KIND" = board ]; then
 		echo "== build service for $MACHINE =="
-		make -C service TARGET="$MACHINE" kernel
-		make -C service TARGET="$MACHINE"
+		# OUT is this script's disk image path; do not let it leak into
+		# service's OUT (its output directory) through the environment.
+		svc_out="$ROOT/build/service/out/$MACHINE"
+		make -C service TARGET="$MACHINE" OUT="$svc_out" kernel
+		make -C service TARGET="$MACHINE" OUT="$svc_out"
 	fi
+fi
+
+ESP_DIR="$ROOT/build/esp"
+ESP_IMG="$ROOT/build/esp.img"
+
+stage_esp() {
+	echo "== build Gatehouse and the ESP for $MACHINE =="
+	rm -rf "$ESP_DIR"
+	mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/gatehouse"
+	# The combined image gets its System volume UUID from the source APFS
+	# image, so the ADT can be built before the combined image exists.
+	ADT_ARGS=(--machine "$MACHINE" --gsrp syscfg --root "$WORK/root.dmg")
+	[ -n "$CPUS" ] && ADT_ARGS+=(--cpus "$CPUS")
+	python3 gatehouse/dt/build_adt.py -o "$ESP_DIR/gatehouse/gatehouse.adt" \
+		"${ADT_ARGS[@]}"
+	cp gatehouse/BOOTAA64.EFI "$ESP_DIR/EFI/BOOT/BOOTAA64.EFI"
+	cp gatehouse/BOOTAA64.EFI "$ESP_DIR/gatehouse/BOOTAA64.EFI"
+	if [ "$MACHINE_KIND" = board ]; then
+		# Board boot is standalone: stage the service files on the ESP and
+		# turn the co-located service on in the boot config (the QEMU harness
+		# normally does this at boot time).
+		SVC_KERNEL="$ROOT/build/service/kernel/$MACHINE/Image"
+		SVC_INITRD="$ROOT/build/service/out/$MACHINE/initramfs.cpio.gz"
+		[ -s "$SVC_KERNEL" ] || die "service kernel missing for $MACHINE"
+		[ -s "$SVC_INITRD" ] || die "service initramfs missing for $MACHINE"
+		cp "$SVC_KERNEL" "$ESP_DIR/gatehouse/service-kernel"
+		cp "$SVC_INITRD" "$ESP_DIR/gatehouse/service-initramfs"
+		if [ "$MACHINE" = pi5 ]; then
+			echo "== fetch Pi 5 UEFI and device trees =="
+			"$ROOT/tools/bnr/fetch-rpi5-uefi.sh"
+			UEFI_SRC="${UEFI_DIR:-$ROOT/build/uefi/pi5}"
+			for f in RPI_EFI.fd config.txt \
+			    bcm2712-rpi-5-b.dtb bcm2712d0-rpi-5-b.dtb; do
+				[ -s "$UEFI_SRC/$f" ] || \
+					die "Pi 5 UEFI file missing: $UEFI_SRC/$f"
+				cp "$UEFI_SRC/$f" "$ESP_DIR/$f"
+			done
+		fi
+		if [ -n "${SERVICE_DTB:-}" ]; then
+			[ -s "$SERVICE_DTB" ] || die "SERVICE_DTB not found: $SERVICE_DTB"
+			cp "$SERVICE_DTB" "$ESP_DIR/gatehouse/service.dtb"
+		elif [ "$MACHINE" = pi5 ]; then
+			# The Pi 5 service needs its board tree to probe V3D and
+			# simpledrm; generate it from the D0 board DTB.
+			python3 gatehouse/dt/build_board_service_dtb.py \
+			    --in "$ESP_DIR/bcm2712d0-rpi-5-b.dtb" \
+			    --out "$ESP_DIR/gatehouse/service.dtb"
+		fi
+		{
+			grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' \
+				"$ROOT/gatehouse/config.txt" 2>/dev/null || true
+			echo "service=1"
+			echo "overcommit=1"
+		} > "$ESP_DIR/gatehouse/config.txt"
+	else
+		cp gatehouse/config.txt "$ESP_DIR/gatehouse/config.txt"
+	fi
+	cp "$KERNEL_KC" "$ESP_DIR/gatehouse/kernel"
+	PRISTINE="$KERNEL_KC" STAGED="$ESP_DIR/gatehouse/kernel" \
+		python3 tools/patch_kernel.py mrs
+	# Gatehouse injects kexts from \gatehouse into an in-memory auxiliary
+	# kernel collection.  Every kext was just rebuilt against this kernel
+	# collection above, so stage them all; boot_lantern.sh also refreshes
+	# them at boot.
+	for k in "$ROOT"/kexts/*.kext; do
+		if [ -s "$k" ]; then
+			cp "$k" "$ESP_DIR/gatehouse/"
+		fi
+	done
+	if [ -s "$WORK/trustcache.done" ]; then
+		cp "$WORK/trustcache.done" "$ESP_DIR/gatehouse/trustcache"
+	elif [ -s "$WORK/trustcache.release.vma2" ]; then
+		cp "$WORK/trustcache.release.vma2" "$ESP_DIR/gatehouse/trustcache"
+	elif [ -s build/trustcache.release.vma2 ]; then
+		echo "assemble: $WORK/trustcache.done missing; using build/trustcache.release.vma2" >&2
+		cp build/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
+	elif [ -s kernel/trustcache.release.vma2 ]; then
+		# Never silently fall back to the pristine IPSW cache: it lacks the
+		# transplanted libLaunchServicesSupport and the cryptex binaries, so
+		# AMFI rejects them and userspace crash-loops.  Say so loudly instead.
+		echo "assemble: WARNING: no merged trust cache; the pristine IPSW cache" >&2
+		echo "assemble: lacks the cryptex/libLaunchServicesSupport entries" >&2
+		cp kernel/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
+	else
+		die "no trust cache found (expected $WORK/trustcache.done)"
+	fi
+}
+
+write_esp_image() {
+	# Room for the macOS kernel *and* the co-located service's
+	# kernel+initramfs (docs/two-guest.md).  512 MiB also holds the Pi 5
+	# UEFI firmware and board DTBs on a single-USB build.
+	PART_ESP="$ESP_IMG.part"
+	rm -f -- "$PART_ESP"
+	truncate -s 512M "$PART_ESP"
+	mkfs.vfat -F 32 "$PART_ESP"
+	mcopy -s -i "$PART_ESP" "$ESP_DIR/EFI" ::/EFI
+	mcopy -s -i "$PART_ESP" "$ESP_DIR/gatehouse" ::/gatehouse
+	for f in "$ESP_DIR"/*; do
+		[ -f "$f" ] || continue
+		mcopy -o -i "$PART_ESP" "$f" "::/$(basename "$f")"
+	done
+	mv -f -- "$PART_ESP" "$ESP_IMG"
+	PART_ESP=""
+}
+
+if [ "$BUILD_ESP" = 1 ]; then
+	stage_esp
+	write_esp_image
 fi
 
 image_fingerprint() {
 	{
 		printf 'v3 OUT=%s SIZE=%s DATA_SRC=%s QUIET_OOBE=%s\n' \
 			"$OUT" "$SIZE" "$DATA_SRC" "$QUIET_OOBE"
+		if [ "$SINGLE_IMAGE" = 1 ]; then
+			printf 'single-image MACHINE=%s\n' "$MACHINE"
+			find "$ESP_DIR" -type f -print0 | LC_ALL=C sort -z | \
+				xargs -0 sha256sum
+		fi
 		local f
 		for f in "$WORK/root.dmg" "$WORK/isc.img" "$SYSTEMOS" "$APPOS" \
 			"$LSS"; do
@@ -168,11 +297,13 @@ else
 	PART_IMAGE="$OUT.part"
 	rm -f -- "$PART_IMAGE"
 	echo "== write $OUT =="
-	SRC="$WORK/root.dmg" \
-	ISC="$WORK/isc.img" \
-	OUT="$PART_IMAGE" SIZE="$SIZE" DATA_SRC="$DATA_SRC" QUIET_OOBE="$QUIET_OOBE" \
-	SYSTEMOS="$SYSTEMOS" APPOS="$APPOS" DYLD="$DYLD" LSS="$LSS" \
-	./mkimage.sh
+	mkimage_env=(SRC="$WORK/root.dmg" ISC="$WORK/isc.img"
+		OUT="$PART_IMAGE" SIZE="$SIZE" DATA_SRC="$DATA_SRC" QUIET_OOBE="$QUIET_OOBE"
+		SYSTEMOS="$SYSTEMOS" APPOS="$APPOS" DYLD="$DYLD" LSS="$LSS")
+	if [ "$SINGLE_IMAGE" = 1 ]; then
+		mkimage_env+=(ESP_IMG="$ESP_IMG")
+	fi
+	env "${mkimage_env[@]}" ./mkimage.sh
 	[ -s "$PART_IMAGE" ] || die "mkimage did not produce $OUT"
 	mv -f -- "$PART_IMAGE" "$OUT"
 	PART_IMAGE=""
@@ -180,97 +311,20 @@ else
 	mv -f -- "$image_stamp.part" "$image_stamp"
 fi
 
-if [ "$BUILD_ESP" != 1 ]; then
-	mkdir -p "$ROOT/build/bnr"
-	printf '%s\n' "$MACHINE" > "$ROOT/build/bnr/machine.part"
-	mv -f "$ROOT/build/bnr/machine.part" "$ROOT/build/bnr/machine"
-	printf '%s\n' "$OUT" > "$ROOT/build/bnr/out.part"
-	mv -f "$ROOT/build/bnr/out.part" "$ROOT/build/bnr/out"
-	echo "assemble: image done (ESP skipped)"
-	exit 0
-fi
-
-echo "== build Gatehouse and the ESP for $MACHINE =="
-ESP_DIR="$ROOT/build/esp"
-rm -rf "$ESP_DIR"
-mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/gatehouse"
-ADT_ARGS=(--machine "$MACHINE" --gsrp syscfg --root "$OUT")
-[ -n "$CPUS" ] && ADT_ARGS+=(--cpus "$CPUS")
-python3 gatehouse/dt/build_adt.py -o "$ESP_DIR/gatehouse/gatehouse.adt" \
-	"${ADT_ARGS[@]}"
-cp gatehouse/BOOTAA64.EFI "$ESP_DIR/EFI/BOOT/BOOTAA64.EFI"
-cp gatehouse/BOOTAA64.EFI "$ESP_DIR/gatehouse/BOOTAA64.EFI"
-if [ "$MACHINE_KIND" = board ]; then
-	# Board boot is standalone: stage the service files on the ESP and turn
-	# the co-located service on in the boot config (the QEMU harness normally
-	# does this at boot time).  A board-specific service.dtb is optional at
-	# build time and can be supplied with SERVICE_DTB=...; without it
-	# Gatehouse logs the missing DTB and boots XNU alone.
-	SVC_KERNEL="$ROOT/build/service/kernel/$MACHINE/Image"
-	SVC_INITRD="$ROOT/build/service/out/$MACHINE/initramfs.cpio.gz"
-	[ -s "$SVC_KERNEL" ] || die "service kernel missing for $MACHINE"
-	[ -s "$SVC_INITRD" ] || die "service initramfs missing for $MACHINE"
-	cp "$SVC_KERNEL" "$ESP_DIR/gatehouse/service-kernel"
-	cp "$SVC_INITRD" "$ESP_DIR/gatehouse/service-initramfs"
-	if [ -n "${SERVICE_DTB:-}" ]; then
-		[ -s "$SERVICE_DTB" ] || die "SERVICE_DTB not found: $SERVICE_DTB"
-		cp "$SERVICE_DTB" "$ESP_DIR/gatehouse/service.dtb"
-	fi
-	{
-		grep -viE '^[[:space:]]*(service|overcommit)[[:space:]]*=' \
-			"$ROOT/gatehouse/config.txt" 2>/dev/null || true
-		echo "service=1"
-		echo "overcommit=1"
-	} > "$ESP_DIR/gatehouse/config.txt"
-else
-	cp gatehouse/config.txt "$ESP_DIR/gatehouse/config.txt"
-fi
-cp "$KERNEL_KC" "$ESP_DIR/gatehouse/kernel"
-PRISTINE="$KERNEL_KC" STAGED="$ESP_DIR/gatehouse/kernel" \
-	python3 tools/patch_kernel.py mrs
-# Gatehouse injects kexts from \gatehouse into an in-memory auxiliary kernel
-# collection.  Every kext was just rebuilt against this kernel collection
-# above, so stage them all; boot_lantern.sh also refreshes them at boot.
-for k in "$ROOT"/kexts/*.kext; do
-	if [ -s "$k" ]; then
-		cp "$k" "$ESP_DIR/gatehouse/"
-	fi
-done
-if [ -s "$WORK/trustcache.done" ]; then
-	cp "$WORK/trustcache.done" "$ESP_DIR/gatehouse/trustcache"
-elif [ -s "$WORK/trustcache.release.vma2" ]; then
-	cp "$WORK/trustcache.release.vma2" "$ESP_DIR/gatehouse/trustcache"
-elif [ -s build/trustcache.release.vma2 ]; then
-	echo "assemble: $WORK/trustcache.done missing; using build/trustcache.release.vma2" >&2
-	cp build/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
-elif [ -s kernel/trustcache.release.vma2 ]; then
-	# Never silently fall back to the pristine IPSW cache: it lacks the
-	# transplanted libLaunchServicesSupport and the cryptex binaries, so AMFI
-	# rejects them and userspace crash-loops.  Say so loudly instead.
-	echo "assemble: WARNING: no merged trust cache; the pristine IPSW cache" >&2
-	echo "assemble: lacks the cryptex/libLaunchServicesSupport entries" >&2
-	cp kernel/trustcache.release.vma2 "$ESP_DIR/gatehouse/trustcache"
-else
-	die "no trust cache found (expected $WORK/trustcache.done)"
-fi
-
-# Room for the macOS kernel *and* the co-located service's kernel+initramfs
-# (docs/two-guest.md); boot_lantern.sh copies the service files in at boot.
-ESP_IMG="$ROOT/build/esp.img"
-PART_ESP="$ESP_IMG.part"
-rm -f -- "$PART_ESP"
-truncate -s 512M "$PART_ESP"
-mkfs.vfat -F 32 "$PART_ESP"
-mcopy -s -i "$PART_ESP" "$ESP_DIR/EFI" ::/EFI
-mcopy -s -i "$PART_ESP" "$ESP_DIR/gatehouse" ::/gatehouse
-mv -f -- "$PART_ESP" "$ESP_IMG"
-PART_ESP=""
 mkdir -p "$ROOT/build/bnr"
 printf '%s\n' "$MACHINE" > "$ROOT/build/bnr/machine.part"
 mv -f "$ROOT/build/bnr/machine.part" "$ROOT/build/bnr/machine"
 printf '%s\n' "$OUT" > "$ROOT/build/bnr/out.part"
 mv -f "$ROOT/build/bnr/out.part" "$ROOT/build/bnr/out"
-echo "assemble: done ($OUT, build/esp.img)"
+if [ "$BUILD_ESP" != 1 ]; then
+	echo "assemble: image done (ESP skipped)"
+	exit 0
+fi
+if [ "$SINGLE_IMAGE" = 1 ]; then
+	echo "assemble: done ($OUT, single USB image with embedded build/esp.img)"
+else
+	echo "assemble: done ($OUT, build/esp.img)"
+fi
 if [ "$MACHINE_KIND" = board ]; then
 	echo "assemble: board images ready for $MACHINE; see tools/bnr/pi5-install.sh --check"
 fi

@@ -48,6 +48,7 @@ static const EFI_GUID k_dtb_guid = {
 
 static rpi_board g_board;
 static int       g_board_known;
+static int       g_have_dtb;
 
 // The backends and their device models live for the life of the system.
 static nvme_poll         g_nvme;
@@ -70,6 +71,7 @@ static int guid_eq(const EFI_GUID *a, const EFI_GUID *b)
 void gh_board_rpi_early(EFI_SYSTEM_TABLE *st)
 {
     g_board_known = 0;
+    g_have_dtb = 0;
     if (!st || !st->ConfigurationTable)
         return;
     for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
@@ -78,6 +80,7 @@ void gh_board_rpi_early(EFI_SYSTEM_TABLE *st)
         const u8 *fdt = (const u8 *)st->ConfigurationTable[i].VendorTable;
         u64 size;
 
+        g_have_dtb = 1;
         if (!fdt)
             return;
         // FDT header: totalsize is big-endian at offset 4.
@@ -116,6 +119,11 @@ void gh_board_rpi_early(EFI_SYSTEM_TABLE *st)
     }
     if (!rpi_board_supported(&g_board))
         gh_log("board: not supported by this build; no storage backends\n");
+}
+
+int gh_board_rpi_dtb_present(void)
+{
+    return g_have_dtb;
 }
 
 const gh_cpu_topology *gh_board_rpi_cpu_topology(void)

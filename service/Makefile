@@ -96,7 +96,8 @@ LDFLAGS := -nostdlib -Wl,-dynamic-linker=/lib/ld-musl-aarch64.so.1
 KERNEL_IMAGE := $(BUILD)/kernel/$(TARGET)/Image
 # Fixes to the fetched kernel tree.  The tree is a build input, not checked
 # in, so they are applied here and only once (a second make is a no-op).
-KERNEL_PATCHES := $(ROOT)/service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch
+KERNEL_PATCHES := $(ROOT)/service/patches/0001-arm64-mmu-map-lantern-dram-normal-in-devmem.patch \
+                  $(ROOT)/service/patches/0003-mfd-bcm2835-pm-add-BCM2712-power-and-reset.patch
 
 .PHONY: all kernel headers initramfs check-sizes boot clean deps mesa test-scale
 

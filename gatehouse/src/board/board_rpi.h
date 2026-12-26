@@ -14,6 +14,11 @@
 // gh_pci_init(): finds the firmware device tree and identifies the board.
 void gh_board_rpi_early(EFI_SYSTEM_TABLE *st);
 
+// Whether the firmware published an EFI_DTB_TABLE_GUID configuration table.
+// A Pi UEFI left in ACPI (System Table) mode does not, and board detection
+// cannot work without it.
+int gh_board_rpi_dtb_present(void);
+
 // The CPU topology found in the firmware device tree, or NULL when the board
 // was not identified or its tree published no usable CPU nodes.  Gatehouse
 // uses this to rewrite /cpus, the GIC geometry and cpus= at boot.

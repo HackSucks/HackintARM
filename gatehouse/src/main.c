@@ -19,6 +19,9 @@
 #include "trestle_version.h"
 #include "lantern_version.h"
 #include "gh_logo_ascii.h"
+#if GH_MACHINE_BOARD
+#include "gh_picker_font.h"
+#endif
 #ifdef GH_TREE_FROM_TRESTLE
 #include "trestle.h"
 #include "machines.h"
@@ -703,6 +706,202 @@ static void gop_flush_frame(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop)
 }
 
 /* ------------------------------------------------------------------ */
+/* Persistent boot log and early UEFI-configuration diagnostics       */
+
+/* Write the in-memory UART capture to \gatehouse\boot.log on the ESP.
+ * Called before ExitBootServices (and on every early error path) so a
+ * board with no serial header still leaves its Gatehouse log on USB. */
+static void bootlog_flush(EFI_FILE_PROTOCOL *root)
+{
+	EFI_FILE_PROTOCOL *f = 0;
+	EFI_STATUS s;
+	const char *data = gh_log_capture_data();
+	u64 len = gh_log_capture_size();
+	UINTN off = 0;
+
+	if (!BS || !root || !data || !len)
+		return;
+	s = root->Open(root, &f, L"\\gatehouse\\boot.log",
+	    EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+	if (!EFI_ERROR(s) && f) {
+		f->Delete(f);
+		f = 0;
+	}
+	s = root->Open(root, &f, L"\\gatehouse\\boot.log",
+	    EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+	if (EFI_ERROR(s) || !f)
+		return;
+	while (off < (UINTN)len) {
+		UINTN chunk = (UINTN)len - off;
+		UINTN wr;
+
+		if (chunk > 8192)
+			chunk = 8192;
+		wr = chunk;
+		s = f->Write(f, &wr, (void *)(data + off));
+		if (EFI_ERROR(s) || wr == 0)
+			break;
+		off += wr;
+	}
+	f->Flush(f);
+	f->Close(f);
+}
+
+#if GH_MACHINE_BOARD
+static u32 err_pix(u32 rgb, const struct gh_video *v)
+{
+	u32 r = (rgb >> 16) & 0xff;
+	u32 g = (rgb >> 8) & 0xff;
+	u32 b = rgb & 0xff;
+
+	if (v->pixel_format == PixelRedGreenBlueReserved8BitPerColor)
+		return r | (g << 8) | (b << 16);
+	if (v->pixel_format == PixelBlueGreenRedReserved8BitPerColor)
+		return b | (g << 8) | (r << 16);
+	if (v->pixel_format == PixelBitMask) {
+		EFI_PIXEL_BITMASK *m = 0;
+		(void)m;
+	}
+	return b | (g << 8) | (r << 16);
+}
+
+static void err_fill(struct gh_video *v, u32 rgb)
+{
+	volatile u32 *fb = (volatile u32 *)v->base;
+	u64 stride = v->row_bytes / 4u;
+	u32 px = err_pix(rgb, v);
+	u64 x, y;
+
+	for (y = 0; y < v->height; y++)
+		for (x = 0; x < v->width; x++)
+			fb[y * stride + x] = px;
+}
+
+static void err_text(struct gh_video *v, int x, int y, const char *s,
+    int scale, u32 rgb)
+{
+	volatile u32 *fb = (volatile u32 *)v->base;
+	u64 stride = v->row_bytes / 4u;
+	u32 px = err_pix(rgb, v);
+	int cx = x;
+
+	for (; *s; s++) {
+		unsigned char ch = (unsigned char)*s;
+		const unsigned char *g;
+		int gy, gx, sx, sy;
+
+		if (ch < GH_PICKER_FONT_FIRST || ch > GH_PICKER_FONT_LAST) {
+			cx += GH_PICKER_FONT_W * scale;
+			continue;
+		}
+		g = &gh_picker_font[(ch - GH_PICKER_FONT_FIRST) *
+		    GH_PICKER_FONT_H];
+		for (gy = 0; gy < GH_PICKER_FONT_H; gy++) {
+			unsigned char bits = g[gy];
+
+			for (gx = 0; gx < GH_PICKER_FONT_W; gx++) {
+				if (!(bits & (0x80u >> gx)))
+					continue;
+				for (sy = 0; sy < scale; sy++) {
+					for (sx = 0; sx < scale; sx++) {
+						int px_x = cx + gx * scale + sx;
+						int px_y = y + gy * scale + sy;
+
+						if (px_x >= 0 &&
+						    (u32)px_x < v->width &&
+						    px_y >= 0 &&
+						    (u32)px_y < v->height)
+							fb[(u64)px_y * stride +
+							    (u32)px_x] = px;
+					}
+				}
+			}
+		}
+		cx += GH_PICKER_FONT_W * scale;
+	}
+}
+
+static int err_wrapped(struct gh_video *v, int x, int y, const char *s,
+    int scale, int max_chars, u32 rgb)
+{
+	int line_y = y;
+
+	while (*s) {
+		int n = 0, last_space = -1;
+
+		while (s[n] && n < max_chars) {
+			if (s[n] == ' ')
+				last_space = n;
+			n++;
+		}
+		if (s[n] && last_space > 0)
+			n = last_space;
+		{
+			char line[128];
+			int k = n > (int)sizeof(line) - 1 ?
+			    (int)sizeof(line) - 1 : n;
+
+			gh_memcpy(line, s, (u64)k);
+			line[k] = 0;
+			err_text(v, x, line_y, line, scale, rgb);
+			line_y += GH_PICKER_FONT_H * scale + 8;
+		}
+		while (*s && n-- > 0)
+			s++;
+		while (*s == ' ')
+			s++;
+	}
+	return line_y;
+}
+
+static void dt_mode_error_screen(void)
+{
+	const char *msg = "System Table Mode is not DT mode!! Please reboot, "
+	    "go into UEFI settings and select DT mode.";
+	const char *hint = "UEFI setup: Device Manager -> Raspberry Pi "
+	    "Configuration -> ACPI / Device Tree -> System Table Mode -> "
+	    "Device Tree";
+	EFI_GUID g = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+	EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
+	struct gh_video v;
+	int scale, margin, max_chars, y;
+
+	gh_log("ERROR: ");
+	gh_log(msg);
+	nl();
+	gh_log("UEFI setup: Device Manager -> Raspberry Pi Configuration -> "
+	    "ACPI / Device Tree -> System Table Mode -> Device Tree\n");
+	gh_log("The boot log is saved to \\gatehouse\\boot.log on the ESP.\n");
+
+	if (!EFI_ERROR(BS->LocateProtocol(&g, 0, (void **)&gop)) && gop &&
+	    gop_video(&v) && v.base && v.depth == 32 &&
+	    v.width >= 320 && v.height >= 200) {
+		scale = v.height >= 900 ? 3 : (v.height >= 600 ? 2 : 1);
+		margin = (int)(v.width / 16u);
+		max_chars = ((int)v.width - 2 * margin) /
+		    (GH_PICKER_FONT_W * scale);
+		if (max_chars < 16)
+			max_chars = 16;
+		err_fill(&v, 0x240000);
+		y = (int)(v.height / 4u);
+		err_text(&v, margin, y, "HackintARM UEFI configuration error",
+		    scale, 0xffd166);
+		y += GH_PICKER_FONT_H * scale + 24;
+		y = err_wrapped(&v, margin, y, msg, scale, max_chars,
+		    0xffffff);
+		y += 16;
+		err_wrapped(&v, margin, y, hint, scale, max_chars,
+		    0xc8d0dc);
+		gop_flush_frame(gop);
+	}
+	if (ST->ConOut && ST->ConOut->OutputString) {
+		CHAR16 text[] = L"\r\nSystem Table Mode is not DT mode!! Please reboot, go into UEFI settings and select DT mode.\r\n";
+		ST->ConOut->OutputString(ST->ConOut, text);
+	}
+}
+#endif /* GH_MACHINE_BOARD */
+
+/* ------------------------------------------------------------------ */
 
 static u32 rd32le(const u8 *p)
 {
@@ -1012,6 +1211,7 @@ u64 gh_svc_win_size;
  * window).  Published in the service's /chosen so the co-located service can
  * map it via /dev/mem instead of scanning all of RAM for the magic. */
 static u64 gh_svc_mb_pa;
+static u64 g_svc_dtb_size;
 
 /* Where XNU's memory must stop so its allocator never reissues the service's
  * window.  0 means no service (XNU keeps everything up to the VRAM carveout). */
@@ -1164,6 +1364,7 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 
 	gh_svc_entry = base;
 	gh_svc_dtb = base + GH_SVC_DTB_OFF;
+	g_svc_dtb_size = dsize;
 	gh_svc_win_base = base;
 	gh_svc_win_size = GH_SVC_SIZE;
 	gh_svc_cores = 1;
@@ -1476,6 +1677,7 @@ static int load_and_jump(void)
 			break;
 		}
 	}
+	bootlog_flush(root);
 	if (cfg.boot_chime) {
 		gh_audio_play_startup(BS, root, &cfg, cfg.chime_max);
 	}
@@ -1744,6 +1946,7 @@ static int load_and_jump(void)
 		if (cfg.overcommit) {
 			gh_svc_cores = 0;
 		}
+		bootlog_flush(root);
 	}
 #ifdef GH_LANTERN_HOST_TRANSPORT
 	if (gh_lantern_mailbox_init(img + mb_off) != 0)
@@ -2286,6 +2489,12 @@ static int load_and_jump(void)
 		 */
 		if (have_video && gh_svc_dtb) {
 			u8 cells[20];
+			u8 fbreg[16], fbcell[4];
+			u64 fbsize = video.row_bytes * video.height;
+			const char *fmt =
+			    video.pixel_format ==
+			    PixelRedGreenBlueReserved8BitPerColor ?
+			    "x8b8g8r8" : "x8r8g8b8";
 
 			/* Device-tree properties are big-endian: the
 			 * framebuffer address as two cells, then width,
@@ -2298,6 +2507,37 @@ static int load_and_jump(void)
 			if (gh_fdt_setprop((u8 *)gh_svc_dtb, "chosen",
 			    "hackintarm,boot-fb", cells, sizeof(cells)) != 0)
 				gh_log("service: could not set boot-fb\n");
+
+			/* The simple-framebuffer child of /chosen is what
+			 * Linux's simpledrm binds to.  Gatehouse fills in
+			 * the GOP address and geometry before the service
+			 * boots; the placeholders in service.dtb have the
+			 * exact final widths. */
+			wr32be(fbreg + 0, (u32)(video.base >> 32));
+			wr32be(fbreg + 4, (u32)video.base);
+			wr32be(fbreg + 8, (u32)(fbsize >> 32));
+			wr32be(fbreg + 12, (u32)fbsize);
+			if (gh_fdt_setprop_path((u8 *)gh_svc_dtb,
+			    "chosen/framebuffer@0", "reg", fbreg,
+			    sizeof(fbreg)) != 0)
+				gh_log("service: could not set simplefb reg\n");
+			wr32be(fbcell, (u32)video.width);
+			if (gh_fdt_setprop_path((u8 *)gh_svc_dtb,
+			    "chosen/framebuffer@0", "width", fbcell, 4) != 0)
+				gh_log("service: could not set simplefb width\n");
+			wr32be(fbcell, (u32)video.height);
+			if (gh_fdt_setprop_path((u8 *)gh_svc_dtb,
+			    "chosen/framebuffer@0", "height", fbcell, 4) != 0)
+				gh_log("service: could not set simplefb height\n");
+			wr32be(fbcell, (u32)video.row_bytes);
+			if (gh_fdt_setprop_path((u8 *)gh_svc_dtb,
+			    "chosen/framebuffer@0", "stride", fbcell, 4) != 0)
+				gh_log("service: could not set simplefb stride\n");
+			if (gh_fdt_setprop_path((u8 *)gh_svc_dtb,
+			    "chosen/framebuffer@0", "format", fmt, 9) != 0)
+				gh_log("service: could not set simplefb format\n");
+			if (g_svc_dtb_size)
+				gh_flush_range(gh_svc_dtb, g_svc_dtb_size);
 		}
 
 		cn = build_cmdline(cmdline, sizeof(cmdline), &cfg);
@@ -2425,6 +2665,7 @@ static int load_and_jump(void)
 	}
 #endif
 
+	bootlog_flush(root);
 	puts_("\n== transferring control to XNU ==\n\n");
 
 	gh_jump_to_kernel(img + (m.entry - m.link_base), ba_phys,
@@ -2456,11 +2697,33 @@ unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 	}
 
 	gh_uart_init();
+	gh_log_capture_reset();
 	banner();
 	dump_config_tables();
 	gh_board_rpi_early(st);
+#if GH_MACHINE_BOARD
+	if (!gh_board_rpi_dtb_present()) {
+		EFI_FILE_PROTOCOL *root;
 
-	load_and_jump();
+		dt_mode_error_screen();
+		root = open_root();
+		if (root) {
+			bootlog_flush(root);
+			root->Close(root);
+		}
+		for (;;) {
+		}
+	}
+#endif
+
+	if (load_and_jump() != 0) {
+		EFI_FILE_PROTOCOL *root = open_root();
+
+		if (root) {
+			bootlog_flush(root);
+			root->Close(root);
+		}
+	}
 
 	/* If we ever get here the jump did not happen. */
 	puts_("\nGatehouse: returned / halted.\n");

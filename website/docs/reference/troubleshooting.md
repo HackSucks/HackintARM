@@ -147,6 +147,15 @@ make -C service
 The prepare stage didn't produce `build/bnr/ipsw/kernel.kc`. Fix prepare first;
 the build now fails instead of quietly making a broken ESP.
 
+### Pi 5 shows `System Table Mode is not DT mode!!`
+
+Enter UEFI setup (<kbd>Esc</kbd> on the EDK2 logo), open **Device Manager →
+Raspberry Pi Configuration → ACPI / Device Tree → System Table Mode**, select
+**Device Tree**, then save/reset. The firmware writes the setting back to
+`RPI_EFI.fd` on the USB; rebuilding/re-flashing resets it. Gatehouse also
+writes its diagnostic log to `\gatehouse\boot.log` on the FAT partition, so a
+serial console is not required.
+
 ### `build/esp.img missing`
 
 The **Build** stage hasn't completed for this tree, or the ESP was deleted.

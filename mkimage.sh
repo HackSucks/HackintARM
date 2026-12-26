@@ -12,6 +12,8 @@
 #              already-initialised Data volume (erase-install done) survives the
 #              rebuild; empty uses the installer template
 #   SIZE       container size in bytes (default 42949672960, 40 GiB)
+#   ESP_IMG    optional FAT32 ESP image; when set, the output GPT disk starts
+#              with this ESP partition (Raspberry Pi 5 single-USB layout)
 #   QUIET_OOBE 1 (default) injects tools/quiet-oobe to disable the crash/hang
 #              reporter and Spotlight indexing; 0 builds a stock image
 #   SYSTEMOS   decrypted Cryptex1,SystemOS image, overlaid on the System volume
@@ -35,6 +37,7 @@ ISC=${ISC:-/mnt/windows2/isc-container.img}
 OUT=${OUT:-/mnt/windows2/combined_build.img}
 DATA_SRC=${DATA_SRC:-}
 SIZE=${SIZE:-42949672960}
+ESP_IMG=${ESP_IMG:-}
 QUIET_OOBE=${QUIET_OOBE:-1}
 SYSTEMOS=${SYSTEMOS:-}
 APPOS=${APPOS:-}
@@ -50,6 +53,7 @@ PREBOOT_APP_TC=${PREBOOT_APP_TC:-}
 args=(-src "$SRC" -out "$OUT" -size "$SIZE" -isc "$ISC")
 [ "${DRY:-0}" = 1 ] && args+=(-dry)
 [ -n "$DATA_SRC" ] && args+=(-data-src "$DATA_SRC")
+[ -n "$ESP_IMG" ] && args+=(-esp "$ESP_IMG")
 
 # SystemOS is a union overlay on the System root; its dyld cache is
 # decmpfs-compressed, so skip it and install the decompressed -dyld directory

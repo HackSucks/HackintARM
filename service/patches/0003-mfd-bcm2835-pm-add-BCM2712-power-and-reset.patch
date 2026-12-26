@@ -1,0 +1,103 @@
+diff -ruN a/drivers/mfd/bcm2835-pm.c b/drivers/mfd/bcm2835-pm.c
+--- a/drivers/mfd/bcm2835-pm.c	2026-12-26 20:53:56.496588028 +0300
++++ b/drivers/mfd/bcm2835-pm.c	2026-12-26 20:53:56.517483077 +0300
+@@ -81,6 +81,7 @@
+ 	platform_set_drvdata(pdev, pm);
+ 
+ 	pm->dev = dev;
++	pm->soc = (enum bcm2835_soc)(uintptr_t)device_get_match_data(dev);
+ 
+ 	ret = bcm2835_pm_get_pdata(pdev, pm);
+ 	if (ret)
+@@ -97,7 +98,7 @@
+ 	 * bcm2835-pm binding as the key for whether we can reference
+ 	 * the full PM register range and support power domains.
+ 	 */
+-	if (pm->asb)
++	if (pm->asb || pm->soc == BCM2835_PM_SOC_BCM2712)
+ 		return devm_mfd_add_devices(dev, -1, bcm2835_power_devs,
+ 					    ARRAY_SIZE(bcm2835_power_devs),
+ 					    NULL, 0, NULL);
+@@ -106,9 +107,9 @@
+ 
+ static const struct of_device_id bcm2835_pm_of_match[] = {
+ 	{ .compatible = "brcm,bcm2835-pm-wdt", },
+-	{ .compatible = "brcm,bcm2835-pm", },
+-	{ .compatible = "brcm,bcm2711-pm", },
+-	{ .compatible = "brcm,bcm2712-pm", },
++	{ .compatible = "brcm,bcm2835-pm", .data = (void *)BCM2835_PM_SOC_BCM2835 },
++	{ .compatible = "brcm,bcm2711-pm", .data = (void *)BCM2835_PM_SOC_BCM2711 },
++	{ .compatible = "brcm,bcm2712-pm", .data = (void *)BCM2835_PM_SOC_BCM2712 },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, bcm2835_pm_of_match);
+diff -ruN a/drivers/pmdomain/bcm/bcm2835-power.c b/drivers/pmdomain/bcm/bcm2835-power.c
+--- a/drivers/pmdomain/bcm/bcm2835-power.c	2026-12-26 20:53:56.498014037 +0300
++++ b/drivers/pmdomain/bcm/bcm2835-power.c	2026-12-26 20:53:56.517557778 +0300
+@@ -80,6 +80,7 @@
+ #define PM_IMAGE			0x108
+ #define PM_GRAFX			0x10c
+ #define PM_PROC				0x110
++#define PM_GRAFX_2712			0x304
+ #define PM_ENAB				BIT(12)
+ #define PM_ISPRSTN			BIT(8)
+ #define PM_H264RSTN			BIT(7)
+@@ -377,6 +378,9 @@
+ 		return bcm2835_power_power_on(pd, PM_GRAFX);
+ 
+ 	case BCM2835_POWER_DOMAIN_GRAFX_V3D:
++		if (!power->asb)
++			return bcm2835_asb_power_on(pd, PM_GRAFX_2712,
++						    0, 0, PM_V3DRSTN);
+ 		return bcm2835_asb_power_on(pd, PM_GRAFX,
+ 					    ASB_V3D_M_CTRL, ASB_V3D_S_CTRL,
+ 					    PM_V3DRSTN);
+@@ -443,6 +447,9 @@
+ 		return bcm2835_power_power_off(pd, PM_GRAFX);
+ 
+ 	case BCM2835_POWER_DOMAIN_GRAFX_V3D:
++		if (!power->asb)
++			return bcm2835_asb_power_off(pd, PM_GRAFX_2712,
++						     0, 0, PM_V3DRSTN);
+ 		return bcm2835_asb_power_off(pd, PM_GRAFX,
+ 					     ASB_V3D_M_CTRL, ASB_V3D_S_CTRL,
+ 					     PM_V3DRSTN);
+@@ -631,10 +638,12 @@
+ 	power->asb = pm->asb;
+ 	power->rpivid_asb = pm->rpivid_asb;
+ 
+-	id = readl(power->asb + ASB_AXI_BRDG_ID);
+-	if (id != BCM2835_BRDG_ID /* "BRDG" */) {
+-		dev_err(dev, "ASB register ID returned 0x%08x\n", id);
+-		return -ENODEV;
++	if (power->asb) {
++		id = readl(power->asb + ASB_AXI_BRDG_ID);
++		if (id != BCM2835_BRDG_ID /* "BRDG" */) {
++			dev_err(dev, "ASB register ID returned 0x%08x\n", id);
++			return -ENODEV;
++		}
+ 	}
+ 
+ 	if (power->rpivid_asb) {
+diff -ruN a/include/linux/mfd/bcm2835-pm.h b/include/linux/mfd/bcm2835-pm.h
+--- a/include/linux/mfd/bcm2835-pm.h	2026-12-26 20:53:56.497293448 +0300
++++ b/include/linux/mfd/bcm2835-pm.h	2026-12-26 20:53:56.517418114 +0300
+@@ -5,11 +5,18 @@
+ 
+ #include <linux/regmap.h>
+ 
++enum bcm2835_soc {
++	BCM2835_PM_SOC_BCM2835,
++	BCM2835_PM_SOC_BCM2711,
++	BCM2835_PM_SOC_BCM2712,
++};
++
+ struct bcm2835_pm {
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	void __iomem *asb;
+ 	void __iomem *rpivid_asb;
++	enum bcm2835_soc soc;
+ };
+ 
+ #endif /* BCM2835_MFD_PM_H */
