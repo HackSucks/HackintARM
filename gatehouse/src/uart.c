@@ -82,7 +82,12 @@ void gh_uart_init(void)
 
 static void uart_tx(char c)
 {
-	while (mmio_r32(PL011_BASE + UART_FR) & FR_TXFF) { }
+	u32 spins = 100000;
+
+	while (mmio_r32(PL011_BASE + UART_FR) & FR_TXFF) {
+		if (!--spins)
+			return;		/* drop the byte, never hang */
+	}
 	mmio_w32(PL011_BASE + UART_DR, (u32)(unsigned char)c);
 }
 

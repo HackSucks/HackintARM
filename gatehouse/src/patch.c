@@ -1503,6 +1503,8 @@ static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
 	    0xfffffe000a88c3a8ull, 0x52800068u, 0x4d43u);
 	applied += patch_probe_va(img, span, m, "kpage_sme_rdsvl",
 	    0xfffffe000a88c3b4ull, 0x12003d08u, 0x4d44u);
+	applied += patch_probe_va(img, span, m, "panic",
+	    0xfffffe000a87d194ull, 0xd503237fu, 0x4dc8u);
 
 	return applied;
 }

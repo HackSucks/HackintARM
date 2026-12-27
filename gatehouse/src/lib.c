@@ -572,6 +572,8 @@ static u64 gh_probe_bl(u64 pc, u32 insn, u64 *regs)
 	return pc + (u64)off;
 }
 
+static u64 gh_fault_ipa_ex(u64 esr, u64 far, u64 hpfar, u64 *par_out);
+
 static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 {
 	static u32 hits[256];
@@ -826,6 +828,32 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	case 68:			/* 0xa88c3b4: and w8, w8, #0xffff */
 		regs[8] = (u32)regs[8] & 0xffffu;
 		break;
+	case 200: {	/* _panic: print the fault behind the template, once */
+		static u32 done;
+		static const u32 off[4] = { 0x108, 0xf8, 0x118, 0x120 };
+		static const char *const tag[4] = { "pc=", "lr=", "far=", "esr=" };
+		u64 pa;
+
+		if (done++)
+			break;
+		gh_uart_puts("PANIC from=");
+		gh_uart_puthex(regs[30]);
+		gh_uart_putc('\n');
+		if (regs[30] != 0xfffffe000a88c6f4ull)
+			break;
+		pa = gh_fault_ipa_ex(0x0c, regs[19], 0, 0);
+		for (u32 i = 0; pa != ~0ull && i < 60 && ((char *)pa)[i]; i++)
+			gh_uart_putc(((char *)pa)[i]);
+		gh_uart_putc('\n');
+		for (u32 i = 0; i < 4; i++) {
+			pa = gh_fault_ipa_ex(0x0c, regs[20] + off[i], 0, 0);
+			gh_uart_puts(tag[i]);
+			if (pa != ~0ull)
+				gh_uart_puthex(*(u64 *)pa);
+			gh_uart_putc('\n');
+		}
+		break;
+	}
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
 			u64 signum = regs[1];

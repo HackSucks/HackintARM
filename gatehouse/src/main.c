@@ -2757,6 +2757,8 @@ static int load_and_jump(void)
 			    win_base, dram_top - win_base,
 			    dram_top - gh_memory_base(), top_of_boot, dt_va,
 			    (u32)dtsize, cmdline, &video);
+			/* XNU starts with caches off: push everything we loaded out to RAM */
+			gh_flush_range(win_base, top_of_boot - win_base);
 		}
 		gh_uart_puts("boot_args size  : ");
 		gh_uart_putdec((u64)sz);
