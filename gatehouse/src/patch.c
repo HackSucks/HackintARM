@@ -1637,6 +1637,177 @@ static u32 gh_mk_b(u64 pc, u64 target)
 	return 0x14000000u | ((u32)d & 0x03ffffffu);
 }
 
+/* Encode "bl <target>". */
+static u32 gh_mk_bl(u64 pc, u64 target)
+{
+	i64 d = ((i64)target - (i64)pc) >> 2;
+
+	return 0x94000000u | ((u32)d & 0x03ffffffu);
+}
+
+/* Decode "str x0, [xRn, #imm]" (64-bit unsigned immediate) to imm. */
+static int gh_str_x0_imm(u32 insn, u32 rn, u32 *off)
+{
+	if ((insn & 0xffc00000u) != 0xf9000000u ||
+	    (insn & 0x1fu) != 0 || ((insn >> 5) & 0x1fu) != rn)
+		return 0;
+	*off = ((insn >> 10) & 0xfffu) * 8u;
+	return 1;
+}
+
+/* Encode "ldr xRt, [xRn, #off]" (64-bit unsigned immediate). */
+static u32 gh_mk_ldr_x(u32 rt, u32 rn, u32 off)
+{
+	return 0xf9400000u | ((off / 8u) << 10) | (rn << 5) | rt;
+}
+
+/* Encode "ldr wRt, [xRn, #off]" (32-bit unsigned immediate). */
+static u32 gh_mk_ldr_w(u32 rt, u32 rn, u32 off)
+{
+	return 0xb9400000u | ((off / 4u) << 10) | (rn << 5) | rt;
+}
+
+/* Encode "str wRt, [xRn, #off]" (32-bit unsigned immediate). */
+static u32 gh_mk_str_w(u32 rt, u32 rn, u32 off)
+{
+	return 0xb9000000u | ((off / 4u) << 10) | (rn << 5) | rt;
+}
+
+/* Decode a BL's target VA. */
+static u64 gh_bl_target(u64 pc, u32 insn)
+{
+	i64 d = (i64)(insn & 0x03ffffffu);
+
+	if (d & (1ll << 25))
+		d -= 1ll << 26;
+	return (u64)((i64)pc + (d << 2));
+}
+
+/*
+ * True when the GICv2 has the Security Extensions enabled.  Gatehouse runs
+ * Non-secure at EL2 under TF-A on the Pi, so all SGIs/PPIs (including the
+ * arch-timer PPI 27) are Group 1 and are delivered as IRQ, never FIQ; a
+ * Non-secure guest cannot write GICD_IGROUPR to move them to Group 0.
+ * QEMU's GICv2 without secure=on reports SecurityExtn=0 and keeps the
+ * original Group 0/FIQ path.
+ */
+static int gicv2_ns(void)
+{
+	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
+
+	return (d[1] & (1u << 10)) != 0;	/* GICD_TYPER.SecurityExtn */
+}
+
+/*
+ * On a Non-secure GICv2, XNU's timer interrupt arrives at sleh_irq() as a
+ * normal Group 1 IRQ, not at sleh_fiq().  The early PPI 27 enabled by
+ * pe_init_fiq can fire before IOPlatformExpert has published the interrupt
+ * handler sleh_irq calls at entry+0x20, and later AppleARMGICv2 just acks
+ * and EOIs the unhandled PPI 27.  In both cases rtclock_intr() never runs.
+ *
+ * Redirect sleh_irq after its common IRQ prologue to a small trampoline in
+ * the dead GICR-walk block that pe_fiq leaves unused.  It reads GICC_HPPIR
+ * (without acking anything); if PPI 27 is pending it acks GICC_IAR, calls
+ * rtclock_intr(), writes GICC_EOIR and rejoins sleh_irq after the external
+ * handler call.  Any other interrupt replays the displaced ADRP and takes
+ * the normal external-handler path unchanged.
+ */
+static int patch_irq_timer_gicv2(u8 *img, u64 span, u64 delta, u64 fn,
+    u64 fiq, u64 gp_page, u32 gicc_off)
+{
+	u64 calls[16];
+	u32 n, i;
+	u64 entry = (u64)-1;
+	u64 prologue_off, rt_va, rt_off, tp;
+	u64 global_page;
+	u32 normal = 12; /* instruction index of normal-path trampoline */
+
+	if (fiq < 4 || (rd32(img + fiq - 4) & 0xfc000000u) != 0x94000000u)
+		return 0;
+	prologue_off = gh_bl_target(delta + fiq - 4, rd32(img + fiq - 4)) -
+	    delta;
+	if (prologue_off >= span)
+		return 0;
+
+	n = find_bl_callers(img, span, delta, delta + prologue_off, calls,
+	    (u32)(sizeof(calls) / sizeof(calls[0])));
+	for (i = 0; i < n; i++) {
+		u64 e;
+
+		if (calls[i] == fiq - 4)
+			continue;		/* sleh_fiq itself */
+		e = find_function_entry(img, calls[i]);
+		if (e == (u64)-1 || calls[i] != e + 0x14)
+			continue;
+		if (rd32(img + e + 0x00) != ARM64_PACIBSP ||
+		    rd32(img + e + 0x10) != 0x52800061u ||	/* mov w1,#3 */
+		    rd32(img + e + 0x40) != 0xd73f0910u ||	/* blraa x8,x16 */
+		    rd32(img + e + 0x44) != 0xd538d093u)	/* mrs x19,tpidr */
+			continue;
+		entry = e;
+		break;
+	}
+	if (entry == (u64)-1 || entry + 0x1c >= span)
+		return 0;
+
+	/*
+	 * sleh_irq reaches the registered IOPlatformExpert interrupt handler
+	 * at entry+0x20 (adrp/ldr x0 global, ldr x16,[x0], ...).  A Non-secure
+	 * GICv2 delivers the early timer PPI 27 as Group 1 IRQ, often before
+	 * IOPlatformExpert has published that global, so the IRQ must be
+	 * recovered *before* the global load.  The adrp at entry+0x18 is
+	 * displaced; the normal path replays it and rejoins at entry+0x1c.
+	 */
+	if ((rd32(img + entry + 0x18) & 0x9f000000u) != 0x90000000u ||
+	    (rd32(img + entry + 0x1c) & 0xffc00000u) != 0xf9400000u)
+		return 0;
+	global_page = gh_adrp_target(delta + entry + 0x18,
+	    rd32(img + entry + 0x18));
+
+	/* sleh_fiq's call to rtclock_intr() is at fiq+0x14. */
+	if ((rd32(img + fiq + 0x14) & 0xfc000000u) != 0x94000000u)
+		return 0;
+	rt_va = gh_bl_target(delta + fiq + 0x14, rd32(img + fiq + 0x14));
+	rt_off = rt_va - delta;
+	if (rt_off >= span || rd32(img + rt_off) != ARM64_PACIBSP)
+		return 0;
+
+	tp = fn + 0x110;
+	if (tp + 16u * 4u > fn + 0x1f8)
+		return 0;
+
+	/*
+	 * tramp:
+	 *   read GICC_HPPIR; if it is PPI 27, ack IAR, call rtclock_intr(),
+	 *   EOI and rejoin sleh_irq after the external-handler call.
+	 *   Otherwise replay the displaced ADRP and take the normal path.
+	 */
+	wr32(img + tp + 0 * 4, gh_mk_adrp(delta + tp + 0 * 4, gp_page, 19));
+	wr32(img + tp + 1 * 4, gh_mk_ldr_x(19, 19, gicc_off));
+	wr32(img + tp + 2 * 4, gh_mk_ldr_w(9, 19, 0x18));	/* HPPIR */
+	wr32(img + tp + 3 * 4, 0x71006d3fu);	/* cmp w9, #27 */
+	wr32(img + tp + 4 * 4, 0x54000001u |
+	    ((normal - 4u) << 5));		/* b.ne normal */
+	wr32(img + tp + 5 * 4, gh_mk_ldr_w(20, 19, 0x0c));	/* IAR */
+	wr32(img + tp + 6 * 4, 0x71006e9fu);	/* cmp w20, #27 */
+	wr32(img + tp + 7 * 4, 0x54000001u |
+	    ((normal - 7u) << 5));		/* b.ne normal */
+	wr32(img + tp + 8 * 4, 0x52800020u);	/* mov w0, #1 */
+	wr32(img + tp + 9 * 4, gh_mk_bl(delta + tp + 9 * 4, rt_va));
+	wr32(img + tp + 10 * 4, gh_mk_str_w(20, 19, 0x10));	/* EOIR */
+	wr32(img + tp + 11 * 4, gh_mk_b(delta + tp + 11 * 4,
+	    delta + entry + 0x44));
+	/* normal path: replay displaced ADRP x8, global_page; b entry+0x1c */
+	wr32(img + tp + normal * 4, gh_mk_adrp(delta + tp + normal * 4,
+	    global_page, 8));
+	wr32(img + tp + (normal + 1) * 4, gh_mk_b(delta + tp +
+	    (normal + 1) * 4, delta + entry + 0x1c));
+
+	/* Redirect sleh_irq after the common IRQ prologue into the trampoline. */
+	wr32(img + entry + 0x18, gh_mk_b(delta + entry + 0x18, delta + tp));
+	return 1;
+}
+
 /*
  * XNU's early FIQ vector (the "pe_fiq" FIQ handler) acks and deactivates its
  * Group 0 interrupt through ICC_IAR0_EL1 / ICC_EOIR0_EL1.  Those system
@@ -1658,6 +1829,7 @@ static u32 gh_mk_b(u64 pc, u64 target)
 static int patch_fiq_gicv2(u8 *img, u64 span, u64 delta, u64 fn)
 {
 	u64 o, fiq = (u64)-1, fbase, gp_page, tp1, tp2;
+	u32 gicc_off;
 
 	for (o = 0; o + 0x28 <= span; o += 4) {
 		if (rd32(img + o) == 0xd538c814u &&		/* mrs x20,icc_iar0_el1 */
@@ -1673,11 +1845,13 @@ static int patch_fiq_gicv2(u8 *img, u64 span, u64 delta, u64 fn)
 		return 0;
 
 	/*
-	 * The mapped GICC base is at [x22,#1792]; x22 was loaded from the
-	 * ADRP at fn+0x28 and the store is at fn+0xcc.
+	 * The mapped GICC base is stored into x22 by the STR at fn+0xcc;
+	 * x22's page was loaded by the ADRP at fn+0x28.  The global's offset
+	 * within that page moved between kernel builds (1792 in 27.0, 160 in
+	 * 27.3), so read it out of the instruction rather than hard-coding it.
 	 */
 	if ((rd32(img + fn + 0x28) & 0x9f000000u) != 0x90000000u ||
-	    rd32(img + fn + 0xcc) != 0xf90382c0u)
+	    !gh_str_x0_imm(rd32(img + fn + 0xcc), 22, &gicc_off))
 		return 0;
 	gp_page = gh_adrp_target(delta + fn + 0x28, rd32(img + fn + 0x28));
 
@@ -1690,20 +1864,29 @@ static int patch_fiq_gicv2(u8 *img, u64 span, u64 delta, u64 fn)
 
 	/* tramp 1: IAR -> x20, restore x19 = tpidr, back to the handler. */
 	wr32(img + fn + 0xe0 + 0x00, gh_mk_adrp(tp1, gp_page, 8));
-	wr32(img + fn + 0xe0 + 0x04, 0xf9438108u);	/* ldr x8,[x8,#0x700] */
+	wr32(img + fn + 0xe0 + 0x04, gh_mk_ldr_x(8, 8, gicc_off));
 	wr32(img + fn + 0xe0 + 0x08, 0xb9400d14u);	/* ldr w20,[x8,#0xc] GICC_IAR */
 	wr32(img + fn + 0xe0 + 0x0c, 0xd538d093u);	/* mrs x19, tpidr_el1 */
 	wr32(img + fn + 0xe0 + 0x10, gh_mk_b(tp1 + 0x10, fbase + 0x08));
 
 	/* tramp 2: EOI x20, back to the handler's isb. */
 	wr32(img + fn + 0xf4 + 0x00, gh_mk_adrp(tp2, gp_page, 8));
-	wr32(img + fn + 0xf4 + 0x04, 0xf9438108u);	/* ldr x8,[x8,#0x700] */
+	wr32(img + fn + 0xf4 + 0x04, gh_mk_ldr_x(8, 8, gicc_off));
 	wr32(img + fn + 0xf4 + 0x08, 0xb9001114u);	/* str w20,[x8,#0x10] GICC_EOIR */
 	wr32(img + fn + 0xf4 + 0x0c, gh_mk_b(tp2 + 0x0c, fbase + 0x24));
 
 	/* Redirect the two sysreg accesses into the trampolines. */
 	wr32(img + fiq + 0x00, gh_mk_b(fbase, tp1));
 	wr32(img + fiq + 0x20, gh_mk_b(fbase + 0x20, tp2));
+
+	/* Non-secure GICv2 delivers the timer as Group 1 IRQ, not FIQ. */
+	if (gicv2_ns()) {
+		if (patch_irq_timer_gicv2(img, span, delta, fn, fiq,
+		    gp_page, gicc_off))
+			gh_log("gicv2: NS timer routed through IRQ path\n");
+		else
+			gh_log("gicv2: NS timer IRQ patch shape unexpected\n");
+	}
 
 	return 1;
 }
@@ -1713,12 +1896,14 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
 	/*
 	 * Instructions are verified with llvm-mc.  At the stub entry x21 and
 	 * x22 still hold the two global-page addresses the function computed
-	 * in its prologue; [x21,#1784] is the mapped GICD base and
-	 * [x22,#1792] the mapped second region (GICC on a v2 ADT).
+	 * in its prologue; [x21,#GICD_off] is the mapped GICD base and
+	 * [x22,#GICC_off] the mapped second region (GICC on a v2 ADT).  The
+	 * offsets differ between kernel builds, so they are decoded from the
+	 * function's stores below and patched into the stub.
 	 */
 	static const u32 stub[] = {
-		0xf94382c8u,	/* ldr  x8, [x22, #1792]  GICC base */
-		0x52800169u,	/* mov  w9, #0xb          EnGrp0|EnGrp1|FIQEn */
+		0xf94382c8u,	/* ldr  x8, [x22, #GICC_off]  (patched) */
+		0x52800169u,	/* mov  w9, #0xb          EnGrp0|EnGrp1|FIQEn (NS: EnGrp1) */
 		0xb9000109u,	/* str  w9, [x8]          GICC_CTLR */
 		0x52801fe9u,	/* mov  w9, #0xff */
 		0xb9000509u,	/* str  w9, [x8, #4]      GICC_PMR */
@@ -1726,7 +1911,7 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
 		0xf9437ea8u,	/* ldr  x8, [x21, #1784]  GICD base */
 		0x529fffe9u,	/* movz w9, #0xffff */
 		0x72b03fe9u,	/* movk w9, #0x81ff, lsl #16   w9 = 0x81ffffff */
-		0xb9008109u,	/* str  w9, [x8, #0x80]   IGROUPR0: PPIs 25-30 Group 0 (FIQ) */
+		0xb9008109u,	/* str  w9, [x8, #0x80]   IGROUPR0: PPIs 25-30 Group 0 (ignored NS) */
 		0x52a10009u,	/* mov  w9, #0x8000000    PPI 27 */
 		0xb9010109u,	/* str  w9, [x8, #0x100]  ISENABLER0: enable PPI 27 */
 		0xb940010au,	/* ldr  w10, [x8]         GICD_CTLR */
@@ -1737,7 +1922,7 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
 	u64 delta = kc_link_delta(m);
 	u64 str, ref, fn, from, to;
 	i64 disp;
-	u32 i;
+	u32 i, gicd_off, gicc_off;
 
 	if (delta == (u64)-1)
 		return 0;
@@ -1763,6 +1948,15 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
 		return 0;
 	}
 
+	/*
+	 * The two mapGICMemory results are stored into the globals at
+	 * fn+0xac (x21 -> GICD base) and fn+0xcc (x22 -> GICC base).  Decode
+	 * their offsets so the stub works across kernel builds.
+	 */
+	if (!gh_str_x0_imm(rd32(img + fn + 0xac), 21, &gicd_off) ||
+	    !gh_str_x0_imm(rd32(img + fn + 0xcc), 22, &gicc_off))
+		return 0;
+
 	/* Skip the GICR walk/wake/SGI block and land on the stub. */
 	from = fn + 0xd8;
 	to = fn + 0x1f8;
@@ -1771,6 +1965,9 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
 
 	for (i = 0; i < (u32)(sizeof(stub) / sizeof(stub[0])); i++)
 		wr32(img + to + 4 * i, stub[i]);
+	/* Patch the GICC/GICD global-offset loads for this kernel build. */
+	wr32(img + to + 0 * 4, gh_mk_ldr_x(8, 22, gicc_off));
+	wr32(img + to + 6 * 4, gh_mk_ldr_x(8, 21, gicd_off));
 
 	/* Also teach the early FIQ vector to use the memory-mapped GICC. */
 	patch_fiq_gicv2(img, span, delta, fn);
@@ -1803,13 +2000,13 @@ static int patch_pe_fiq_gicv2(u8 *img, u64 span, const gh_macho *m)
  *   GICC_CTLR = 15  EnableGrp0 | EnableGrp1 | AckCtl | FIQEn
  *
  * The driver was written for a single-group GICv2 (bits 0/1 are just the
- * enable bit when security extensions are absent).  On a controller that
- * models the two groups (QEMU's GICv2 always does, and GIC-400 with security
- * extensions always does), the kernel already uses Group 0 for the timer
- * PPIs that pe_fiq takes as FIQ and Group 1 for the rest.  Enabling both
- * groups, AckCtl (needed by Secure EL2 to acknowledge Group 1) and FIQEn
- * preserves that split; writing the original 1 would disable Group 1 and
- * FIQ delivery, which is the "horrible side effect" this avoids.
+ * enable bit when security extensions are absent).  On GIC-400 with security
+ * extensions Gatehouse and XNU run Non-secure, so GICC_CTLR bit 0 aliases
+ * EnableGrp1 and the other bits are ignored: the timer PPI 27 is Group 1 and
+ * arrives as an IRQ, recovered by patch_irq_timer_gicv2().  Without security
+ * extensions (QEMU's default) both groups and FIQEn are enabled and the
+ * original Group 0/FIQ timer path is kept.  Writing the original 1 would
+ * disable Group 1, which is the "horrible side effect" this avoids.
  *
  * Only GICv2 builds patch this; on GICv3 the v2 class is never bound.
  */

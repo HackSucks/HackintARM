@@ -901,6 +901,45 @@ static void dt_mode_error_screen(void)
 }
 #endif /* GH_MACHINE_BOARD */
 
+/* Draw a bring-up marker at the top of the HDMI framebuffer.  This works
+ * before logging/file I/O is available, so a hang during early init is
+ * still visible on a board with no serial header. */
+static void boot_screen_marker(const char *s)
+{
+#if GH_MACHINE_BOARD
+	struct gh_video v;
+	u64 x, y;
+
+	if (!gop_video(&v) || v.width < 640)
+		return;
+	for (y = 0; y < 32; y++)
+		for (x = 0; x < v.width; x++)
+			((volatile u32 *)v.base)[y * (v.row_bytes / 4u) + x] = 0;
+	err_text(&v, 8, 4, s, 1, 0xffffff);
+	gh_flush_range((u64)v.base, v.row_bytes * 32u);
+#else
+	(void)s;
+#endif
+}
+
+/* Screen-only marker for sub-steps inside a stage: log it and draw it,
+ * without touching the USB. */
+void gh_boot_marker(const char *s)
+{
+	gh_log(s);
+	gh_log("\n");
+	boot_screen_marker(s);
+}
+
+/* Bring-up marker: log it, save boot.log, and show it on HDMI so a board
+ * with no serial header still shows the last stage it reached. */
+void gh_boot_stage(EFI_FILE_PROTOCOL *root, const char *s)
+{
+	gh_log("stage ");
+	gh_boot_marker(s);
+	bootlog_flush(root);
+}
+
 /* ------------------------------------------------------------------ */
 
 static u32 rd32le(const u8 *p)
@@ -1206,6 +1245,8 @@ u64 gh_svc_entry;
 u64 gh_svc_dtb;
 u64 gh_svc_win_base;
 u64 gh_svc_win_size;
+u64 gh_svc_dma_base;
+u64 gh_svc_dma_size;
 
 /* Physical address of Lantern's host mailbox (in XNU's reserved boot-data
  * window).  Published in the service's /chosen so the co-located service can
@@ -1216,6 +1257,59 @@ static u64 g_svc_dtb_size;
 /* Where XNU's memory must stop so its allocator never reissues the service's
  * window.  0 means no service (XNU keeps everything up to the VRAM carveout). */
 static u64 gh_svc_ram_top;
+
+/*
+ * Reserve a small DMA-capable window below 4 GiB and below XNU's memory
+ * window.  The service's /memory node only covers its own window at the top
+ * of DRAM, which on a large board is above 4 GiB.  BCM2712's firmware mailbox
+ * passes a 32-bit property-buffer address, and platform devices default to a
+ * 32-bit coherent mask, so without some low RAM the service cannot allocate
+ * mailbox buffers (rpi_firmware_property_list() fails with -ENOMEM).  The
+ * pages are handed to the service as a second /memory bank and mapped Normal
+ * in its stage-2 table; they are below XNU's dram-base so XNU never sees them.
+ */
+static int service_alloc_dma(u64 *out_base, u64 *out_size)
+{
+	static const u64 sizes[] = {
+		0x04000000ull,	/* 64 MiB */
+		0x02000000ull,	/* 32 MiB */
+		0x01000000ull,	/* 16 MiB */
+		0x00800000ull,	/* 8 MiB */
+		0x00400000ull,	/* 4 MiB */
+		0x00200000ull,	/* 2 MiB */
+		0x00100000ull,	/* 1 MiB */
+	};
+	u64 limit = gh_memory_base();
+	u32 i;
+
+	if (limit > 0x100000000ull)
+		limit = 0x100000000ull;
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		u64 sz = sizes[i];
+		EFI_PHYSICAL_ADDRESS pa;
+		EFI_STATUS s;
+
+		if (limit <= sz)
+			continue;
+		/* AllocateMaxAddress: either UEFI interpretation of the input
+		 * limit leaves the whole range strictly below `limit`. */
+		pa = limit - sz;
+		s = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData,
+		    sz / GH_EFI_PAGE, &pa);
+		if (EFI_ERROR(s))
+			continue;
+		if (!pa || pa + sz <= pa || pa + sz > limit) {
+			BS->FreePages(pa, sz / GH_EFI_PAGE);
+			continue;
+		}
+		gh_memset((void *)pa, 0, sz);
+		gh_flush_range(pa, sz);
+		*out_base = pa;
+		*out_size = sz;
+		return 0;
+	}
+	return -1;
+}
 
 /*
  * Place the co-located service guest (docs/two-guest.md).  Its Linux Image,
@@ -1238,8 +1332,9 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	u64 top, base, cand;
 	int found = 0;
 	u8 *dt;
-	u8 dtreg[16];
+	u8 dtreg[32];
 	u64 istart, iend;
+	u64 dma_base = 0, dma_size = 0;
 
 	if (!gh_memory_base() || gh_memory_top() <= gh_memory_base()) {
 		gh_log("service: no RAM window to place it in\n");
@@ -1318,18 +1413,34 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	}
 	make_range_executable(base, GH_SVC_SIZE);
 
+	if (service_alloc_dma(&dma_base, &dma_size) != 0) {
+		gh_log("service: no low DMA window available\n");
+		dma_base = 0;
+		dma_size = 0;
+	} else {
+		gh_loghex("service dma     : ", dma_base);
+		gh_loghex("service dma size: ", dma_size);
+	}
+	gh_svc_dma_base = dma_base;
+	gh_svc_dma_size = dma_size;
+
 	gh_memcpy((void *)base, kfile, ksize);
 	gh_memcpy((void *)(base + GH_SVC_INITRD_OFF), ifile, isize);
 	gh_memcpy((void *)(base + GH_SVC_DTB_OFF), dfile, dsize);
 
-	/* FDT properties are big-endian; `reg` is two 64-bit cells (base, size)
-	 * and the initrd properties one each, so each is two BE words. */
+	/* FDT properties are big-endian; `reg` is two 64-bit cells per memory
+	 * bank (the service window plus the optional low DMA bank) and the
+	 * initrd properties one each, so each is two BE words. */
 	dt = (u8 *)(base + GH_SVC_DTB_OFF);
 	wr32be(dtreg + 0, (u32)(base >> 32));
 	wr32be(dtreg + 4, (u32)base);
 	wr32be(dtreg + 8, (u32)(GH_SVC_SIZE >> 32));
 	wr32be(dtreg + 12, (u32)GH_SVC_SIZE);
-	if (gh_fdt_setprop(dt, "memory", "reg", dtreg, sizeof(dtreg)) != 0)
+	wr32be(dtreg + 16, (u32)(dma_base >> 32));
+	wr32be(dtreg + 20, (u32)dma_base);
+	wr32be(dtreg + 24, (u32)(dma_size >> 32));
+	wr32be(dtreg + 28, (u32)dma_size);
+	if (gh_fdt_setprop(dt, "memory", "reg", dtreg, 32) != 0)
 		gh_log("service: could not set /memory/reg\n");
 	istart = base + GH_SVC_INITRD_OFF;
 	iend = istart + isize;
@@ -1393,6 +1504,8 @@ static int load_service(EFI_FILE_PROTOCOL *root, u64 floor)
 	gh_flush_range((u64)&gh_svc_dtb, sizeof(gh_svc_dtb));
 	gh_flush_range((u64)&gh_svc_win_base, sizeof(gh_svc_win_base));
 	gh_flush_range((u64)&gh_svc_win_size, sizeof(gh_svc_win_size));
+	gh_flush_range((u64)&gh_svc_dma_base, sizeof(gh_svc_dma_base));
+	gh_flush_range((u64)&gh_svc_dma_size, sizeof(gh_svc_dma_size));
 	gh_flush_range((u64)&gh_svc_cores, sizeof(gh_svc_cores));
 
 	BS->FreePool(kfile);
@@ -1571,7 +1684,7 @@ static int load_and_jump(void)
 	void *dtfile = 0;
 #endif
 	u64 ksize = 0, dtsize = 0;
-	gh_macho m;
+	static gh_macho m;
 	u64 span, alloc_sz, npages;
 	u64 dt_off, ba_off, boot_off, panic_off, top_off, xa_off = 0;
 	EFI_PHYSICAL_ADDRESS img = 0;
@@ -1587,16 +1700,16 @@ static int load_and_jump(void)
 #endif
 	int init_arg = 0;
 	u32 intx_lines = 0;
-	struct gh_config cfg;
+	static struct gh_config cfg;
 	struct gh_kext_input kx[GH_MAX_INJECT_KEXTS];
 	int nk = 0;
 	u64 auxkc_size = 0;
 	u64 auxkc_pa = 0;
 	struct gh_video video;
 	int have_video;
-	gh_cpu_topology cpu_topo;
+	static gh_cpu_topology cpu_topo;
 	u32 resolved_cpus = 0;
-	char picker_bootargs[GH_CONFIG_BOOTARGS_MAX];
+	static char picker_bootargs[GH_CONFIG_BOOTARGS_MAX];
 	int have_picker_bootargs = 0;
 
 	root = open_root();
@@ -1610,6 +1723,7 @@ static int load_and_jump(void)
 	 * GIC redistributor region follow from.  \gatehouse\config.txt sits next
 	 * to the kernel on the ESP; an absent file keeps every default.
 	 */
+	gh_boot_stage(root, "1: reading config");
 	gh_config_defaults(&cfg);
 	{
 		u64 csize = 0;
@@ -1624,6 +1738,7 @@ static int load_and_jump(void)
 		gh_config_describe(&cfg);
 	}
 
+	gh_boot_stage(root, "2: starting boot picker");
 	/* The picker draws on the firmware GOP before XNU claims it. */
 	gh_memset(&video, 0, sizeof(video));
 	have_video = gop_video(&video);
@@ -1677,13 +1792,14 @@ static int load_and_jump(void)
 			break;
 		}
 	}
-	bootlog_flush(root);
+	gh_boot_stage(root, "3: startup chime");
 	if (cfg.boot_chime) {
 		gh_audio_play_startup(BS, root, &cfg, cfg.chime_max);
 	}
 	gh_overcommit = cfg.overcommit;
 	gh_shadow_request = cfg.shadow;
 
+	gh_boot_stage(root, "4: loading kernel");
 	kfile = read_file(root, L"\\gatehouse\\kernel", &ksize);
 	if (!kfile) {
 		gh_log("kernel read failed\n");
@@ -1691,6 +1807,7 @@ static int load_and_jump(void)
 	}
 	gh_loghex("kernel file size: ", ksize);
 
+	gh_boot_stage(root, "5: preparing kernel and service");
 	if (gh_macho_parse(&m, (const u8 *)kfile, ksize) != 0) {
 		gh_log("macho parse failed\n");
 		return -1;
@@ -2448,7 +2565,7 @@ static int load_and_jump(void)
 			}
 		}
 
-		char cmdline[GH_CMDLINE_MAX];
+		static char cmdline[GH_CMDLINE_MAX];
 		const char *suffix = "";
 		u64 cn;
 		int sz;
@@ -2653,6 +2770,25 @@ static int load_and_jump(void)
 
 	/* The virtual PCIe root complex must exist before gh_stage2_init(),
 	 * which leaves its ECAM out of the identity map. */
+	/* Last chance to write the stick: gh_pci_init() resets the xHCI that
+	 * UEFI is using, so no file I/O may follow it.  Then block firmware
+	 * timer callbacks (TPL_NOTIFY, never restored) from touching it. */
+	gh_boot_stage(root, "7: resetting USB, then jumping to XNU");
+#if GH_MACHINE_BOARD
+	if (have_video && video.depth == 32 && video.base &&
+	    video.width >= 640 && video.height >= 400) {
+		gh_diag_set_video(video.base, video.row_bytes,
+		    video.width, video.height);
+		gh_diag_redraw();
+		{
+			u64 fh = video.height < 384 ? video.height : 384;
+
+			gh_flush_range(video.base, video.row_bytes * fh);
+		}
+	}
+	if (BS->RaiseTPL)
+		((UINTN (EFIAPI *)(UINTN))BS->RaiseTPL)(16);
+#endif
 	gh_pci_init();
 
 	/* The image must be fetchable before we branch into it. */
@@ -2665,7 +2801,6 @@ static int load_and_jump(void)
 	}
 #endif
 
-	bootlog_flush(root);
 	puts_("\n== transferring control to XNU ==\n\n");
 
 	gh_jump_to_kernel(img + (m.entry - m.link_base), ba_phys,
@@ -2696,6 +2831,7 @@ unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 		gh_memory_set_loader((u64)li->ImageBase, li->ImageSize);
 	}
 
+	boot_screen_marker("0: Gatehouse entry");
 	gh_uart_init();
 	gh_log_capture_reset();
 	banner();
@@ -2716,6 +2852,7 @@ unsigned long long efi_main(void *image_handle, EFI_SYSTEM_TABLE *st)
 	}
 #endif
 
+	boot_screen_marker("0: board check passed, entering loader");
 	if (load_and_jump() != 0) {
 		EFI_FILE_PROTOCOL *root = open_root();
 

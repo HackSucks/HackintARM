@@ -16,7 +16,8 @@ this takes QEMU's dump and narrows it to the service's view:
   * put zero placeholders in /memory/reg and /chosen/linux,initrd-start/end.
     Gatehouse rewrites those at boot (it alone knows where the window landed
     and where the initramfs was copied), and the widths here are the final
-    widths so the in-place patch never moves the blob;
+    widths so the in-place patch never moves the blob.  /memory/reg has room
+    for two banks: the service window and Gatehouse's optional low-DMA bank;
   * set /chosen/bootargs for the serial console and the service as PID 1.
 
 Everything else (addresses, interrupt maps, the MSI frame) stays exactly as
@@ -104,7 +105,10 @@ def main():
     if mem < 0:
         sys.exit("service dtb: no /memory node")
     fdt.set_name(mem, "memory")
-    fdt.setprop(mem, "reg", bytes(16))
+    # Two 64-bit (address, size) banks: the service window and Gatehouse's
+    # optional low (<4 GiB) DMA bank.  Linux skips a zero-sized bank, so trees
+    # on machines without a low DMA window can fill both slots with zeros.
+    fdt.setprop(mem, "reg", bytes(32))
 
     # QEMU's machine tree advertises a PL061 GPIO controller at 0x09030000
     # that the machine does not actually instantiate (build_adt.py leaves it
@@ -119,8 +123,13 @@ def main():
     # enumerated it would also reassign the BARs of XNU's virtio devices.
     # With no host bridge, the service's Linux never touches that bus.
     for name in ("gpio-keys", "pl061", "pcie"):
-        off = top_child(fdt, name)
-        if off >= 0:
+        # Delete every instance, not just the first: secure=on QEMU trees
+        # carry both a disabled secure-world PL061 and the normal one, and
+        # deleting only one leaves the uninstantiated node for Linux to probe.
+        while True:
+            off = top_child(fdt, name)
+            if off < 0:
+                break
             fdt.del_node(off)
 
     # Replace the physical GIC with the Lantern paravirtual interrupt

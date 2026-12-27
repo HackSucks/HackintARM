@@ -140,6 +140,24 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 		return 1;
 	if (lo < GH_AES1_BASE + GH_AES_WINDOW_SIZE && hi > GH_AES1_BASE)
 		return 1;
+	/* AppleVirtualPlatformARMPE's fixed low configuration pages. */
+	if (lo < GH_AVP_STR_CFG_BASE + GH_AVP_CFG_SIZE &&
+	    hi > GH_AVP_STR_CFG_BASE)
+		return 1;
+	if (lo < GH_AVP_DMA_CFG_BASE + GH_AVP_CFG_SIZE &&
+	    hi > GH_AVP_DMA_CFG_BASE)
+		return 1;
+#if GH_MACHINE_BOARD
+	/* Trap the PL011 console page so the EL2 diagnostic can mirror the
+	 * service and XNU serial logs to HDMI and an in-RAM ring.  Trap the
+	 * whole 4 KiB page: the PrimeCell ID registers sit at 0xfe0..0xffc. */
+	{
+		u64 ub = GH_UART0_BASE & ~0xfffull;
+
+		if (lo < ub + 0x1000ull && hi > ub)
+			return 1;
+	}
+#endif
 	/* The virtual PCIe root complex's ECAM: config accesses are decoded by
 	 * Trestle, not by the physical host bridge. */
 	if (gh_pci_ecam_hit(lo, hi))
@@ -156,6 +174,23 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 static int s2_is_lantern(u64 pa)
 {
 	return s2_lantern_hit(pa, pa + 1);
+}
+
+/* The service's optional low (<4 GiB) DMA bank lives outside XNU's memory
+ * window, so it is Device in XNU's map but Normal memory for the service. */
+static int s2_dma_hit(u64 lo, u64 hi)
+{
+	u64 base = gh_svc_dma_base;
+	u64 size = gh_svc_dma_size;
+
+	if (!base || !size)
+		return 0;
+	return lo < base + size && hi > base;
+}
+
+static int s2_is_dma(u64 pa)
+{
+	return s2_dma_hit(pa, pa + 1);
 }
 
 /* Does [lo, hi) touch the GIC's distributor or core 0's redistributor?  Only
@@ -181,16 +216,16 @@ static int s2_is_gic(u64 pa)
  * are absent, everything else is Device.  Used at RAM edges and for the
  * Lantern chunk, where block granularity is too coarse. */
 static void s2_fill_pages(u64 *l3, u64 chunk, u64 base, u64 top, u64 dev,
-    u64 ram)
+    u64 ram, int svc)
 {
 	u32 i;
 
 	for (i = 0; i < S2_ENTRIES; i++) {
 		u64 pa = chunk + (u64)i * S2_PAGE_4K;
 
-		if (s2_is_lantern(pa))
+		if (s2_is_lantern(pa) || (svc && s2_is_gic(pa)))
 			l3[i] = 0;
-		else if (s2_in_ram(pa, base, top))
+		else if (s2_in_ram(pa, base, top) || (svc && s2_is_dma(pa)))
 			l3[i] = s2_page(pa, ram);
 		else
 			l3[i] = s2_page(pa, dev);
@@ -198,15 +233,18 @@ static void s2_fill_pages(u64 *l3, u64 chunk, u64 base, u64 top, u64 dev,
 }
 
 static void s2_build_l2(u64 *l2, u64 blk, u64 base, u64 top, u64 dev,
-    u64 ram)
+    u64 ram, int svc)
 {
 	u32 i;
 
 	for (i = 0; i < S2_ENTRIES; i++) {
 		u64 chunk = blk + (u64)i * S2_BLOCK_2M;
 		u64 end = chunk + S2_BLOCK_2M;
+		int special = s2_lantern_hit(chunk, end) ||
+		    (svc && (s2_gic_hit(chunk, end) ||
+		    s2_dma_hit(chunk, end)));
 
-		if (s2_lantern_hit(chunk, end)) {
+		if (special) {
 			u64 *l3 = s2_alloc_l3();
 
 			if (!l3) {
@@ -214,7 +252,7 @@ static void s2_build_l2(u64 *l2, u64 blk, u64 base, u64 top, u64 dev,
 				l2[i] = 0;
 				continue;
 			}
-			s2_fill_pages(l3, chunk, base, top, dev, ram);
+			s2_fill_pages(l3, chunk, base, top, dev, ram, svc);
 			l2[i] = (u64)l3 | S2_DESC_TABLE;
 		} else if (base <= chunk && end <= top) {
 			l2[i] = s2_block(chunk, ram);
@@ -228,7 +266,7 @@ static void s2_build_l2(u64 *l2, u64 blk, u64 base, u64 top, u64 dev,
 				l2[i] = 0;
 				continue;
 			}
-			s2_fill_pages(l3, chunk, base, top, dev, ram);
+			s2_fill_pages(l3, chunk, base, top, dev, ram, svc);
 			l2[i] = (u64)l3 | S2_DESC_TABLE;
 		}
 	}
@@ -283,7 +321,7 @@ void gh_stage2_init(void)
 					gh_log("stage 2: out of L2 tables\n");
 					continue;
 				}
-				s2_build_l2(l2, blk, base, top, dev, ram);
+				s2_build_l2(l2, blk, base, top, dev, ram, 0);
 				s2_l1[i] = (u64)l2 | S2_DESC_TABLE;
 			}
 		}
@@ -304,7 +342,7 @@ void gh_stage2_init(void)
 			gh_log("stage 2: out of L2 tables for Lantern\n");
 			continue;
 		}
-		s2_build_l2(l2, blk, base, top, dev, ram);
+		s2_build_l2(l2, blk, base, top, dev, ram, 0);
 		s2_l1[i] = (u64)l2 | S2_DESC_TABLE;
 	}
 
@@ -330,49 +368,29 @@ void gh_stage2_init(void)
 	gh_shadow_init();
 
 	/*
-	 * Service tables: the same map, plus GIC holes.  The GIC lives in the
-	 * first 1 GiB block (0x0800_0000), which is all Device on every machine
-	 * this loader targets, so only that block needs rebuilding at 2 MiB
-	 * granularity; every other block shares XNU's mapping.
+	 * Service tables: XNU's map plus GIC holes and a Normal view of the
+	 * service's low DMA bank.  Rebuild only the 1 GiB blocks that contain
+	 * one of those, using the same hole/RAM logic as XNU's map so the
+	 * UART, Lantern, AES and ECAM holes are preserved (on Pi 5 the GIC
+	 * block also holds the UART and Trestle's device windows).  Every other
+	 * block shares XNU's mapping.
 	 */
 	for (i = 0; i < S2_ENTRIES; i++)
 		s2_l1_svc[i] = s2_l1[i];
-	{
-		u64 blk = (GH_GICD_BASE / S2_BLOCK_1G) * S2_BLOCK_1G;
-		u64 *l2 = s2_alloc_l2();
+	for (i = 0; i < S2_ENTRIES; i++) {
+		u64 blk = i * S2_BLOCK_1G;
+		u64 *l2;
 
+		if (!s2_gic_hit(blk, blk + S2_BLOCK_1G) &&
+		    !s2_dma_hit(blk, blk + S2_BLOCK_1G))
+			continue;
+		l2 = s2_alloc_l2();
 		if (!l2) {
-			gh_log("stage 2: out of L2 for the service GIC\n");
-		} else {
-			u32 j;
-
-			for (j = 0; j < S2_ENTRIES; j++) {
-				u64 chunk = blk + (u64)j * S2_BLOCK_2M;
-				u64 end = chunk + S2_BLOCK_2M;
-
-				if (s2_gic_hit(chunk, end)) {
-					u64 *l3 = s2_alloc_l3();
-					u32 k;
-
-					if (!l3) {
-						l2[j] = 0;
-						continue;
-					}
-					for (k = 0; k < S2_ENTRIES; k++) {
-						u64 pa = chunk +
-						    (u64)k * S2_PAGE_4K;
-
-						l3[k] = s2_is_gic(pa) ? 0 :
-						    s2_page(pa, dev);
-					}
-					l2[j] = (u64)l3 | S2_DESC_TABLE;
-				} else {
-					l2[j] = s2_block(chunk, dev);
-				}
-			}
-			s2_l1_svc[blk / S2_BLOCK_1G] =
-			    (u64)l2 | S2_DESC_TABLE;
+			gh_log("stage 2: out of L2 for the service map\n");
+			continue;
 		}
+		s2_build_l2(l2, blk, base, top, dev, ram, 1);
+		s2_l1_svc[i] = (u64)l2 | S2_DESC_TABLE;
 	}
 	gh_s2_vttbr_svc = (u64)s2_l1_svc;
 

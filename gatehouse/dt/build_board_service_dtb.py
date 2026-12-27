@@ -35,7 +35,8 @@ GIC_PHYS = 0x107FFF9000
 GIC_NODE = "lantern-irq@107fff9000"
 FRAMEBUFFER_NODE = "framebuffer@0"
 DEFAULT_BOOTARGS = ("console=ttyAMA0,115200 earlycon=pl011,0x107d001000 "
-                    "rdinit=/init loglevel=7 lantern_mailbox=1")
+                    "rdinit=/init loglevel=7 lantern_mailbox=1 "
+                    "swiotlb=1024")
 
 
 def children(fdt, off):
@@ -282,7 +283,9 @@ def main():
     if mem < 0:
         sys.exit("service dtb: no /memory node")
     fdt.set_name(mem, "memory")
-    fdt.setprop(mem, "reg", bytes(16))
+    # Two banks: the service window and an optional low (<4 GiB) DMA bank
+    # Gatehouse allocates and fills in before booting the service.
+    fdt.setprop(mem, "reg", bytes(32))
 
     chosen = top_child(fdt, "chosen")
     if chosen < 0:

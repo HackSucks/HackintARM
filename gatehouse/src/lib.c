@@ -118,6 +118,15 @@ void gh_flush_range(u64 base, u64 len)
 	__asm__ volatile("dsb ish" ::: "memory");
 }
 
+void gh_flush_loader_image(void)
+{
+	u64 lo, hi;
+
+	gh_memory_loader_range(&lo, &hi);
+	if (hi > lo)
+		gh_flush_range(lo, hi - lo);
+}
+
 void *gh_memset(void *d, int c, u64 n)
 {
 	u8 *p = (u8 *)d;
@@ -1379,11 +1388,35 @@ int gh_handover_to_xnu(void)
 	return 1;
 }
 
+/*
+ * AppleVirtualPlatformARMPE's fixed low configuration pages (string
+ * registers at 0x400000, DMA-config register at 0x4fc000).  The platform has
+ * no AVP configuration device, so emulate both pages as plain storage.
+ * Stage 2 leaves them out so accesses arrive here instead of reaching
+ * whatever happens to sit at those low physical addresses on the host.
+ */
+static u8 g_avp_str_cfg[GH_AVP_CFG_SIZE];
+static u8 g_avp_dma_cfg[GH_AVP_CFG_SIZE];
+
+static u8 *gh_avp_cfg_ptr(u64 ipa)
+{
+	if (ipa >= GH_AVP_STR_CFG_BASE &&
+	    ipa < GH_AVP_STR_CFG_BASE + GH_AVP_CFG_SIZE)
+		return &g_avp_str_cfg[ipa - GH_AVP_STR_CFG_BASE];
+	if (ipa >= GH_AVP_DMA_CFG_BASE &&
+	    ipa < GH_AVP_DMA_CFG_BASE + GH_AVP_CFG_SIZE)
+		return &g_avp_dma_cfg[ipa - GH_AVP_DMA_CFG_BASE];
+	return 0;
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
 	u32 ec = (u32)(esr >> 26) & 0x3fu;
 
+#if GH_MACHINE_BOARD
+	gh_diag_trap();
+#endif
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
 
@@ -1459,6 +1492,9 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		static int logged;
 		static u64 traps;
 
+#if GH_MACHINE_BOARD
+		gh_diag_wfi();
+#endif
 		if (!logged) {
 			logged = 1;
 			gh_uart_puts("wfi: trapping guest WFI\n");
@@ -1715,6 +1751,70 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		 * Both are left absent from stage 2 by stage2.c/pci.c, so the
 		 * access arrives here and is answered by the device model.
 		 */
+#if GH_MACHINE_BOARD
+		if ((iss & (1u << 24)) && gh_diag_owns_uart(ipa)) {
+			if (is_write) {
+				u64 value = (srt == 31) ? 0 : regs[srt];
+
+				gh_diag_uart_write(ipa, (u32)size,
+				    value & mask);
+			} else {
+				u64 value = 0;
+
+				if (gh_diag_uart_read(ipa, (u32)size,
+				    &value)) {
+					value &= mask;
+					if (!(iss & (1u << 15)))
+						value &= 0xffffffffull;
+					if (iss & (1u << 21)) {
+						u32 sh = 64 -
+						    (u32)(size * 8);
+
+						value = (u64)((i64)(value << sh)
+						    >> sh);
+					}
+					if (srt != 31)
+						regs[srt] = value;
+				}
+			}
+			return elr + 4;
+		}
+#endif
+
+		if (iss & (1u << 24)) {
+			u8 *cfg = gh_avp_cfg_ptr(ipa);
+
+			if (cfg) {
+				u32 i;
+
+				if (is_write) {
+					u64 value = (srt == 31) ? 0 :
+					    regs[srt];
+
+					for (i = 0; i < (u32)size; i++)
+						cfg[i] = (u8)(value >> (8 * i));
+				} else {
+					u64 value = 0;
+
+					for (i = 0; i < (u32)size; i++)
+						value |= (u64)cfg[i] << (8 * i);
+					value &= mask;
+					if (!(iss & (1u << 15)))	/* SF */
+						value &= 0xffffffffull;
+					if (iss & (1u << 21)) {	/* SSE */
+						u32 sh = 64 -
+						    (u32)(size * 8);
+
+						value = (u64)((i64)(value << sh)
+						    >> sh);
+					}
+					if (srt != 31)
+						regs[srt] = value;
+				}
+				return elr + 4;
+			}
+		}
+
 		if ((iss & (1u << 24)) && gh_pci_owns(ipa)) {
 			u64 value = is_write ? ((srt == 31) ? 0 : regs[srt]) :
 			    0;

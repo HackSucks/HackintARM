@@ -47,7 +47,8 @@ def generate(m, out):
     w('#define GH_MACHINE_BOARD %d\n\n' % (1 if m.kind == "board" else 0))
 
     w("/* The console Gatehouse owns before XNU has one. */\n")
-    w("#define GH_UART0_BASE           %s\n\n" % ull(uart.phys))
+    w("#define GH_UART0_BASE           %s\n" % ull(uart.phys))
+    w("#define GH_UART0_SIZE           %s\n\n" % ull(uart.size))
 
     w("/* The interrupt controller: distributor, redistributor frames, and the\n"
       " * paravirtual window the service's irqchip is mapped at. */\n")

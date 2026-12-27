@@ -183,7 +183,11 @@ $(OUT)/initramfs.cpio.gz: $(OUT)/init $(ICD_DEP)
 	# The guest's persisted keystore blob (produced by a host-mode boot into
 	# build/xart.state): the service seeds the xART window with it so the
 	# root volume can unlock without a host.
-	if [ -s "$(BUILD)/xart.state" ]; then \
+	# Accept both the documented build/xart.state and the historical
+	# build/service/xart.state location.
+	if [ -s "$(ROOT)/build/xart.state" ]; then \
+	  cp "$(ROOT)/build/xart.state" "$(OUT)/rootfs/xart.state"; \
+	elif [ -s "$(BUILD)/xart.state" ]; then \
 	  cp "$(BUILD)/xart.state" "$(OUT)/rootfs/xart.state"; \
 	fi
 	# The Vulkan loader/ICD the reims backend dlopens.  qemu-virt uses the

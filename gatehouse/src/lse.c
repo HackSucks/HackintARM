@@ -2,26 +2,25 @@
 // Copyright (C) 2026 HackintARM contributors
 
 /*
- * gatehouse/src/lse.c - ARMv8.1 LSE atomics on ARMv8.0 cores.
+ * gatehouse/src/lse.c - permanent EL2 stage-1 map and ARMv8.1 LSE atomics.
  *
- * Detection is by feature, not CPU id: ID_AA64ISAR0_EL1.Atomic[23:20] is
- * zero when FEAT_LSE is absent.  Cortex-A72 (Pi 4/CM4) and other Armv8.0
- * cores are the target.
+ * Gatehouse's EL2 world needs a Normal write-back, inner-shareable mapping:
+ * C11 atomics and the LL/SC instructions used for FEAT_LSE emulation are only
+ * architecturally guaranteed on Normal memory, while with the MMU and caches
+ * off every access is Device-nGnRnE.  The same applies to the shared Lantern
+ * mailbox and xART pages, which both guests access as Normal cacheable RAM.
  *
- * Kernel text (EL1) gets each LSE instruction replaced by an HVC with a
- * side-table index.  User text (EL0) cannot execute HVC, so it is left in
- * place: the CPU raises UNDEFINED, XNU enters its undefined-instruction
- * handler, and patch.c routes that through HVC #GH_UNDEF_HVC to
- * gh_emulate_user_undef(), which calls back into this module.
+ * The map is an identity map built once at the handoff while EL2's MMU is
+ * still off, then activated on the boot core and on every secondary/service
+ * park path.  All usable RAM runs, the loader image (EL2 stacks, globals and
+ * page tables) and the service's low-DMA bank are Normal WB inner-shareable;
+ * everything else, including all MMIO, is Device-nGnRnE.  It stays active
+ * for the life of EL2.
  *
- * The atomic itself is an LL/SC (LDXR/STXR or LDXP/STXP) loop.  EL2 normally
- * runs with its MMU and caches off, which makes every access Device-nGnRnE;
- * exclusives are only architecturally guaranteed for Normal memory.  Around
- * the loop we therefore enable a small EL2 stage-1 identity map in which the
- * guest RAM window is Normal write-back, inner-shareable, and turn EL2's
- * data cache on.  The EL2 image itself stays Device, so its stacks/globals
- * are not cached; guest RAM accesses become coherent with the guest's own
- * cacheable mappings.  The map and MMU are restored before returning.
+ * Detection of FEAT_LSE is by feature, not CPU id: ID_AA64ISAR0_EL1.Atomic
+ * is zero when FEAT_LSE is absent.  Cortex-A72 (Pi 4/CM4) and other Armv8.0
+ * cores emulate kernel and user LSE instructions as HVCs/undefined traps,
+ * performing the operation with LL/SC through this same identity map.
  */
 #include "gh.h"
 #include "lse.h"
@@ -41,112 +40,162 @@ static u32 g_lse_hash[GH_LSE_HASH_SIZE];	/* index + 1, 0 empty */
 static u32 g_lse_emulated;
 static u32 g_lse_failed;
 
-/* ---- EL2 stage-1 identity map -------------------------------------- */
+/* ---- permanent EL2 stage-1 identity map ---------------------------- */
 
-#define LSE_MMU_ENTRIES		512u
-#define LSE_MMU_MAX_L2		8u
-#define LSE_MMU_MAX_L3		16u
+#define EL2_MMU_ENTRIES		512u
+#define EL2_MMU_MAX_L2		32u
+#define EL2_MMU_MAX_L3		128u
+#define EL2_MMU_MAX_RUNS	600u
 
-#define LSE_DESC_BLOCK		1ull
-#define LSE_DESC_PAGE		3ull
-#define LSE_DESC_TABLE		3ull
-#define LSE_AF			(1ull << 10)
-#define LSE_SH_INNER		(3ull << 8)
-#define LSE_ATTR_NORMAL		(1ull << 2)	/* MAIR index 1 */
-#define LSE_NORMAL		(LSE_AF | LSE_SH_INNER | LSE_ATTR_NORMAL)
-#define LSE_DEVICE		(LSE_AF)	/* MAIR index 0 */
+#define EL2_DESC_BLOCK		1ull
+#define EL2_DESC_PAGE		3ull
+#define EL2_DESC_TABLE		3ull
+#define EL2_AF			(1ull << 10)
+#define EL2_SH_INNER		(3ull << 8)
+#define EL2_ATTR_NORMAL		(1ull << 2)	/* MAIR index 1 */
+#define EL2_NORMAL		(EL2_AF | EL2_SH_INNER | EL2_ATTR_NORMAL)
+#define EL2_DEVICE		(EL2_AF)	/* MAIR index 0 */
 
-static u64 g_lse_l1[LSE_MMU_ENTRIES] __attribute__((aligned(4096)));
-static u64 g_lse_l2[LSE_MMU_MAX_L2][LSE_MMU_ENTRIES]
+struct el2_run {
+	u64 lo;
+	u64 hi;
+};
+
+static struct el2_run g_el2_runs[EL2_MMU_MAX_RUNS];
+static u32 g_el2_run_n;
+static u64 g_el2_l1[EL2_MMU_ENTRIES] __attribute__((aligned(4096)));
+static u64 g_el2_l2[EL2_MMU_MAX_L2][EL2_MMU_ENTRIES]
     __attribute__((aligned(4096)));
-static u64 g_lse_l3[LSE_MMU_MAX_L3][LSE_MMU_ENTRIES]
+static u64 g_el2_l3[EL2_MMU_MAX_L3][EL2_MMU_ENTRIES]
     __attribute__((aligned(4096)));
-static u32 g_lse_l2_used;
-static u32 g_lse_l3_used;
+static u32 g_el2_l2_used;
+static u32 g_el2_l3_used;
+static int g_el2_mmu_ready;
 
-/* 1 = fully inside guest RAM, 0 = fully outside, -1 = mixed. */
-static int lse_range_kind(u64 lo, u64 size)
+static void el2_add_run(u64 lo, u64 hi)
 {
-	u64 rb = gh_memory_base();
-	u64 rt = gh_memory_top();
+	if (hi <= lo || g_el2_run_n >= EL2_MMU_MAX_RUNS)
+		return;
+	g_el2_runs[g_el2_run_n].lo = lo;
+	g_el2_runs[g_el2_run_n].hi = hi;
+	g_el2_run_n++;
+}
+
+static void el2_merge_runs(void)
+{
+	u32 i, out = 0;
+
+	for (i = 1; i < g_el2_run_n; i++) {
+		struct el2_run r = g_el2_runs[i];
+		u32 j = i;
+
+		while (j > 0 && g_el2_runs[j - 1].lo > r.lo) {
+			g_el2_runs[j] = g_el2_runs[j - 1];
+			j--;
+		}
+		g_el2_runs[j] = r;
+	}
+	for (i = 0; i < g_el2_run_n; i++) {
+		if (out && g_el2_runs[i].lo <= g_el2_runs[out - 1].hi) {
+			if (g_el2_runs[i].hi > g_el2_runs[out - 1].hi)
+				g_el2_runs[out - 1].hi = g_el2_runs[i].hi;
+			continue;
+		}
+		g_el2_runs[out++] = g_el2_runs[i];
+	}
+	g_el2_run_n = out;
+}
+
+/* 1 = fully inside Normal RAM, 0 = fully outside, -1 = mixed. */
+static int el2_range_kind(u64 lo, u64 size)
+{
+	u64 hi;
+	u32 i;
 
 	if (lo + size <= lo)
 		return 0;
-	if (lo >= rb && lo + size <= rt)
-		return 1;
-	if (lo + size <= rb || lo >= rt)
-		return 0;
-	return -1;
-}
+	hi = lo + size;
+	for (i = 0; i < g_el2_run_n; i++) {
+		struct el2_run *r = &g_el2_runs[i];
 
-static int lse_fill_l3(u64 base, u64 *tbl)
-{
-	u32 i;
-
-	for (i = 0; i < LSE_MMU_ENTRIES; i++) {
-		u64 pa = base + (u64)i * 4096ull;
-		int k = lse_range_kind(pa, 4096ull);
-
-		tbl[i] = pa | (k == 1 ? LSE_NORMAL : LSE_DEVICE) |
-		    LSE_DESC_PAGE;
+		if (hi <= r->lo)
+			return 0;	/* sorted: no later run overlaps */
+		if (lo >= r->hi)
+			continue;
+		if (lo >= r->lo && hi <= r->hi)
+			return 1;
+		return -1;
 	}
 	return 0;
 }
 
-static int lse_fill_l2(u64 base, u64 *tbl)
+static void el2_fill_l3(u64 base, u64 *tbl)
 {
 	u32 i;
 
-	for (i = 0; i < LSE_MMU_ENTRIES; i++) {
+	for (i = 0; i < EL2_MMU_ENTRIES; i++) {
+		u64 pa = base + (u64)i * 4096ull;
+		int k = el2_range_kind(pa, 4096ull);
+
+		tbl[i] = pa | (k == 1 ? EL2_NORMAL : EL2_DEVICE) |
+		    EL2_DESC_PAGE;
+	}
+}
+
+static int el2_fill_l2(u64 base, u64 *tbl)
+{
+	u32 i;
+
+	for (i = 0; i < EL2_MMU_ENTRIES; i++) {
 		u64 pa = base + (u64)i * (2ull << 20);
-		int k = lse_range_kind(pa, 2ull << 20);
+		int k = el2_range_kind(pa, 2ull << 20);
 
 		if (k == 1) {
-			tbl[i] = pa | LSE_NORMAL | LSE_DESC_BLOCK;
+			tbl[i] = pa | EL2_NORMAL | EL2_DESC_BLOCK;
 		} else if (k == 0) {
-			tbl[i] = pa | LSE_DEVICE | LSE_DESC_BLOCK;
+			tbl[i] = pa | EL2_DEVICE | EL2_DESC_BLOCK;
 		} else {
 			u64 *l3;
 
-			if (g_lse_l3_used >= LSE_MMU_MAX_L3)
+			if (g_el2_l3_used >= EL2_MMU_MAX_L3)
 				return -1;
-			l3 = g_lse_l3[g_lse_l3_used++];
-			lse_fill_l3(pa, l3);
-			tbl[i] = ((u64)l3 & ~0xfffull) | LSE_DESC_TABLE;
+			l3 = g_el2_l3[g_el2_l3_used++];
+			el2_fill_l3(pa, l3);
+			tbl[i] = ((u64)l3 & ~0xfffull) | EL2_DESC_TABLE;
 		}
 	}
 	return 0;
 }
 
-static int lse_build_mmu(void)
+static int el2_build_mmu(void)
 {
 	u32 i;
 
-	g_lse_l2_used = 0;
-	g_lse_l3_used = 0;
-	for (i = 0; i < LSE_MMU_ENTRIES; i++) {
+	g_el2_l2_used = 0;
+	g_el2_l3_used = 0;
+	for (i = 0; i < EL2_MMU_ENTRIES; i++) {
 		u64 pa = (u64)i * (1ull << 30);
-		int k = lse_range_kind(pa, 1ull << 30);
+		int k = el2_range_kind(pa, 1ull << 30);
 
 		if (k == 1) {
-			g_lse_l1[i] = pa | LSE_NORMAL | LSE_DESC_BLOCK;
+			g_el2_l1[i] = pa | EL2_NORMAL | EL2_DESC_BLOCK;
 		} else if (k == 0) {
-			g_lse_l1[i] = pa | LSE_DEVICE | LSE_DESC_BLOCK;
+			g_el2_l1[i] = pa | EL2_DEVICE | EL2_DESC_BLOCK;
 		} else {
 			u64 *l2;
 
-			if (g_lse_l2_used >= LSE_MMU_MAX_L2)
+			if (g_el2_l2_used >= EL2_MMU_MAX_L2)
 				return -1;
-			l2 = g_lse_l2[g_lse_l2_used++];
-			if (lse_fill_l2(pa, l2) != 0)
+			l2 = g_el2_l2[g_el2_l2_used++];
+			if (el2_fill_l2(pa, l2) != 0)
 				return -1;
-			g_lse_l1[i] = ((u64)l2 & ~0xfffull) | LSE_DESC_TABLE;
+			g_el2_l1[i] = ((u64)l2 & ~0xfffull) | EL2_DESC_TABLE;
 		}
 	}
 	return 0;
 }
 
-static u32 lse_ps_field(void)
+static u32 el2_ps_field(void)
 {
 	u64 mmfr0;
 	u32 ps;
@@ -160,46 +209,61 @@ static u32 lse_ps_field(void)
 	return ps;
 }
 
-static void lse_mmu_program(void)
+void gh_el2_mmu_init(void)
+{
+	u32 i, n;
+	u64 lo, hi;
+
+	g_el2_run_n = 0;
+	n = gh_memory_run_count();
+	for (i = 0; i < n; i++) {
+		if (gh_memory_run_get(i, &lo, &hi) == 0)
+			el2_add_run(lo, hi);
+	}
+	gh_memory_loader_range(&lo, &hi);
+	el2_add_run(lo, hi);
+	if (gh_svc_dma_size)
+		el2_add_run(gh_svc_dma_base,
+		    gh_svc_dma_base + gh_svc_dma_size);
+	el2_merge_runs();
+
+	if (el2_build_mmu() != 0) {
+		g_el2_mmu_ready = 0;
+		gh_log("el2 mmu         : out of tables, staying uncached\n");
+		return;
+	}
+	g_el2_mmu_ready = 1;
+	gh_loghex("el2 mmu         : Normal runs ", (u64)g_el2_run_n);
+	gh_loghex("el2 mmu         : L2/L3 tables ", ((u64)g_el2_l2_used << 16) |
+	    g_el2_l3_used);
+}
+
+void gh_el2_mmu_enable(void)
 {
 	u64 mair = 0x000000000000ff00ull;	/* 0: Device, 1: Normal WB */
 	u64 tcr = 25ull |			/* 39-bit VA, 4K granule */
 	    (1ull << 8) | (1ull << 10) |	/* WBWA table walks */
 	    (3ull << 12) |			/* Inner Shareable */
-	    ((u64)lse_ps_field() << 16) |
+	    ((u64)el2_ps_field() << 16) |
 	    (1ull << 23) | (1ull << 31);	/* RES1 */
-	u64 ttbr = (u64)g_lse_l1;
+	u64 ttbr = (u64)g_el2_l1;
+	u64 sctlr;
 
+	if (!g_el2_mmu_ready)
+		return;
+
+	/* Publish the tables to the page-table walker before enabling them. */
+	__asm__ volatile("dsb sy" ::: "memory");
 	__asm__ volatile(
 	    "msr mair_el2, %0\n\t"
 	    "msr tcr_el2, %1\n\t"
 	    "msr ttbr0_el2, %2\n\t"
+	    "tlbi alle2\n\t"
+	    "dsb ish\n\t"
 	    "isb"
 	    :: "r"(mair), "r"(tcr), "r"(ttbr) : "memory");
-}
-
-static void lse_mmu_enter(void)
-{
-	u64 sctlr;
-
-	lse_mmu_program();
-	__asm__ volatile("dsb ish\n\tmrs %0, sctlr_el2"
-	    : "=r"(sctlr) :: "memory");
-	sctlr |= 1ull | 4ull;		/* M | C */
-	__asm__ volatile("msr sctlr_el2, %0\n\tisb"
-	    :: "r"(sctlr) : "memory");
-}
-
-static void lse_mmu_leave(void)
-{
-	u64 sctlr;
-
-	__asm__ volatile("dsb ish\n\tmrs %0, sctlr_el2"
-	    : "=r"(sctlr) :: "memory");
-	sctlr &= ~4ull;			/* C off first */
-	__asm__ volatile("msr sctlr_el2, %0\n\tisb"
-	    :: "r"(sctlr) : "memory");
-	sctlr &= ~1ull;			/* then M off */
+	__asm__ volatile("mrs %0, sctlr_el2" : "=r"(sctlr));
+	sctlr |= 1ull | 4ull | (1ull << 12);	/* M | C | I */
 	__asm__ volatile("msr sctlr_el2, %0\n\tisb"
 	    :: "r"(sctlr) : "memory");
 }
@@ -309,16 +373,6 @@ static int lse_operand(const struct gh_lse_regs *regs, u32 r, u64 *out)
 	return regs->read(regs->ctx, r, out);
 }
 
-static void lse_clean_range(u64 pa, u32 size)
-{
-	u64 line = pa & ~63ull;
-	u64 end = (pa + (u64)size + 63ull) & ~63ull;
-
-	for (; line < end; line += 64ull)
-		__asm__ volatile("dc civac, %0" :: "r"(line) : "memory");
-	__asm__ volatile("dsb ish" ::: "memory");
-}
-
 int gh_lse_emulate_insn(u32 insn, const struct gh_lse_regs *regs,
     int (*translate)(u64 va, u64 *pa), int mirror_shadow)
 {
@@ -352,7 +406,6 @@ int gh_lse_emulate_insn(u32 insn, const struct gh_lse_regs *regs,
 			return -1;
 	}
 
-	lse_mmu_enter();
 	if (mirror_shadow) {
 		u64 first_q = pa & ~7ull;
 		u64 end = pa + (u64)total - 1ull;
@@ -411,14 +464,8 @@ int gh_lse_emulate_insn(u32 insn, const struct gh_lse_regs *regs,
 	}
 
 	default:
-		lse_mmu_leave();
 		return -1;
 	}
-	/* Clean and invalidate the touched line(s) before restoring EL2's
-	 * uncached Device view, so the guest and any uncached path see the
-	 * new value at the point of coherency. */
-	lse_clean_range(pa, total);
-	lse_mmu_leave();
 	if (mirror_shadow)
 		gh_shadow_lse_write(pa, total, old_q);
 
@@ -587,13 +634,8 @@ int gh_lse_supported(void)
 
 void gh_lse_init(void)
 {
-	if (gh_lse_supported()) {
+	if (gh_lse_supported())
 		gh_log("lse             : native\n");
-		return;
-	}
-	if (lse_build_mmu() != 0) {
-		gh_log("lse             : no memory for EL2 map; unsupported\n");
-		return;
-	}
-	gh_log("lse             : emulated (no FEAT_LSE)\n");
+	else
+		gh_log("lse             : emulated (no FEAT_LSE)\n");
 }

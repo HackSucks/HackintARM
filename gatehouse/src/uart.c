@@ -87,6 +87,7 @@ static void uart_tx(char c)
 void gh_uart_putc(char c)
 {
 	gh_log_capture(c);
+	gh_diag_uart_char(0, c);
 	if (c == '\n') {
 		uart_tx('\r');
 	}

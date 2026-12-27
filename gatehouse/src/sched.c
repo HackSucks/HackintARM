@@ -432,16 +432,13 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 			g[0x0004 / 4] = 0xffu;	/* GICC_PMR */
 			g[0x0008 / 4] = 0u;	/* GICC_BPR */
 			/*
-			 * EnableGrp0|EnableGrp1|AckCtl.  AckCtl matters because
-			 * Gatehouse runs at Secure EL2 and acknowledges the
-			 * guests' *Group 1* interrupts there: a Secure access to
-			 * a Group 1 interrupt only sees it when GICC_CTLR.AckCtl
-			 * is set, otherwise the CPU interface returns the
-			 * spurious id 1022 forever (the service's CNTHP slice
-			 * timer then storms at EL2).  AckCtl is a Secure-only
-			 * bit, so the non-secure guests cannot clear it.
+			 * Open the CPU interface for EL2.  With security
+			 * extensions (Pi under TF-A, Non-secure EL2) only
+			 * EnableGrp1 is writable; without them enable both
+			 * groups and AckCtl, which QEMU's no-security GICv2
+			 * needs for the EL2 IRQ handler.
 			 */
-			g[0x0000 / 4] = 7u;
+			g[0x0000 / 4] = gh_gicv2_gicc_ctlr();
 			__asm__ volatile("dsb sy\n\tisb" ::: "memory");
 		}
 #endif
@@ -1061,6 +1058,9 @@ static u64 gh_el2_irq_common(u64 *frame, int grp)
 
 u64 gh_el2_irq_c(u64 *frame)
 {
+#if GH_MACHINE_BOARD
+	gh_diag_irq();
+#endif
 	return gh_el2_irq_common(frame, 1);
 }
 

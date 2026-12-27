@@ -508,6 +508,7 @@ static int pk_detect_version(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
 		u8 *buf;
 		UINTN rsz = 1024 * 1024;
 
+		gh_boot_marker("2d1: picker open kernel for version");
 		if (EFI_ERROR(root->Open(root, &f, L"\\gatehouse\\kernel",
 		    EFI_FILE_MODE_READ, 0)) || !f)
 			return 0;
@@ -516,8 +517,10 @@ static int pk_detect_version(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *root,
 			f->Close(f);
 			return 0;
 		}
+		gh_boot_marker("2d2: picker reading 1MB of kernel");
 		s = f->Read(f, &rsz, buf);
 		f->Close(f);
+		gh_boot_marker("2d3: picker kernel version read done");
 		if (!EFI_ERROR(s)) {
 			const char *needle = "Darwin Kernel Version ";
 			u64 nlen = gh_strlen(needle);
@@ -690,13 +693,18 @@ static void pk_discover(struct pk_ctx *c)
 	UINTN n = 0, i;
 	EFI_STATUS s;
 
+	gh_boot_marker("2a: picker own image");
 	pk_own_image(c->bs, c->image_handle, &own_vol, own_path,
 	    sizeof(own_path) / sizeof(own_path[0]));
+	gh_boot_marker("2a1: picker own image done");
 	if (!own_path[0])
 		pk_copy_u16(own_path, 192, L"\\EFI\\BOOT\\BOOTAA64.EFI");
+	gh_boot_marker("2a2: picker locate volumes");
 	s = c->bs->LocateHandleBuffer(2, &fs_guid, 0, &n, &handles);
+	gh_boot_marker("2a3: picker locate returned");
 	if (EFI_ERROR(s) || !handles)
 		return;
+	gh_boot_marker("2b: picker volume scan");
 	for (i = 0; i < n && c->nentries < GH_PICKER_MAX_ENTRIES; i++) {
 		EFI_FILE_PROTOCOL *root = pk_volume_root(c->bs, handles[i]);
 		u64 ksize = 0;
@@ -705,11 +713,15 @@ static void pk_discover(struct pk_ctx *c)
 		if (!root)
 			continue;
 		rem = pk_removable(c->bs, handles[i]);
+		gh_boot_marker("2c: picker volume open");
 		if (pk_file_size(c->bs, root, L"\\gatehouse\\kernel", &ksize) &&
 		    ksize) {
 			char ver[32], label[64], detail[64];
-			int have = pk_detect_version(c->bs, root, ver,
+			int have;
+			gh_boot_marker("2d: picker detect macOS version");
+			have = pk_detect_version(c->bs, root, ver,
 			    sizeof(ver));
+			gh_boot_marker("2e: picker version done");
 
 			if (have)
 				pk_trim_version(ver);
@@ -723,26 +735,31 @@ static void pk_discover(struct pk_ctx *c)
 			pk_add_entry(c, GH_PICKER_MACOS, handles[i], 0,
 			    label, detail, rem, have ? ver : 0);
 		}
+		gh_boot_marker("2f: picker scan EFI dir");
 		pk_scan_dir(c, root, handles[i], L"\\EFI", 0, rem,
 		    own_vol ? own_vol : c->boot_volume, own_path);
+		gh_boot_marker("2g: picker EFI scan done");
 		root->Close(root);
 	}
 	c->bs->FreePool(handles);
+	gh_boot_marker("2h: picker discovery done");
 
-	/* Keep macOS entries ahead of chainload targets. */
+	/* Keep macOS entries ahead of chainload targets (stable in-place
+	 * partition; avoids a large temporary array on the firmware stack). */
 	{
 		int out = 0, j;
-		struct gh_picker_entry tmp[GH_PICKER_MAX_ENTRIES];
 
-		for (j = 0; j < c->nentries; j++)
-			if (c->entries[j].kind == GH_PICKER_MACOS)
-				tmp[out++] = c->entries[j];
-		for (j = 0; j < c->nentries; j++)
-			if (c->entries[j].kind != GH_PICKER_MACOS)
-				tmp[out++] = c->entries[j];
-		for (j = 0; j < out; j++)
-			c->entries[j] = tmp[j];
-		c->nentries = out;
+		for (j = 0; j < c->nentries; j++) {
+			if (c->entries[j].kind == GH_PICKER_MACOS) {
+				if (j != out) {
+					struct gh_picker_entry tmp = c->entries[j];
+
+					c->entries[j] = c->entries[out];
+					c->entries[out] = tmp;
+				}
+				out++;
+			}
+		}
 	}
 }
 
@@ -1568,6 +1585,9 @@ static void pk_editor_button_rect(const struct pk_ctx *c, int which,
 
 static void pk_flush(struct pk_ctx *c)
 {
+	/* A cacheable firmware framebuffer keeps CPU writes off the screen. */
+	if (!c->blt_only && c->fb)
+		gh_flush_range((u64)c->fb, (u64)c->stride * 4u * (u64)c->h);
 	if (c->blt_only && c->gop && c->gop->Blt) {
 		c->gop->Blt(c->gop, 0, EfiBltVideoToVideo, 0, 0, 0, 0,
 		    (UINTN)c->w, (UINTN)c->h, 0);
@@ -2445,7 +2465,7 @@ int gh_picker_show(EFI_SYSTEM_TABLE *st, EFI_BOOT_SERVICES *bs,
     const struct gh_video *video, struct gh_config *cfg,
     EFI_FILE_PROTOCOL *settings_root, struct gh_picker_result *out)
 {
-	struct pk_ctx c;
+	static struct pk_ctx c;
 	EFI_GUID sp_guid = EFI_GUID_INIT(0x31878c87, 0x0b75, 0x11d5,
 	    0x9a, 0x4f, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d);
 	int last_draw = -1000;
@@ -2523,7 +2543,9 @@ int gh_picker_show(EFI_SYSTEM_TABLE *st, EFI_BOOT_SERVICES *bs,
 			r->Close(r);
 		}
 	}
+	gh_boot_marker("2i: picker startup check");
 	pk_find_startup(&c);
+	gh_boot_marker("2j: picker startup check done");
 	c.timeout_ticks = cfg->picker_timeout ? (int)cfg->picker_timeout * 100 : 0;
 	gh_uart_puts("picker: entries=");
 	gh_uart_putdec((u64)c.nentries);
@@ -2548,14 +2570,18 @@ int gh_picker_show(EFI_SYSTEM_TABLE *st, EFI_BOOT_SERVICES *bs,
 			gh_uart_puts("]\n");
 		}
 	}
+	gh_boot_marker("2k: picker drawing background");
 	if (bs->AllocatePool) {
 		u64 bytes = (u64)c.w * (u64)c.h * 4u;
 		if (!EFI_ERROR(bs->AllocatePool(EfiLoaderData, (UINTN)bytes,
 		    (void **)&c.bg)))
 			pk_background(&c);
 	}
+	gh_boot_marker("2l: picker background drawn");
 	pk_draw_main(&c);
+	gh_boot_marker("2m: picker main drawn");
 	pk_flush(&c);
+	gh_boot_marker("2n: picker flushed, waiting for input");
 	last_draw = 0;
 
 	while (!c.done) {

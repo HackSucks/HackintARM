@@ -66,7 +66,7 @@ SRCS := src/main.c src/lib.c src/uart.c src/macho.c src/bootargs.c src/fixups.c 
         src/config.c src/patch.c src/adt.c src/memory.c src/stage2.c src/lantern.c \
         src/kext.c src/fdt.c src/sched.c src/svgic.c src/pvirq.c src/gh_logo.c src/pac.c \
         src/pci.c src/shadow.c src/shadow_core.c src/lse.c src/lse_core.c \
-        src/picker.c src/audio.c $(BOARD_SRCS)
+        src/picker.c src/audio.c src/diag.c $(BOARD_SRCS)
 # The PAuth rewriter is shared with Trestle.  Compile it here for the COFF
 # target rather than linking the whole platform library.
 PAUTH_OBJ := build/pauth.o
@@ -152,6 +152,10 @@ trestle-coff:
 # optimiser otherwise vectorises byte loops into q-register accesses.
 # (-mstrict-align is already in CFLAGS.)  More specific than %.o, so it wins.
 src/board/%.o: src/board/%.c $(HDRS)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize \
+	    -c $< -o $@
+
+src/diag.o: src/diag.c $(HDRS)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize \
 	    -c $< -o $@
 

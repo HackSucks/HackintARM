@@ -37,6 +37,22 @@ const char *gh_log_capture_data(void);
 u64 gh_log_capture_size(void);
 void gh_log_capture_reset(void);
 
+/* Bring-up stage marker: append to the log, draw on the top of the GOP
+ * framebuffer and flush \gatehouse\boot.log through `root`. */
+void gh_boot_marker(const char *s);
+void gh_boot_stage(EFI_FILE_PROTOCOL *root, const char *s);
+
+/* diag.c - EL2 HDMI diagnostic overlay and guest UART capture. */
+void gh_diag_set_video(u64 base, u64 row_bytes, u64 width, u64 height);
+void gh_diag_redraw(void);
+void gh_diag_uart_char(int src, char c);
+void gh_diag_trap(void);
+void gh_diag_irq(void);
+void gh_diag_wfi(void);
+int  gh_diag_owns_uart(u64 ipa);
+int  gh_diag_uart_read(u64 ipa, u32 size, u64 *val);
+void gh_diag_uart_write(u64 ipa, u32 size, u64 val);
+
 /* lib.c */
 void *gh_memset(void *d, int c, u64 n);
 void *gh_memcpy(void *d, const void *s, u64 n);
@@ -65,6 +81,20 @@ void gh_memory_set_loader(u64 base, u64 size);
 u64 gh_memory_base(void);
 u64 gh_memory_top(void);
 u64 gh_memory_size(void);
+/* All merged usable runs (loader image excluded), for the EL2 identity map. */
+u32 gh_memory_run_count(void);
+int gh_memory_run_get(u32 i, u64 *lo, u64 *hi);
+void gh_memory_loader_range(u64 *lo, u64 *hi);
+/* Clean this loader image to the point of coherency before EL2 drops its
+ * firmware MMU/caches, so globals written under UEFI are visible to the
+ * cache-off handoff code. */
+void gh_flush_loader_image(void);
+
+/* lse.c: permanent EL2 stage-1 identity map (Normal RAM, Device elsewhere),
+ * and the ARMv8.1 LSE atomic emulation used on cores without FEAT_LSE. */
+void gh_el2_mmu_init(void);
+void gh_el2_mmu_enable(void);
+void gh_lse_init(void);
 
 /* stage2.c: the identity map, with Lantern's windows left out. */
 void gh_stage2_init(void);
@@ -155,6 +185,19 @@ extern u64 gh_fb_off_flag;
  */
 /* GH_AES0_BASE, GH_AES1_BASE and GH_AES_WINDOW_SIZE come from gh_machine.h
  * (the machine's aes0 and aes1 windows). */
+/*
+ * AppleVirtualPlatformARMPE reads fixed low physical configuration pages:
+ * readStringRegisters() maps 0x400000 (HostInfo::start reads its string
+ * registers at offset 0x6cc) and readDMAConfigRegister() maps 0x4fc000 and
+ * writes the DMA-config register at offset 0x3ff8.  Real VMApple hardware
+ * has AVP configuration registers there; on our machines those addresses are
+ * either unassigned (QEMU with secure firmware) or ordinary low RAM (boards).
+ * Leave both pages out of stage 2 and emulate them as zeroed register banks
+ * so the platform driver works and never reaches firmware/RAM there.
+ */
+#define GH_AVP_STR_CFG_BASE	0x0000000000400000ull
+#define GH_AVP_DMA_CFG_BASE	0x00000000004fc000ull
+#define GH_AVP_CFG_SIZE		0x0000000000004000ull
 /*
  * XNU's software-pended interrupts.  These must NOT overlap the service's
  * own INTIDs: the service's DTB derives from QEMU's machine tree, whose
@@ -316,6 +359,13 @@ extern u64 gh_svc_entry;        /* Linux Image entry, physical */
 extern u64 gh_svc_dtb;          /* service device tree, physical */
 extern u64 gh_svc_win_base;     /* service RAM window, for the handover flush */
 extern u64 gh_svc_win_size;
+/*
+ * Optional low (<4 GiB) DMA window for the service, outside XNU's memory
+ * window.  Board firmware mailbox property buffers use a 32-bit bus address,
+ * and the service window can sit above 4 GiB on a large-RAM board.
+ */
+extern u64 gh_svc_dma_base;
+extern u64 gh_svc_dma_size;
 void gh_service_park(void);
 void gh_service_bringup(void);
 
@@ -455,6 +505,10 @@ void gh_pv_post(u32 intid);
 void gh_pv_silence(u32 intid);
 void gh_pv_lend_enter(void);
 void gh_svc_gic_open(void);
+/* GICv2 CPU-interface control value for the current security view: a
+ * Non-secure view (Security Extensions active) only exposes EnableGrp1 at
+ * bit 0; without them EnableGrp0|EnableGrp1|AckCtl is used. */
+u32  gh_gicv2_gicc_ctlr(void);
 void gh_pv_lend_leave(void);
 void gh_pv_forget_config(void);
 void gh_sched_inject_pending(void);

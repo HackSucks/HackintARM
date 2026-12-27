@@ -276,6 +276,23 @@ int gh_pv_mmio(u64 ipa, u32 size, int wr, u64 *val)
 }
 
 /*
+ * GICC_CTLR value for the current security view.  With the Security
+ * Extensions active Gatehouse runs Non-secure at EL2; the NS bank exposes
+ * only EnableGrp1 at bit 0 (AckCtl/FIQEn are Secure-only).  Without them
+ * (QEMU's default GICv2) EnableGrp0|EnableGrp1|AckCtl is needed.
+ */
+u32 gh_gicv2_gicc_ctlr(void)
+{
+#if GH_GIC_VERSION >= 3
+	return 0;
+#else
+	volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
+
+	return (d[1] & (1u << 10)) ? 1u : 7u;	/* GICD_TYPER.SecurityExtn */
+#endif
+}
+
+/*
  * Open the physical CPU interface for a guest that runs on the paravirtual
  * controller (the service): PMR open, both groups enabled.  Reached from
  * el2.S before the service is entered on its dedicated core.
@@ -296,10 +313,11 @@ void gh_svc_gic_open(void)
 
 	g[0x0004 / 4] = 0xffu;	/* GICC_PMR */
 	g[0x0008 / 4] = 0u;	/* GICC_BPR */
-	/* EnableGrp0|EnableGrp1|AckCtl: Gatehouse acknowledges the guests'
-	 * Group 1 interrupts from Secure EL2, and a Secure access to a Group 1
-	 * interrupt needs AckCtl or the CPU interface returns spurious 1022. */
-	g[0x0000 / 4] = 7u;	/* GICC_CTLR */
+	/* Open the CPU interface for the current security view.  On a
+	 * Non-secure GICv2 only EnableGrp1 is writable; without security
+	 * extensions Gatehouse also enables Group 0 and AckCtl, which QEMU's
+	 * no-security GICv2 needs for its EL2 IRQ handler. */
+	g[0x0000 / 4] = gh_gicv2_gicc_ctlr();	/* GICC_CTLR */
 #endif
 	__asm__ volatile("dsb sy\n\tisb" ::: "memory");
 }

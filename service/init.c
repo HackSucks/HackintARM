@@ -1179,6 +1179,7 @@ lantern_raise_irq(void *ctx, uint32_t vector)
 	__atomic_fetch_or(&g_mailbox->irq_pending,
 	    irq->device == LANTERN_DEVICE_IOSFC ? LANTERN_IRQ_IOSFC :
 	    LANTERN_IRQ_GFX, __ATOMIC_RELEASE);
+	__asm__ volatile("dmb sy" ::: "memory");
 }
 
 static int
@@ -1278,6 +1279,7 @@ boot_fb_init(void)
 #define LXART_LEN1_OFF  0x18u
 #define LXART_PART_MAX  0x23000u
 #define LXART_DATA1_OFF (0x20u + LXART_PART_MAX)
+#define LXART_STATE_SIZE 0x48000u
 /* On-disk layout of the durable device: magic, length, then the blob. */
 #define LXART_DEV_MAGIC_OFF 0u
 #define LXART_DEV_LEN_OFF   8u
@@ -1507,6 +1509,12 @@ lantern_consumer_run(void)
 		fprintf(stderr, "lantern: mailbox outside RAM\n");
 		return -1;
 	}
+	/*
+	 * Use the Normal write-back guest-RAM view for the mailbox too.
+	 * Gatehouse's EL2 stage-1 map makes the same pages Normal WB
+	 * inner-shareable, so the atomics both sides perform on the mailbox
+	 * are architecturally valid and coherent through the caches.
+	 */
 	g_mailbox = (volatile struct lantern_mailbox *)
 	    ((uint8_t *)ram + mb_pa);
 	if (g_mailbox->magic != LANTERN_MAILBOX_MAGIC) {
@@ -1548,10 +1556,22 @@ lantern_consumer_run(void)
 		fprintf(stderr, "lantern: xART: durable backing %s\n",
 		    g_xart_dev_path);
 	g_xart = xart_find(ram, ram_base, ram_top);
-	if (g_xart)
-		xart_seed(g_xart);
-	else
+	if (g_xart) {
+		uint64_t xart_pa = (uint64_t)((uint8_t *)g_xart -
+		    (uint8_t *)ram);
+
+		if (xart_pa + LXART_STATE_SIZE > ram_top) {
+			fprintf(stderr, "lantern: xART: window at 0x%llx "
+			    "extends past RAM\n",
+			    (unsigned long long)xart_pa);
+			g_xart = NULL;
+		} else {
+			/* Same Normal WB view as Gatehouse's EL2 map. */
+			xart_seed(g_xart);
+		}
+	} else {
 		fprintf(stderr, "lantern: xART: no window found\n");
+	}
 
 	range = (RvgMemoryRange){ 0, ram_top, ram };
 	map = (RvgMemoryMap){ &range, 1 };
@@ -1805,6 +1825,7 @@ lantern_consumer_run(void)
 				    g_reqs, now_ns() - t0,
 				    (unsigned long long)result);
 			g_mailbox->result = result;
+			__asm__ volatile("dmb sy" ::: "memory");
 			__atomic_store_n(&g_mailbox->state, LANTERN_REQ_DONE,
 			    __ATOMIC_RELEASE);
 		} else {

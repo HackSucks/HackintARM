@@ -37,6 +37,7 @@ struct gh_run {
 };
 
 static struct gh_run gh_runs[GH_RAM_RUNS];
+static u32 gh_run_count;
 static u64 gh_ram_base;
 static u64 gh_ram_top;
 
@@ -137,6 +138,7 @@ static void gh_memory_merge(u32 n)
 		gh_runs[out++] = gh_runs[i];
 	}
 
+	gh_run_count = out;
 	gh_ram_base = 0;
 	gh_ram_top = 0;
 	for (i = 0; i < out; i++) {
@@ -261,6 +263,33 @@ int gh_memory_discover(EFI_BOOT_SERVICES *bs)
 u64 gh_memory_base(void)
 {
 	return gh_ram_base;
+}
+
+/* The merged usable runs, with the loader image cut out.  The EL2 stage-1
+ * map adds the loader range back as Normal memory so its globals and stacks
+ * are cacheable. */
+u32 gh_memory_run_count(void)
+{
+	return gh_run_count;
+}
+
+int gh_memory_run_get(u32 i, u64 *lo, u64 *hi)
+{
+	if (i >= gh_run_count)
+		return -1;
+	if (lo)
+		*lo = gh_runs[i].lo;
+	if (hi)
+		*hi = gh_runs[i].hi;
+	return 0;
+}
+
+void gh_memory_loader_range(u64 *lo, u64 *hi)
+{
+	if (lo)
+		*lo = gh_loader_lo;
+	if (hi)
+		*hi = gh_loader_hi;
 }
 
 u64 gh_memory_top(void)

@@ -24,6 +24,11 @@ CONFIG_ARM_GIC=y
 # ARM64 selects ARM_GIC_V3 unconditionally; keep the GICv2 path used by the
 # board's service tree and do not add GICv3 ITS or QEMU-only devices.
 CONFIG_ARM_ARCH_TIMER=y
+# The service window can sit above 4 GiB (large-RAM boards), while BCM2711/
+# BCM2712 firmware mailbox buffers use 32-bit addresses.  Gatehouse supplies a
+# low DMA bank; ZONE_DMA32 lets coherent allocations such as the mailbox
+# property buffer use it.
+CONFIG_ZONE_DMA32=y
 CONFIG_COMMON_CLK=y
 CONFIG_PM=y
 CONFIG_PM_GENERIC_DOMAINS=y

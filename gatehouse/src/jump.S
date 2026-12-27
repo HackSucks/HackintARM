@@ -48,6 +48,12 @@ gh_jump_to_kernel:
 	mov	x21, x2			/* scratch stack, kept for the scheduler */
 	mov	sp, x2			/* scratch stack (physical) */
 
+	/* Clean the loader's own image/globals while UEFI's caches are still
+	 * on.  We are about to clear SCTLR_EL2.C and build the EL2 map with
+	 * caches off; without this, dirty UEFI cache lines (memory map runs,
+	 * service globals, config) would not be visible to those reads. */
+	bl	gh_flush_loader_image
+
 	/* Flush everything we wrote (kernel image, boot_args, device tree)
 	 * to the point of coherency: with translation off, all accesses are
 	 * non-cacheable, so the kernel must observe our stores in memory. */
@@ -200,10 +206,17 @@ gh_jump_to_kernel:
 	 */
 	bl	gh_stage2_init
 
-	/* Build the temporary EL2 identity map used by LSE LL/SC emulation on
-	 * cores without FEAT_LSE.  Caches/MMU are still off here, so the
-	 * tables land in memory cleanly for every core. */
+	/*
+	 * Build the permanent EL2 stage-1 identity map: usable RAM, this
+	 * loader image and the service's low-DMA bank Normal WB inner-shareable
+	 * (so EL2 atomics, LL/SC emulation and the shared Lantern mailbox/xART
+	 * pages are cache-coherent with the guests), everything else Device.
+	 * Caches/MMU are still off here, so the tables land in memory cleanly
+	 * for every core; then turn EL2's MMU and caches on for good.
+	 */
+	bl	gh_el2_mmu_init
 	bl	gh_lse_init
+	bl	gh_el2_mmu_enable
 
 	/*
 	 * Power the secondaries on and park them at EL2.  The platform's PSCI

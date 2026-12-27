@@ -13,8 +13,9 @@
  *     XNU land (PSCI, Apple's 0xc100 platform calls, and later real traps);
  *   - a diagnostic dead end for everything that is not expected yet.
  *
- * The EL2 stage-1 MMU is off after the handoff, so this code runs on physical
- * addresses (V=P for the boot image) and needs no page tables of its own.
+ * EL2 runs with a permanent identity-mapped stage-1 table (see lse.c):
+ * Normal write-back for RAM and this image, Device for MMIO.  All addresses
+ * here are still physical because the map is an identity map.
  */
 
 	.text
@@ -411,6 +412,11 @@ gh_secondary_park:				/* x0 = CPU index */
 	msr	spsel, #1
 	mov	sp, x2
 
+	/* Activate the permanent EL2 identity map the boot CPU built before
+	 * the first C call on this core.  The loader image is in that map, so
+	 * the stack and the map globals themselves become cacheable. */
+	bl	gh_el2_mmu_enable
+
 	/* HCR_EL2: RW | API/APK | TWI | VM (stage 2 from the first insn). */
 	mov	x4, #1
 	lsl	x4, x4, #31
@@ -749,6 +755,9 @@ gh_service_park:				/* x0 = core index */
 	add	x2, x2, x3
 	msr	spsel, #1
 	mov	sp, x2
+
+	/* Activate the same permanent EL2 identity map the boot CPU built. */
+	bl	gh_el2_mmu_enable
 
 	/* HCR_EL2: RW | API/APK | VM | IMO/FMO.  IMO/FMO route the service's
 	 * physical interrupts to EL2, where the paravirtual controller
