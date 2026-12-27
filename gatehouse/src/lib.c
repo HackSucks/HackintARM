@@ -603,7 +603,7 @@ static void gh_report_hex(const char *tag, u64 v)
 }
 
 /* State of the caller's stack at the last CPU_ON, printed on panic. */
-static u64 gh_rel_sp, gh_rel_slot, gh_rel_bt[9];
+static u64 gh_rel_sp, gh_rel_x25, gh_rel_x26, gh_rel_bt[9];
 
 static void gh_record_release(u64 *regs)
 {
@@ -616,17 +616,8 @@ static void gh_record_release(u64 *regs)
 	else
 		__asm__ volatile("mrs %0, sp_el1" : "=r"(sp));
 	gh_rel_sp = sp;
-	gh_rel_slot = 0;
-	/* Where are processor_start()'s x26/x25 saved right now? */
-	for (i = 0; i < 512u; i++) {
-		if (gh_guest_rd64(sp + 8u * i, &v) != 0 ||
-		    gh_guest_rd64(sp + 8u * i + 8u, &w) != 0)
-			break;
-		if (v == 0xfffffe000ac1a3c8ull && w == 0xfffffe000ac4d000ull) {
-			gh_rel_slot = sp + 8u * i;
-			break;
-		}
-	}
+	gh_rel_x25 = regs[25];
+	gh_rel_x26 = regs[26];
 	for (i = 0; i < 9u; i++) {
 		gh_rel_bt[i] = 0;
 		if (gh_guest_rd64(fp + 8u, &v) != 0 ||
@@ -718,8 +709,9 @@ static void gh_panic_report(u64 *regs)
 		fp = w;
 	}
 	gh_report_hex("\nrel sp=", gh_rel_sp);
-	gh_report_hex(" slot=", gh_rel_slot);
-	for (i = 0; i < 9u; i++) {
+	gh_report_hex("\nrel x25=", gh_rel_x25);
+	gh_report_hex(" x26=", gh_rel_x26);
+	for (i = 0; i < 3u; i++) {
 		gh_report_hex(i % 3u ? "  " : "\nrel: ", gh_rel_bt[i]);
 	}
 	gh_uart_puts("\n-- halted; photograph this --\n");
