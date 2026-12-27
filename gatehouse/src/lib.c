@@ -6,6 +6,7 @@
  */
 #include "gh.h"
 #include "shadow.h"
+#include "ldst.h"
 #include "version.h"
 
 /* SMP handoff: gh_secondary_args is filled by gh_psci (the release) and read
@@ -574,6 +575,110 @@ static u64 gh_probe_bl(u64 pc, u32 insn, u64 *regs)
 
 static u64 gh_fault_ipa_ex(u64 esr, u64 far, u64 hpfar, u64 *par_out);
 
+/* Set once a panic has been reported, so that nothing scrolls it away. */
+static volatile u32 g_panic_halt;
+
+static __attribute__((noreturn)) void gh_panic_park(void)
+{
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+static int gh_guest_rd64(u64 va, u64 *out)
+{
+	u64 pa;
+
+	if ((va & 7u) || gh_guest_pa_el1(va, &pa) != 0)
+		return -1;
+	/* The guest just wrote its stack: do not read around its cache. */
+	gh_flush_range(pa, 8);
+	*out = *(volatile u64 *)pa;
+	return 0;
+}
+
+static void gh_report_hex(const char *tag, u64 v)
+{
+	gh_uart_puts(tag);
+	gh_uart_puthex(v);
+}
+
+/*
+ * XNU's panic() on entry: x0 is the format string, its variadic arguments
+ * are on the stack (Apple's arm64 ABI), x30 is the caller and x29 heads the
+ * frame chain.  Everything needed to name the failure, without the panic
+ * log surviving a power cycle.
+ */
+static void gh_panic_report(u64 *regs)
+{
+	u64 spsr, sp, fp, v, w, pa, arg0 = 0;
+	u32 i;
+
+	__asm__ volatile("mrs %0, spsr_el2" : "=r"(spsr));
+	if ((spsr & 0xfu) == 4u)
+		__asm__ volatile("mrs %0, sp_el0" : "=r"(sp));
+	else
+		__asm__ volatile("mrs %0, sp_el1" : "=r"(sp));
+
+	gh_report_hex("\nPANIC from=", regs[30]);
+	gh_report_hex("\nsp=", sp);
+	gh_report_hex(" fp=", regs[29]);
+	gh_report_hex("\nx0=", regs[0]);
+	gh_report_hex(" spsr=", spsr);
+	gh_uart_puts("\nfmt: ");
+	for (i = 0; i < 160u; i++) {
+		char c;
+
+		if (gh_guest_pa_el1(regs[0] + i, &pa) != 0)
+			break;
+		gh_flush_range(pa, 1);
+		c = *(volatile char *)pa;
+		if (!c)
+			break;
+		gh_uart_putc(c == '\n' ? ' ' : c);
+		if (i % 80u == 79u)
+			gh_uart_putc('\n');
+	}
+	gh_uart_putc('\n');
+	for (i = 0; i < 4u; i++) {
+		if (gh_guest_rd64(sp + 8u * i, &v) != 0)
+			break;
+		if (i == 0)
+			arg0 = v;
+		gh_report_hex(i & 1u ? "  " : "args: ", v);
+		if (i & 1u)
+			gh_uart_putc('\n');
+	}
+	/* For a lock panic the first argument is the lock itself. */
+	if (gh_guest_rd64(arg0, &v) == 0 && gh_guest_rd64(arg0 + 8u, &w) == 0) {
+		gh_report_hex("*arg0: ", v);
+		gh_report_hex("  ", w);
+		gh_uart_putc('\n');
+	}
+	fp = regs[29];
+	for (i = 0; i < 12u; i++) {
+		if (gh_guest_rd64(fp + 8u, &v) != 0 ||
+		    gh_guest_rd64(fp, &w) != 0)
+			break;
+		gh_report_hex(i % 3u ? "  " : "bt: ", v);
+		if (i % 3u == 2u)
+			gh_uart_putc('\n');
+		if (w <= fp)
+			break;
+		fp = w;
+	}
+	/* Fallback if the frame chain is unreadable: kernel text addresses
+	 * lying on the stack. */
+	for (i = 0, w = 0; i < 128u && w < 12u; i++) {
+		if (gh_guest_rd64(sp + 8u * i, &v) != 0)
+			break;
+		if (v < 0xfffffe0007fb4000ull || v >= 0xfffffe000a8ac000ull)
+			continue;
+		gh_report_hex(w % 3u ? "  " : "\nstk: ", v);
+		w++;
+	}
+	gh_uart_puts("\n-- halted; photograph this --\n");
+}
+
 static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 {
 	static u32 hits[256];
@@ -828,31 +933,18 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	case 68:			/* 0xa88c3b4: and w8, w8, #0xffff */
 		regs[8] = (u32)regs[8] & 0xffffu;
 		break;
-	case 200: {	/* _panic: print the fault behind the template, once */
+	case 200: {	/* _panic: report the first one on screen, then hold it */
 		static u32 done;
-		static const u32 off[4] = { 0x108, 0xf8, 0x118, 0x120 };
-		static const char *const tag[4] = { "pc=", "lr=", "far=", "esr=" };
-		u64 pa;
 
 		if (done++)
 			break;
-		gh_uart_puts("PANIC from=");
-		gh_uart_puthex(regs[30]);
-		gh_uart_putc('\n');
-		if (regs[30] != 0xfffffe000a88c6f4ull)
-			break;
-		pa = gh_fault_ipa_ex(0x0c, regs[19], 0, 0);
-		for (u32 i = 0; pa != ~0ull && i < 60 && ((char *)pa)[i]; i++)
-			gh_uart_putc(((char *)pa)[i]);
-		gh_uart_putc('\n');
-		for (u32 i = 0; i < 4; i++) {
-			pa = gh_fault_ipa_ex(0x0c, regs[20] + off[i], 0, 0);
-			gh_uart_puts(tag[i]);
-			if (pa != ~0ull)
-				gh_uart_puthex(*(u64 *)pa);
-			gh_uart_putc('\n');
-		}
-		break;
+		gh_panic_report(regs);
+		gh_diag_freeze();
+		/* XNU draws its console straight into the framebuffer, so
+		 * holding Gatehouse's panel is not enough: stop here. */
+		g_panic_halt = 1;
+		__asm__ volatile("dsb sy" ::: "memory");
+		gh_panic_park();
 	}
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
@@ -1616,6 +1708,60 @@ static u8 *gh_avp_cfg_ptr(u64 ipa)
 	return 0;
 }
 
+/* Fetch and decode the EL1 instruction behind an abort with ISV == 0. */
+static int gh_fetch_ldst(u64 elr, struct gh_ldst *d)
+{
+	u64 pa;
+
+	if ((elr & 3u) || gh_guest_pa_el1(elr, &pa) != 0)
+		return -1;
+	if (gh_ldst_decode(*(volatile u32 *)pa, d) != 0)
+		return -1;
+	/* SP as a base would need the banked SP; not an MMIO idiom. */
+	return (d->writeback && d->rn == 31u) ? -1 : 0;
+}
+
+/* Emulate such an access against the AVP configuration pages. */
+static int gh_avp_cfg_ldst(const struct gh_ldst *d, u64 far, u64 ipa,
+    u64 *regs)
+{
+	u64 base = d->rn == 31u ? far : regs[d->rn];
+	u64 ea = d->post ? base : base + (u64)d->imm;
+	u64 at = ipa + (ea - far);
+	u32 n = d->pair ? 2u : 1u;
+	u32 i, k;
+
+	/* Check the whole access before changing anything. */
+	if (!gh_avp_cfg_ptr(at) || !gh_avp_cfg_ptr(at + n * d->size - 1u))
+		return 0;
+	for (k = 0; k < n; k++) {
+		u32 r = k ? d->rt2 : d->rt;
+		u8 *cfg = gh_avp_cfg_ptr(at + k * d->size);
+		u64 value = 0;
+
+		if (!d->load) {
+			value = r == 31u ? 0 : regs[r];
+			for (i = 0; i < d->size; i++)
+				cfg[i] = (u8)(value >> (8u * i));
+			continue;
+		}
+		for (i = 0; i < d->size; i++)
+			value |= (u64)cfg[i] << (8u * i);
+		if (d->sign) {
+			u32 sh = 64u - d->size * 8u;
+
+			value = (u64)((i64)(value << sh) >> sh);
+		}
+		if (!d->sf)
+			value &= 0xffffffffull;
+		if (r != 31u)
+			regs[r] = value;
+	}
+	if (d->writeback)
+		regs[d->rn] = base + (u64)d->imm;
+	return 1;
+}
+
 /*
  * Resolve the faulting guest IPA.  HPFAR_EL2 is only guaranteed to hold the
  * faulting IPA for translation faults (and S1PTW faults); for a plain
@@ -1663,6 +1809,10 @@ static void gh_log_fault_diag(const char *tag, u64 esr, u64 far, u64 hpfar,
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
+	/* Another core's next trap, including any console write. */
+	if (g_panic_halt)
+		gh_panic_park();
+
 	u32 ec = (u32)(esr >> 26) & 0x3fu;
 
 #if GH_MACHINE_BOARD
@@ -2128,6 +2278,18 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 #endif
 
+		/*
+		 * AppleVirtualPlatform reads the string registers with
+		 * `ldr w12, [x10], #4`, which reports no syndrome.
+		 */
+		if (!(iss & (1u << 24)) && gh_avp_cfg_ptr(ipa)) {
+			struct gh_ldst d;
+
+			if (gh_fetch_ldst(elr, &d) == 0 &&
+			    gh_avp_cfg_ldst(&d, far, ipa, regs))
+				return elr + 4;
+		}
+
 		if (iss & (1u << 24)) {
 			u8 *cfg = gh_avp_cfg_ptr(ipa);
 
@@ -2309,9 +2471,23 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		gh_loghex("esr_el2         : ", esr);
 		gh_loghex("far_el2         : ", far);
 		gh_loghex("elr_el2         : ", elr);
-		gh_loghex("srt             : ", srt);
-		if (srt != 31)
-			regs[srt] = 0;
+		if (iss & (1u << 24)) {
+			gh_loghex("srt             : ", srt);
+			if (srt != 31)
+				regs[srt] = 0;
+		} else {
+			/* SRT reads as 0 here; it does not mean x0. */
+			struct gh_ldst d;
+
+			if (gh_fetch_ldst(elr, &d) == 0) {
+				if (d.load && d.rt != 31u)
+					regs[d.rt] = 0;
+				if (d.load && d.pair && d.rt2 != 31u)
+					regs[d.rt2] = 0;
+				if (d.writeback)
+					regs[d.rn] += (u64)d.imm;
+			}
+		}
 		return elr + 4;
 	}
 

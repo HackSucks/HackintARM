@@ -135,6 +135,8 @@ test-core: $(GH_MACHINE_H)
 		tests/core_test.c src/config.c src/fdt.c src/macho.c src/adt.c \
 		src/bootargs.c -o build/core_test
 	./build/core_test
+	$(HOSTCC) -Wall -Wextra -Werror -Iinclude tests/ldst_test.c -o build/ldst_test
+	./build/ldst_test
 
 $(TARGET): $(OBJS) $(TRESTLE_LIB)
 	$(LD) $(LDFLAGS) $(OBJS) $(TRESTLE_LIB)

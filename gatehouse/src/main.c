@@ -2421,6 +2421,21 @@ static int load_and_jump(void)
 			gh_log("device tree     : could not set the panic region\n");
 
 		/*
+		 * The size is a separate property, and XNU maps exactly that
+		 * many bytes.  A template that says 0 maps nothing, and
+		 * check_for_panic_log() takes a level-3 translation fault on
+		 * its first read.
+		 */
+		{
+			u32 panic_size = (u32)GH_PANIC_SIZE;
+
+			if (gh_adt_set_property((u8 *)dt_phys, GH_DT_MAX,
+			    "chosen", "embedded-panic-log-size", &panic_size,
+			    sizeof(panic_size), &dtsize) != 0)
+				gh_log("device tree     : could not set the panic log size\n");
+		}
+
+		/*
 		 * /vram is what iBoot fills with the GPU carveout.  IOSurface
 		 * registers "PurpleGfxMem" from it, and the default framebuffer
 		 * waits for that region before the GPU can finish starting.

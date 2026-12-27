@@ -174,7 +174,12 @@ static int pac_has_dit(void)
 	return cached;
 }
 
-static int pac_has_ssbs(void)
+/*
+ * ID_AA64PFR1_EL1.SSBS[7:4] is a level, not a flag.  1 (FEAT_SSBS, e.g.
+ * Cortex-A76) has PSTATE.SSBS and MSR SSBS, #imm only; MRS/MSR of the SSBS
+ * register needs 2 (FEAT_SSBS2) and is UNDEFINED below that.
+ */
+static u32 pac_ssbs_level(void)
 {
 	static int cached = -1;
 
@@ -182,10 +187,9 @@ static int pac_has_ssbs(void)
 		u64 pfr1;
 
 		__asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
-		/* ID_AA64PFR1_EL1.SSBS[7:4]. */
-		cached = ((pfr1 >> 4) & 0xfu) != 0;
+		cached = (int)((pfr1 >> 4) & 0xfu);
 	}
-	return cached;
+	return (u32)cached;
 }
 
 static int pac_has_mte(void)
@@ -536,19 +540,20 @@ static int pac_compat_rewrite(u32 insn, u32 *out)
 			return 1;
 		}
 	}
-	if (!pac_has_ssbs()) {
+	if (pac_ssbs_level() < 2) {
 		if ((insn & ~0x1fu) == 0xd51b42c0u) {	/* msr ssbs, xN */
 			*out = nop;
 			return 1;
 		}
 		if ((insn & ~0x1fu) == 0xd53b42c0u) {	/* mrs xN, ssbs */
-			*out = 0xaa1f03e0u | rd;
+			*out = 0xaa1f03e0u | rd;	/* mov xN, xzr */
 			return 1;
 		}
-		if (insn == 0xd503403fu || insn == 0xd503413fu) {
-			*out = nop;			/* msr ssbs, #0/#1 */
-			return 1;
-		}
+	}
+	if (pac_ssbs_level() == 0 &&
+	    (insn == 0xd503403fu || insn == 0xd503413fu)) {
+		*out = nop;				/* msr ssbs, #0/#1 */
+		return 1;
 	}
 	if (!pac_has_mte()) {
 		if ((insn & ~0x1fu) == 0xd51b42e0u) {	/* msr tco, xN */

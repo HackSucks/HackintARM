@@ -169,8 +169,12 @@ static void diag_draw_log_line(int y, int src, const char *s, int len)
 	diag_draw_str(x, y, s, len, 0xcccccc);
 }
 
+static volatile int g_frozen;
+
 void gh_diag_redraw(void)
 {
+	if (g_frozen)
+		return;
 	char status[128];
 	int p = 0, row, y, i, nshow, skip;
 	int max_cols = diag_cols();
@@ -258,11 +262,18 @@ void gh_diag_set_video(u64 base, u64 row_bytes, u64 width, u64 height)
 	g_last_draw = 0;
 }
 
+/* Set after a panic report: keep it on screen instead of scrolling it off.
+ * Serial output is unaffected. */
+void gh_diag_freeze(void)
+{
+	g_frozen = 1;
+}
+
 void gh_diag_uart_char(int src, char c)
 {
 	unsigned char uc = (unsigned char)c;
 
-	if (c == '\r')
+	if (g_frozen || c == '\r')
 		return;
 	if (c == '\n') {
 		diag_push_line();

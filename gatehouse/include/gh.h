@@ -135,6 +135,7 @@ u64  gh_emulate_user_undef(u64 elr, u64 *regs);
 void gh_pac_begin_step(u64 pa, u64 va);
 void gh_pac_step_done(void);
 int  gh_guest_pa_el1(u64 va, u64 *pa);
+void gh_diag_freeze(void);
 int  gh_guest_pa_el0(u64 va, u64 *pa);
 int  gh_guest_pa_el1w(u64 va, u64 *pa);
 int  gh_guest_pa_el0w(u64 va, u64 *pa);
