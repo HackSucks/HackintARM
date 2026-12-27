@@ -66,9 +66,11 @@ void gh_log_capture_reset(void)
 
 void gh_uart_init(void)
 {
-	mmio_w32(PL011_BASE + UART_CR, 0);
-	/* wait for any in-flight transmission to drain */
+	/* Wait for any in-flight transmission to drain before disabling the
+	 * UART: on real PL011 hardware FR_BUSY stays set while the TX FIFO
+	 * holds bytes, and a disabled UART stops draining it. */
 	while (mmio_r32(PL011_BASE + UART_FR) & FR_BUSY) { }
+	mmio_w32(PL011_BASE + UART_CR, 0);
 	mmio_w32(PL011_BASE + UART_ICR, 0x7ff);
 	/* 24 MHz reference -> 115200 baud (QEMU ignores the divisors) */
 	mmio_w32(PL011_BASE + UART_IBRD, 13);
