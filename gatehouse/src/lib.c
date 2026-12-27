@@ -722,6 +722,18 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	static u32 hits[256];
 	u32 n;
 
+	/* WORKAROUND, not a fix: x25/x26 come back from processor_boot()
+	 * holding stale stack data.  Log them, restore processor_start()'s
+	 * two constants and emulate the replaced "mov w8, #1". */
+	if (id == 0x45u) {
+		gh_loghex("procstart x25 : ", regs[25]);
+		gh_loghex("procstart x26 : ", regs[26]);
+		regs[25] = 0xfffffe000ac4d000ull;
+		regs[26] = 0xfffffe000ac1a3c8ull;
+		regs[8] = 1;
+		return pc + 4;
+	}
+
 	if (id >= 256) {
 		return pc + 4;
 	}

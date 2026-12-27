@@ -1503,6 +1503,9 @@ static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
 	    0xfffffe000a88c3a8ull, 0x52800068u, 0x4d43u);
 	applied += patch_probe_va(img, span, m, "kpage_sme_rdsvl",
 	    0xfffffe000a88c3b4ull, 0x12003d08u, 0x4d44u);
+	/* WORKAROUND: processor_start(), just after processor_boot(). */
+	applied += patch_probe_va(img, span, m, "procstart_regs",
+	    0xfffffe0009f8c324ull, 0x52800028u, 0x4d45u);
 	applied += patch_probe_va(img, span, m, "panic",
 	    0xfffffe000a87d194ull, 0xd503237fu, 0x4dc8u);
 
