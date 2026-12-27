@@ -1848,13 +1848,33 @@ static void sh_arm_step(unsigned core, u64 tpa)
 	__asm__ volatile("isb" ::: "memory");
 }
 
+/*
+ * Resolve the faulting guest IPA.  HPFAR_EL2 is undefined for plain
+ * permission faults on real hardware, so walk the guest's stage-1 tables
+ * with AT S1E1R in that case (see lib.c's gh_fault_ipa).
+ */
+static u64 sh_fault_ipa(u64 esr, u64 far, u64 hpfar)
+{
+	u64 saved, par;
+
+	if ((esr & 0x3c) != 0x0c || (esr & (1u << 7)))
+		return ((hpfar & 0xfffffffff0ULL) << 8) | (far & 0xfffULL);
+	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
+	__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+	    : "=r"(par) : "r"(far));
+	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
+	if (par & 1)
+		return ~0ULL;
+	return (par & 0x0000fffffffff000ULL) | (far & 0xfffULL);
+}
+
 int gh_shadow_dabt(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs,
     u64 *ret_elr)
 {
 	u32 ec = (u32)(esr >> 26) & 0x3fu;
 	u32 iss = (u32)(esr & 0x1ffffffu);
-	u64 ipa = ((hpfar & 0xfffffffff0ULL) << 8) | (far & 0xfffULL);
-	u64 tpa = ipa & ~(SH_GUEST_PAGE - 1ULL);
+	u64 ipa = sh_fault_ipa(esr, far, hpfar);
+	u64 tpa;
 	u32 ns;
 	int removed = 0;
 	int handled = 0;
@@ -1863,6 +1883,9 @@ int gh_shadow_dabt(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs,
 		return 0;
 	if (!((iss >> 6) & 1u))		/* not a write */
 		return 0;
+	if (ipa == ~0ULL)
+		return 0;
+	tpa = ipa & ~(SH_GUEST_PAGE - 1ULL);
 	sh_lock_acquire();
 
 	ns = (u32)sh_snap_bindings(tpa, &removed);

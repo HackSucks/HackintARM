@@ -1409,6 +1409,30 @@ static u8 *gh_avp_cfg_ptr(u64 ipa)
 	return 0;
 }
 
+/*
+ * Resolve the faulting guest IPA.  HPFAR_EL2 is only guaranteed to hold the
+ * faulting IPA for translation faults (and S1PTW faults); for a plain
+ * permission fault (e.g. stage-2 execute-never or read-only) the register is
+ * undefined on real hardware, even though QEMU fills it in.  In that case
+ * walk the guest's stage-1 tables ourselves with AT S1E1R.
+ */
+static u64 gh_fault_ipa(u64 esr, u64 far, u64 hpfar)
+{
+	u64 saved, par;
+
+	/* HPFAR is valid unless this is a plain permission fault */
+	if ((esr & 0x3c) != 0x0c || (esr & (1u << 7)))
+		return ((hpfar & 0xfffffffff0ull) << 8) | (far & 0xfff);
+
+	__asm__ volatile("mrs %0, par_el1" : "=r"(saved));
+	__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
+	    : "=r"(par) : "r"(far));
+	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
+	if (par & 1)
+		return ~0ull;
+	return (par & 0x0000fffffffff000ull) | (far & 0xfff);
+}
+
 __attribute__((used))
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
@@ -1445,13 +1469,15 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	 * once, then runs native code -- there is no per-instruction trap.
 	 */
 	if (ec == ESR_EC_IABT_LOW) {
-		u64 ipa = ((hpfar & 0xfffffffff0ull) << 8) | (far & 0xfffull);
+		u64 ipa = gh_fault_ipa(esr, far, hpfar);
 		u64 pi = ipa & ~0xfffull;
 		u64 pv = far & ~0xfffull;
 		u64 spsr;
 		int user;
 		int w, x;
 
+		if (ipa == ~0ull)
+			return elr;
 		/*
 		 * Who may reach this page is decided by the exception level we
 		 * came from, not by the address: XNU executes its early text at
@@ -1690,14 +1716,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 	if (ec == ESR_EC_DABT_LOW) {
 		u32 iss = (u32)(esr & 0x1ffffffu);
-		/*
-		 * HPFAR_EL2.FIPA holds the faulting IPA's page in bits
-		 * [47:4] (bits [47:12] of the IPA), not at the IPA's own
-		 * bit positions, and FAR_EL2 supplies the 4 KiB offset.
-		 * With the 40-bit IPA this image uses, FIPA[35:4] is
-		 * IPA[39:12].
-		 */
-		u64 ipa = ((hpfar & 0xfffffffff0ull) << 8) | (far & 0xfffull);
+		u64 ipa = gh_fault_ipa(esr, far, hpfar);
 		u32 sas = (iss >> 22) & 3u;
 		u32 srt = (iss >> 16) & 0x1fu;
 		u64 size = 1ull << sas;
@@ -1705,6 +1724,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		int is_write = (int)((iss >> 6) & 1u);
 		u64 shadow_ret;
 
+		if (ipa == ~0ull)
+			return elr;
 		/*
 		 * A write to a shadow page-table page (or a lazily released
 		 * read-only table page) is handled by the shadow layer before
