@@ -429,7 +429,7 @@ gh_secondary_park:				/* x0 = CPU index */
 	isb
 	msr	cptr_el2, xzr
 	msr	hstr_el2, xzr
-	mov	x4, #3
+	mov	x4, #0x87		/* EL1PCTEN | EL1PCEN | event stream */
 	msr	cnthctl_el2, x4
 	msr	cntvoff_el2, xzr
 
@@ -778,7 +778,7 @@ gh_service_park:				/* x0 = core index */
 	isb
 	msr	cptr_el2, xzr
 	msr	hstr_el2, xzr
-	mov	x4, #3
+	mov	x4, #0x87		/* EL1PCTEN | EL1PCEN | event stream */
 	msr	cnthctl_el2, x4
 	msr	cntvoff_el2, xzr
 

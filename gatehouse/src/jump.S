@@ -161,7 +161,9 @@ gh_jump_to_kernel:
 	isb				/* E2H change takes effect here */
 	msr	cptr_el2, xzr
 	msr	hstr_el2, xzr
-	mov	x6, #3			/* EL1PCTEN | EL1PCEN */
+	/* EL1PCTEN | EL1PCEN | EVNTEN, EVNTI=8: a periodic event stream
+	 * (~9.5 us at 54 MHz) wakes early XNU cores sleeping in WFE. */
+	mov	x6, #0x87
 	msr	cnthctl_el2, x6
 	msr	cntvoff_el2, xzr
 
