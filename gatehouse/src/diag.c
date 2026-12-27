@@ -267,6 +267,10 @@ void gh_diag_uart_char(int src, char c)
 	if (c == '\n') {
 		diag_push_line();
 		g_dirty = 1;
+		if (src == 0 && g_fb_base) {
+			gh_diag_redraw();
+			gh_flush_range(g_fb_base, g_fb_row_bytes * 384);
+		}
 		return;
 	}
 	if (c == '\b') {

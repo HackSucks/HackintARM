@@ -2768,11 +2768,14 @@ static int load_and_jump(void)
 	gh_loghex("boot_args phys  : ", ba_phys);
 	gh_loghex("jump entry (PA) : ", img + (m.entry - m.link_base));
 
+	/* The image must be fetchable before we branch into it. */
+	make_range_executable(img, alloc_sz);
+
 	/* The virtual PCIe root complex must exist before gh_stage2_init(),
 	 * which leaves its ECAM out of the identity map. */
-	/* Last chance to write the stick: gh_pci_init() resets the xHCI that
-	 * UEFI is using, so no file I/O may follow it.  Then block firmware
-	 * timer callbacks (TPL_NOTIFY, never restored) from touching it. */
+	/* Last chance to write the stick and use Boot Services.  The board
+	 * drivers below reset the xHCI UEFI is using, and the handoff leaves
+	 * UEFI behind for good. */
 	gh_boot_stage(root, "7: resetting USB, then jumping to XNU");
 #if GH_MACHINE_BOARD
 	if (have_video && video.depth == 32 && video.base &&
@@ -2786,20 +2789,35 @@ static int load_and_jump(void)
 			gh_flush_range(video.base, video.row_bytes * fh);
 		}
 	}
-	if (BS->RaiseTPL)
-		((UINTN (EFIAPI *)(UINTN))BS->RaiseTPL)(16);
 #endif
-	gh_pci_init();
+	/*
+	 * UEFI is done.  Retry once because GetMemoryMap itself can allocate
+	 * and invalidate the map key; the second ExitBootServices uses the key
+	 * from the second map.  No Boot Services call is legal past here.
+	 */
+	{
+		static u8 map[131072] __attribute__((aligned(8)));
+		UINTN sz, key, dsz;
+		UINT32 ver;
+		EFI_STATUS s = 1;
 
-	/* The image must be fetchable before we branch into it. */
-	make_range_executable(img, alloc_sz);
-
-#ifdef GH_ATTACH_STALL_MS
-	if (BS->Stall) {
-		puts_("waiting for debugger attach...\n");
-		BS->Stall(GH_ATTACH_STALL_MS * 1000);
+		for (int i = 0; i < 2 && s; i++) {
+			sz = sizeof(map);
+			s = BS->GetMemoryMap(&sz,
+			    (EFI_MEMORY_DESCRIPTOR *)map, &key, &dsz, &ver);
+			if (!s)
+				s = BS->ExitBootServices(g_image_handle, key);
+		}
+		if (s) {
+			gh_loghex("ExitBootServices failed: ", s);
+			gh_diag_redraw();
+			for (;;) {}
+		}
+		__asm__ volatile("msr daifset, #0xf");
 	}
-#endif
+	gh_log("ExitBootServices ok\n");
+
+	gh_pci_init();
 
 	puts_("\n== transferring control to XNU ==\n\n");
 
