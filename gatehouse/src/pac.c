@@ -615,6 +615,29 @@ static int pac_compat_rewrite(u32 insn, u32 *out)
 }
 
 /*
+ * Apple's kernel accesses IMPLEMENTATION DEFINED CRn=15 system registers
+ * (e.g. `msr s3_4_c15_c1_4, x8` / `mrs x8, s3_4_c15_c1_4`) during early CPU
+ * setup.  QEMU's ARM model RAZ/WIs the whole CRn=15 IMPDEF space, but real
+ * Arm cores take UNDEFINED for these encodings at EL1.  None of them change
+ * architectural state the guest relies on here, so preserve QEMU's behaviour:
+ * writes become NOP, reads return zero.
+ */
+static int pac_impdef_rewrite(u32 insn, u32 *out)
+{
+	u32 rt = insn & 0x1fu;
+
+	if ((insn & 0xffd00000u) != 0xd5100000u)
+		return 0;
+	if (((insn >> 19) & 3u) != 3u || ((insn >> 12) & 0xfu) != 15u)
+		return 0;
+	if (insn & (1u << 21))		/* MRS xN, S3_<op1>_C15_... */
+		*out = 0xaa1f03e0u | rt;	/* mov xN, xzr */
+	else
+		*out = 0xd503201fu;		/* NOP */
+	return 1;
+}
+
+/*
  * Return the range-TLBI variant index and source register for a system
  * instruction word, or -1 when the word is not one of the range forms.
  * Variant bits: 0 = last-level only, 1 = all ASIDs, 2 = local (no IS).
@@ -851,7 +874,8 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 				continue;
 			}
 		}
-		if (pac_compat_rewrite(insn, &repl)) {
+		if (pac_compat_rewrite(insn, &repl) ||
+		    pac_impdef_rewrite(insn, &repl)) {
 			pac_wr32(page + off, repl);
 			g_compat_rewritten++;
 			changed++;
@@ -960,7 +984,7 @@ int gh_pac_rewrite_page(u64 pa, u64 va, int is_user)
 
 	g_pac_pages++;
 	g_pac_rewritten += (u64)changed;
-	if (g_pac_pages <= 8 || (g_pac_pages & 0x3ffu) == 0) {
+	if (g_pac_pages <= 16 || (g_pac_pages & 0x3ffu) == 0) {
 		gh_uart_puts("pac: page ");
 		gh_uart_puthex(vpage);
 		gh_uart_puts(" rewrites=");

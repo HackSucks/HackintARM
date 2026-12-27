@@ -1240,6 +1240,31 @@ static int patch_probe_symbol(u8 *img, u64 span, const gh_macho *m,
 	return 1;
 }
 
+static int patch_probe_va(u8 *img, u64 span, const gh_macho *m,
+    const char *name, u64 va, u32 expected, u32 imm)
+{
+	u64 off;
+
+	if (va < m->link_base || va - m->link_base + 4 > span) {
+		gh_uart_puts("probe: ");
+		gh_uart_puts(name);
+		gh_uart_puts(" outside image\n");
+		return 0;
+	}
+	off = va - m->link_base;
+	if (rd32(img + off) != expected) {
+		gh_uart_puts("probe: ");
+		gh_uart_puts(name);
+		gh_uart_puts(" unexpected instruction, left alone\n");
+		return 0;
+	}
+	wr32(img + off, ARM64_HVC(imm));
+	gh_uart_puts("probe: ");
+	gh_uart_puts(name);
+	gh_uart_puts(" armed\n");
+	return 1;
+}
+
 /*
  * The default-fb helper stores width/height/flag back into the object at
  * the gate, so those `this` offsets have to move with the structure.  Read
@@ -1377,6 +1402,107 @@ static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
 	applied += patch_probe_symbol(img, span, m, "create_default_fb_force",
 	    "__ZN25IOMobileFramebufferLegacy25create_default_fb_surfaceEv",
 	    0x36000008u, 0xfff8001fu, 0x80, 0x4d18u);
+
+	/*
+	 * Temporary path probes for the early kernel-collection code on page
+	 * 0xfffffe000a88b000 (freeze right after this page is rewritten on
+	 * Pi 5).  Each replaces a simple instruction with HVC and lib.c
+	 * emulates it, returning to the next instruction (or branch target).
+	 */
+	applied += patch_probe_va(img, span, m, "kpage_entry",
+	    0xfffffe000a88b468ull, 0xaa0003f3u, 0x4d0du);
+	applied += patch_probe_va(img, span, m, "kpage_fallback",
+	    0xfffffe000a88b580ull, 0xaa1603e0u, 0x4d0eu);
+	applied += patch_probe_va(img, span, m, "kpage_fileset",
+	    0xfffffe000a88b5a8ull, 0xcb0e02d4u, 0x4d0fu);
+	applied += patch_probe_va(img, span, m, "kpage_cmdscan",
+	    0xfffffe000a88b5f0ull, 0x8b0802cdu, 0x4d10u);
+	applied += patch_probe_va(img, span, m, "kpage_loop",
+	    0xfffffe000a88bb24ull, 0xd2800008u, 0x4d11u);
+	applied += patch_probe_va(img, span, m, "kpage_branch",
+	    0xfffffe000a88bc54ull, 0x1400011du, 0x4d12u);
+	applied += patch_probe_va(img, span, m, "kpage_next",
+	    0xfffffe000a88c0c8ull, 0xb4ffa9acu, 0x4d13u);
+	applied += patch_probe_va(img, span, m, "kpage_nofileset",
+	    0xfffffe000a88b5fcull, 0x52800020u, 0x4d14u);
+	applied += patch_probe_va(img, span, m, "kpage_a0d8",
+	    0xfffffe000a0d8d48ull, 0x5280000du, 0x4d15u);
+	applied += patch_probe_va(img, span, m, "kpage_a0d8_loop",
+	    0xfffffe000a0d8d98ull, 0x110005adu, 0x4d16u);
+	applied += patch_probe_va(img, span, m, "kpage_a0d8_exit",
+	    0xfffffe000a0d9228ull, 0xb4000042u, 0x4d20u);
+	applied += patch_probe_va(img, span, m, "kpage_a0d8_ret",
+	    0xfffffe000a0d9280ull, 0xd65f03c0u, 0x4d21u);
+	applied += patch_probe_va(img, span, m, "kpage_after_a0d8",
+	    0xfffffe000a88b644ull, 0xaa1503e0u, 0x4d22u);
+	applied += patch_probe_va(img, span, m, "kpage_a6d7_enter",
+	    0xfffffe000a6d7900ull, 0xaa0003f3u, 0x4d23u);
+	applied += patch_probe_va(img, span, m, "kpage_a6d7_ret",
+	    0xfffffe000a6d7a20ull, 0xd65f03c0u, 0x4d24u);
+	applied += patch_probe_va(img, span, m, "kpage_after_a6d7",
+	    0xfffffe000a88b64cull, 0xd0fe8a08u, 0x4d25u);
+	applied += patch_probe_va(img, span, m, "kpage_after_loop",
+	    0xfffffe000a88b724ull, 0xb0fe8134u, 0x4d26u);
+	applied += patch_probe_va(img, span, m, "kpage_after_memset",
+	    0xfffffe000a88b764ull, 0xd0002208u, 0x4d27u);
+	applied += patch_probe_va(img, span, m, "kpage_after_hvc",
+	    0xfffffe000a88b80cull, 0xd0fe8588u, 0x4d28u);
+	applied += patch_probe_va(img, span, m, "kpage_after_actlr",
+	    0xfffffe000a88b85cull, 0x9276f900u, 0x4d29u);
+	applied += patch_probe_va(img, span, m, "kpage_after_cpufn",
+	    0xfffffe000a88b864ull, 0x52800028u, 0x4d2au);
+	applied += patch_probe_va(img, span, m, "kpage_cpufn_br",
+	    0xfffffe000a88b890ull, 0x350000a8u, 0x4d2bu);
+	applied += patch_probe_va(img, span, m, "kpage_before_call",
+	    0xfffffe000a88b8c8ull, 0x528001c8u, 0x4d2cu);
+	applied += patch_probe_va(img, span, m, "kpage_pre_a0e5",
+	    0xfffffe000a88b8dcull, 0xd503201fu, 0x4d2du);
+	applied += patch_probe_va(img, span, m, "kpage_post_a0e5",
+	    0xfffffe000a88b8e4ull, 0xd0fe8588u, 0x4d2eu);
+	applied += patch_probe_va(img, span, m, "kpage_post_9f0c",
+	    0xfffffe000a88b9f4ull, 0xb0ffc310u, 0x4d2fu);
+	applied += patch_probe_va(img, span, m, "kpage_post_a0ec",
+	    0xfffffe000a88ba2cull, 0xb0fe3ea1u, 0x4d30u);
+	applied += patch_probe_va(img, span, m, "kpage_post_a0a6",
+	    0xfffffe000a88ba4cull, 0x52800200u, 0x4d31u);
+	applied += patch_probe_va(img, span, m, "kpage_call1",
+	    0xfffffe000a88ba54ull, 0x97f0be6du, 0x4d32u);
+	applied += patch_probe_va(img, span, m, "kpage_call2",
+	    0xfffffe000a88ba58ull, 0x97ffd982u, 0x4d33u);
+	applied += patch_probe_va(img, span, m, "kpage_call3",
+	    0xfffffe000a88ba5cull, 0x97dd0b90u, 0x4d34u);
+	applied += patch_probe_va(img, span, m, "kpage_call4",
+	    0xfffffe000a88ba60ull, 0x97e1270du, 0x4d35u);
+	applied += patch_probe_va(img, span, m, "kpage_call5",
+	    0xfffffe000a88ba64ull, 0x97dbfc56u, 0x4d36u);
+	applied += patch_probe_va(img, span, m, "kpage_post_calls",
+	    0xfffffe000a88ba6cull, 0xd0fe4101u, 0x4d37u);
+	applied += patch_probe_va(img, span, m, "kpage_post_pan",
+	    0xfffffe000a88bdf8ull, 0xd0fe42a1u, 0x4d38u);
+	applied += patch_probe_va(img, span, m, "kpage_post_cfg1",
+	    0xfffffe000a88be18ull, 0xb0fe3ea1u, 0x4d39u);
+	applied += patch_probe_va(img, span, m, "kpage_post_cfg2",
+	    0xfffffe000a88be38ull, 0xb0fe3ea1u, 0x4d3au);
+	applied += patch_probe_va(img, span, m, "kpage_post_cfg3",
+	    0xfffffe000a88be60ull, 0xd0fe8129u, 0x4d3bu);
+	applied += patch_probe_va(img, span, m, "kpage_post_daec",
+	    0xfffffe000a88bea4ull, 0xd0fe8a08u, 0x4d3cu);
+	applied += patch_probe_va(img, span, m, "kpage_post_a83c",
+	    0xfffffe000a88bec8ull, 0xaa0003f3u, 0x4d3du);
+	applied += patch_probe_va(img, span, m, "kpage_post_c908",
+	    0xfffffe000a88bf08ull, 0x90fe8734u, 0x4d3eu);
+	applied += patch_probe_va(img, span, m, "kpage_post_c09c",
+	    0xfffffe000a88c024ull, 0xb0ffc110u, 0x4d3fu);
+	applied += patch_probe_va(img, span, m, "kpage_post_d92c",
+	    0xfffffe000a88c060ull, 0x90fe8588u, 0x4d40u);
+	applied += patch_probe_va(img, span, m, "kpage_before_loop",
+	    0xfffffe000a88c0acull, 0x52805688u, 0x4d41u);
+	applied += patch_probe_va(img, span, m, "kpage_sme_cpacr",
+	    0xfffffe000a88c38cull, 0x9266f508u, 0x4d42u);
+	applied += patch_probe_va(img, span, m, "kpage_sme_smcr",
+	    0xfffffe000a88c3a8ull, 0x52800068u, 0x4d43u);
+	applied += patch_probe_va(img, span, m, "kpage_sme_rdsvl",
+	    0xfffffe000a88c3b4ull, 0x12003d08u, 0x4d44u);
 
 	return applied;
 }

@@ -437,22 +437,40 @@ void gh_stage2_init(void)
  * makes the page writable and execute-never again, and the next fetch
  * re-patches the new contents.  Normal read-only text never faults.
  */
-#define S2_DESC_PA_MASK_2M  (~(S2_BLOCK_2M - 1))
-#define S2_DESC_PA_MASK_1G  (~(S2_BLOCK_1G - 1))
-#define S2_DESC_LOW_2M      (S2_BLOCK_2M - 1)
-#define S2_DESC_LOW_1G      (S2_BLOCK_1G - 1)
+/* Stage-2 output addresses are bits [47:12].  Split blocks must carry every
+ * non-address attribute (notably XN at bit 54) into the new table entries;
+ * only the faulted page may become executable later. */
+#define S2_DESC_PA_MASK     0x0000fffffffff000ull
+#define S2_DESC_PA_MASK_2M  (S2_DESC_PA_MASK & ~(S2_BLOCK_2M - 1))
+#define S2_DESC_PA_MASK_1G  (S2_DESC_PA_MASK & ~(S2_BLOCK_1G - 1))
+#define S2_DESC_ATTR_MASK   (~(S2_DESC_PA_MASK | 3ull))
 
 static u64 *s2_root(void)
 {
 	return gh_sched_guest() == GH_VC_SVC ? s2_l1_svc : s2_l1;
 }
 
+/*
+ * Broadcast TLBI completion on this Cortex-A76 r4p1 is affected by
+ * CVE-2025-10263 (Arm erratum 4193800, "Broken broadcast TLBI completion"):
+ * a DSB after a broadcast TLBI can complete before earlier invalidations are
+ * observed.  Linux mitigates it with ARM64_WORKAROUND_REPEAT_TLBI_SYNC by
+ * issuing one more arbitrary broadcast TLBI + DSB after the flush.  Do the
+ * same unconditionally; it is harmless on cores without the erratum.
+ */
+static void s2_tlbi_sync(void)
+{
+	__asm__ volatile("dsb ish\n"
+			 "tlbi vmalle1is\n"
+			 "dsb ish\n"
+			 "isb\n" ::: "memory");
+}
+
 static void s2_flush_all(void)
 {
 	__asm__ volatile("dsb ish\n"
-			 "tlbi vmalls12e1is\n"
-			 "dsb ish\n"
-			 "isb\n" ::: "memory");
+			 "tlbi vmalls12e1is\n" ::: "memory");
+	s2_tlbi_sync();
 }
 
 /* Changing a stage-2 leaf permission also needs the combined stage-1+stage-2
@@ -475,8 +493,8 @@ static void s2_flush_ipa_list(const u64 *ipas, u32 n)
 	}
 	__asm__ volatile("dsb ish\n"
 			 "tlbi vmalle1is\n"
-			 "dsb ish\n"
-			 "isb\n" ::: "memory");
+			 "dsb ish\n" ::: "memory");
+	s2_tlbi_sync();
 }
 
 static void s2_flush_ipa(u64 ipa)
@@ -507,12 +525,18 @@ static u64 *s2_page_entry_root(u64 *root, u64 ipa)
 			return 0;
 		}
 		base = e & S2_DESC_PA_MASK_1G;
-		attr = (e & S2_DESC_LOW_1G) & ~3ull;
+		attr = e & S2_DESC_ATTR_MASK;
 		for (i = 0; i < S2_ENTRIES; i++)
 			l2[i] = (base + (u64)i * S2_BLOCK_2M) |
 				attr | S2_DESC_VALID;
-		root[i1] = (u64)l2 | S2_DESC_TABLE;
+		/* Break-before-make: publish the new table contents first, then
+		 * invalidate the live block, flush stale stage-2 translations,
+		 * and only then link the table. */
+		__asm__ volatile("dsb ishst" ::: "memory");
+		root[i1] = 0;
 		s2_flush_all();
+		root[i1] = (u64)l2 | S2_DESC_TABLE;
+		__asm__ volatile("dsb ishst\n\tisb" ::: "memory");
 	} else {
 		return 0;
 	}
@@ -527,12 +551,15 @@ static u64 *s2_page_entry_root(u64 *root, u64 ipa)
 			return 0;
 		}
 		base = e & S2_DESC_PA_MASK_2M;
-		attr = (e & S2_DESC_LOW_2M) & ~3ull;
+		attr = e & S2_DESC_ATTR_MASK;
 		for (i = 0; i < S2_ENTRIES; i++)
 			l3[i] = (base + (u64)i * S2_PAGE_4K) |
 				attr | S2_DESC_PAGE;
-		l2[i2] = (u64)l3 | S2_DESC_TABLE;
+		__asm__ volatile("dsb ishst" ::: "memory");
+		l2[i2] = 0;
 		s2_flush_all();
+		l2[i2] = (u64)l3 | S2_DESC_TABLE;
+		__asm__ volatile("dsb ishst\n\tisb" ::: "memory");
 	} else {
 		return 0;
 	}

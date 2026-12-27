@@ -549,16 +549,59 @@ static void gh_log_exit_reason(u64 *regs)
 	gh_uart_puts("\"\n");
 }
 
+static u64 gh_probe_adrp(u64 pc, u32 insn)
+{
+	u64 immlo = (insn >> 29) & 3u;
+	u64 immhi = (insn >> 5) & 0x7ffffu;
+	i64 imm = (i64)((immhi << 2) | immlo);
+
+	if (imm & (1ll << 20))
+		imm -= 1ll << 21;
+	return (pc & ~0xfffull) + ((u64)imm << 12);
+}
+
+static u64 gh_probe_bl(u64 pc, u32 insn, u64 *regs)
+{
+	u32 imm = insn & 0x03ffffffu;
+	i64 off;
+
+	if (imm & 0x02000000u)
+		imm |= 0xfc000000u;
+	off = (i64)(int)imm * 4;
+	regs[30] = pc + 4;
+	return pc + (u64)off;
+}
+
 static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 {
-	static u32 hits[32];
+	static u32 hits[256];
 	u32 n;
 
-	if (id >= 32) {
+	if (id >= 256) {
 		return pc + 4;
 	}
 	n = ++hits[id];
-	if (n <= 24) {
+	if ((id == 22 || id >= 32)) {
+		if (n <= 2) {
+			gh_uart_puts("kprobe ");
+			gh_uart_putdec(id);
+			gh_uart_puts(" pc=");
+			gh_uart_puthex(pc);
+			if (n > 1) {
+				gh_uart_puts(" n=");
+				gh_uart_putdec(n);
+			}
+			gh_uart_putc('\n');
+		}
+	} else if (id >= 13 && id <= 21) {
+		if (n <= 24) {
+			gh_uart_puts("kprobe ");
+			gh_uart_putdec(id);
+			gh_uart_puts(" pc=");
+			gh_uart_puthex(pc);
+			gh_uart_putc('\n');
+		}
+	} else if (n <= 24) {
 		gh_uart_puts("probe ");
 		gh_uart_putdec(id);
 		gh_uart_puts(" at ");
@@ -646,6 +689,142 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 		break;
 	case 30:			/* AES: sub w8,w8,#1 after getPhysicalAddress */
 		regs[8] = (u32)((u32)regs[8] - 1u);
+		break;
+	/* Temporary probes along the 0xa88b000 -> 0xa88c0c8 path. */
+	case 13:			/* 0xa88b468: mov x19, x0 */
+		regs[19] = regs[0];
+		break;
+	case 14:			/* 0xa88b580: mov x0, x22 */
+		regs[0] = regs[22];
+		break;
+	case 15:			/* 0xa88b5a8: sub x20, x22, x14 */
+		regs[20] = regs[22] - regs[14];
+		break;
+	case 16:			/* 0xa88b5f0: add x13, x22, x8 */
+		regs[13] = regs[22] + regs[8];
+		break;
+	case 17:			/* 0xa88bb24: mov x8, #0 */
+		regs[8] = 0;
+		break;
+	case 18:			/* 0xa88bc54: b 0xa88c0c8 */
+		return 0xfffffe000a88c0c8ull;
+	case 19:			/* 0xa88c0c8: cbz x12, 0xa88b5fc */
+		if (regs[12] == 0)
+			return 0xfffffe000a88b5fcull;
+		break;
+	case 20:			/* 0xa88b5fc: mov w0, #1 */
+		regs[0] = 1;
+		break;
+	case 21:			/* 0xa0d8d48: mov w13, #0 */
+		regs[13] = 0;
+		break;
+	case 22:			/* 0xa0d8d98: add w13, w13, #1 */
+		regs[13] = (u32)((u32)regs[13] + 1u);
+		break;
+	case 32:			/* 0xa0d9228: cbz x2, 0xa0d9230 */
+		if (regs[2] == 0)
+			return 0xfffffe000a0d9230ull;
+		break;
+	case 33:			/* 0xa0d9280: ret */
+		return regs[30];
+	case 34:			/* 0xa88b644: mov x0, x21 */
+		regs[0] = regs[21];
+		break;
+	case 35:			/* 0xa6d7900: mov x19, x0 */
+		regs[19] = regs[0];
+		break;
+	case 36:			/* 0xa6d7a20: ret */
+		return regs[30];
+	case 37:			/* 0xa88b64c: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0xd0fe8a08u);
+		break;
+	case 38:			/* 0xa88b724: adrp x20 */
+		regs[20] = gh_probe_adrp(pc, 0xb0fe8134u);
+		break;
+	case 39:			/* 0xa88b764: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0xd0002208u);
+		break;
+	case 40:			/* 0xa88b80c: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0xd0fe8588u);
+		break;
+	case 41:			/* 0xa88b85c: and x0, x8, #~0x200 */
+		regs[0] = regs[8] & ~0x200ull;
+		break;
+	case 42:			/* 0xa88b864: mov w8, #1 */
+		regs[8] = 1;
+		break;
+	case 43:			/* 0xa88b890: cbnz w8, 0xa88b8a4 */
+		if ((u32)regs[8] != 0)
+			return 0xfffffe000a88b8a4ull;
+		break;
+	case 44:			/* 0xa88b8c8: mov w8, #0xe */
+		regs[8] = 0xe;
+		break;
+	case 45:			/* 0xa88b8dc: nop */
+		break;
+	case 46:			/* 0xa88b8e4: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0xd0fe8588u);
+		break;
+	case 47:			/* 0xa88b9f4: adrp x16 */
+		regs[16] = gh_probe_adrp(pc, 0xb0ffc310u);
+		break;
+	case 48:			/* 0xa88ba2c: adrp x1 */
+		regs[1] = gh_probe_adrp(pc, 0xb0fe3ea1u);
+		break;
+	case 49:			/* 0xa88ba4c: mov w0, #0x10 */
+		regs[0] = 0x10;
+		break;
+	case 50:			/* 0xa88ba54: bl 0xa4bb408 */
+		return gh_probe_bl(pc, 0x97f0be6du, regs);
+	case 51:			/* 0xa88ba58: bl 0xa882060 */
+		return gh_probe_bl(pc, 0x97ffd982u, regs);
+	case 52:			/* 0xa88ba5c: bl 0x9fce89c */
+		return gh_probe_bl(pc, 0x97dd0b90u, regs);
+	case 53:			/* 0xa88ba60: bl 0xa0d5694 */
+		return gh_probe_bl(pc, 0x97e1270du, regs);
+	case 54:			/* 0xa88ba64: bl 0x9f8abbc */
+		return gh_probe_bl(pc, 0x97dbfc56u, regs);
+	case 55:			/* 0xa88ba6c: adrp x1 */
+		regs[1] = gh_probe_adrp(pc, 0xd0fe4101u);
+		break;
+	case 56:			/* 0xa88bdf8: adrp x1 */
+		regs[1] = gh_probe_adrp(pc, 0xd0fe42a1u);
+		break;
+	case 57:			/* 0xa88be18: adrp x1 */
+		regs[1] = gh_probe_adrp(pc, 0xb0fe3ea1u);
+		break;
+	case 58:			/* 0xa88be38: adrp x1 */
+		regs[1] = gh_probe_adrp(pc, 0xb0fe3ea1u);
+		break;
+	case 59:			/* 0xa88be60: adrp x9 */
+		regs[9] = gh_probe_adrp(pc, 0xd0fe8129u);
+		break;
+	case 60:			/* 0xa88bea4: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0xd0fe8a08u);
+		break;
+	case 61:			/* 0xa88bec8: mov x19, x0 */
+		regs[19] = regs[0];
+		break;
+	case 62:			/* 0xa88bf08: adrp x20 */
+		regs[20] = gh_probe_adrp(pc, 0x90fe8734u);
+		break;
+	case 63:			/* 0xa88c024: adrp x16 */
+		regs[16] = gh_probe_adrp(pc, 0xb0ffc110u);
+		break;
+	case 64:			/* 0xa88c060: adrp x8 */
+		regs[8] = gh_probe_adrp(pc, 0x90fe8588u);
+		break;
+	case 65:			/* 0xa88c0ac: mov w8, #0x2b4 */
+		regs[8] = 0x2b4;
+		break;
+	case 66:			/* 0xa88c38c: and x8, x8, #~0x3000000 */
+		regs[8] = regs[8] & 0xfffffffffcffffffull;
+		break;
+	case 67:			/* 0xa88c3a8: mov w8, #3 */
+		regs[8] = 3;
+		break;
+	case 68:			/* 0xa88c3b4: and w8, w8, #0xffff */
+		regs[8] = (u32)regs[8] & 0xffffu;
 		break;
 	case 28:			/* threadsignal: thread in x0, signum in x1 */
 		{
@@ -1416,10 +1595,12 @@ static u8 *gh_avp_cfg_ptr(u64 ipa)
  * undefined on real hardware, even though QEMU fills it in.  In that case
  * walk the guest's stage-1 tables ourselves with AT S1E1R.
  */
-static u64 gh_fault_ipa(u64 esr, u64 far, u64 hpfar)
+static u64 gh_fault_ipa_ex(u64 esr, u64 far, u64 hpfar, u64 *par_out)
 {
 	u64 saved, par;
 
+	if (par_out)
+		*par_out = 0;
 	/* HPFAR is valid unless this is a plain permission fault */
 	if ((esr & 0x3c) != 0x0c || (esr & (1u << 7)))
 		return ((hpfar & 0xfffffffff0ull) << 8) | (far & 0xfff);
@@ -1428,9 +1609,27 @@ static u64 gh_fault_ipa(u64 esr, u64 far, u64 hpfar)
 	__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1"
 	    : "=r"(par) : "r"(far));
 	__asm__ volatile("msr par_el1, %0" :: "r"(saved));
+	if (par_out)
+		*par_out = par;
 	if (par & 1)
 		return ~0ull;
 	return (par & 0x0000fffffffff000ull) | (far & 0xfff);
+}
+
+/* One compact line for the HDMI diagnostic panel. */
+static void gh_log_fault_diag(const char *tag, u64 esr, u64 far, u64 hpfar,
+    u64 par)
+{
+	gh_uart_puts(tag);
+	gh_uart_puts(" f=");
+	gh_uart_puthex(far);
+	gh_uart_puts(" e=");
+	gh_uart_puthex(esr);
+	gh_uart_puts(" h=");
+	gh_uart_puthex(hpfar);
+	gh_uart_puts(" p=");
+	gh_uart_puthex(par);
+	gh_uart_putc('\n');
 }
 
 __attribute__((used))
@@ -1469,15 +1668,65 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 	 * once, then runs native code -- there is no per-instruction trap.
 	 */
 	if (ec == ESR_EC_IABT_LOW) {
-		u64 ipa = gh_fault_ipa(esr, far, hpfar);
+		u64 par;
+		u64 ipa = gh_fault_ipa_ex(esr, far, hpfar, &par);
 		u64 pi = ipa & ~0xfffull;
 		u64 pv = far & ~0xfffull;
 		u64 spsr;
 		int user;
 		int w, x;
 
-		if (ipa == ~0ull)
+		if (ipa == ~0ull) {
+			static u64 last_far;
+			static u32 diag, same;
+			if (gh_sched_guest() != GH_VC_SVC) {
+				if (far != last_far) {
+					last_far = far;
+					same = 0;
+				}
+				if (same < 4 && diag < 32) {
+					same++;
+					diag++;
+					gh_log_fault_diag("IABT! ", esr, far,
+					    hpfar, par);
+				}
+			}
 			return elr;
+		}
+		{
+			static u64 last_pi;
+			static u32 same_pi;
+			if (pi == last_pi) {
+				if (++same_pi <= 4) {
+					gh_uart_puts("iabt rep pi=");
+					gh_uart_puthex(pi);
+					gh_uart_puts(" far=");
+					gh_uart_puthex(far);
+					gh_uart_puts(" elr=");
+					gh_uart_puthex(elr);
+					gh_uart_putc('\n');
+				}
+			} else {
+				last_pi = pi;
+				same_pi = 0;
+			}
+		}
+		if (gh_sched_guest() != GH_VC_SVC &&
+		    (pv == 0xfffffe000a88b000ull ||
+		     pv == 0xfffffe000a88c000ull ||
+		     pv == 0xfffffe000a83a000ull ||
+		     pv == 0xfffffe000a0d8000ull ||
+		     pv == 0xfffffe000a0d9000ull ||
+		     pv == 0xfffffe000a6d7000ull)) {
+			static u64 last_far;
+			static u32 diag;
+			if (far != last_far && diag < 16) {
+				last_far = far;
+				diag++;
+				gh_log_fault_diag("iabt  ", esr, far, hpfar,
+				    par);
+			}
+		}
 		/*
 		 * Who may reach this page is decided by the exception level we
 		 * came from, not by the address: XNU executes its early text at
@@ -1500,7 +1749,26 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			(void)gh_stage2_page_set(pi, 1, 1);
 		} else {
 			(void)gh_pac_rewrite_page(pi, pv, user);
-			(void)gh_stage2_page_set(pi, 0, 1);
+		}
+		{
+			int rc = gh_sched_guest() == GH_VC_SVC ? 0 :
+			    gh_stage2_page_set(pi, 0, 1);
+
+			if (rc != 0 ||
+			    pv == 0xfffffe000a88b000ull ||
+			    pv == 0xfffffe000a88c000ull ||
+			    pv == 0xfffffe000a83a000ull ||
+			    pv == 0xfffffe000a0d8000ull ||
+			    pv == 0xfffffe000a0d9000ull ||
+			    pv == 0xfffffe000a6d7000ull) {
+				gh_uart_puts("iabt ok pi=");
+				gh_uart_puthex(pi);
+				gh_uart_puts(" pv=");
+				gh_uart_puthex(pv);
+				gh_uart_puts(" rc=");
+				gh_uart_puthex((u64)(i64)rc);
+				gh_uart_putc('\n');
+			}
 		}
 		return elr;
 	}
@@ -1716,7 +1984,8 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 	if (ec == ESR_EC_DABT_LOW) {
 		u32 iss = (u32)(esr & 0x1ffffffu);
-		u64 ipa = gh_fault_ipa(esr, far, hpfar);
+		u64 par;
+		u64 ipa = gh_fault_ipa_ex(esr, far, hpfar, &par);
 		u32 sas = (iss >> 22) & 3u;
 		u32 srt = (iss >> 16) & 0x1fu;
 		u64 size = 1ull << sas;
@@ -1724,8 +1993,23 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		int is_write = (int)((iss >> 6) & 1u);
 		u64 shadow_ret;
 
-		if (ipa == ~0ull)
+		if (ipa == ~0ull) {
+			static u64 last_far;
+			static u32 diag, same;
+			if (gh_sched_guest() != GH_VC_SVC) {
+				if (far != last_far) {
+					last_far = far;
+					same = 0;
+				}
+				if (same < 4 && diag < 32) {
+					same++;
+					diag++;
+					gh_log_fault_diag("DABT! ", esr, far,
+					    hpfar, par);
+				}
+			}
 			return elr;
+		}
 		/*
 		 * A write to a shadow page-table page (or a lazily released
 		 * read-only table page) is handled by the shadow layer before
@@ -1750,7 +2034,21 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 			if (gh_stage2_page_state(page, &w, &x) == 0 &&
 			    !w && x) {
-				if ((elr & ~0xfffull) == (far & ~0xfffull)) {
+				static u32 wr_diag;
+				int self = (elr & ~0xfffull) ==
+				    (far & ~0xfffull);
+
+				if (wr_diag < 8) {
+					wr_diag++;
+					gh_uart_puts("dabt wr page=");
+					gh_uart_puthex(page);
+					gh_uart_puts(" elr=");
+					gh_uart_puthex(elr);
+					gh_uart_puts(" self=");
+					gh_uart_putdec((u64)self);
+					gh_uart_putc('\n');
+				}
+				if (self) {
 					(void)gh_stage2_page_set(page, 1, 1);
 					gh_pac_begin_step(page, far & ~0xfffull);
 				} else {
