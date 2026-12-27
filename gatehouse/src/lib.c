@@ -602,6 +602,41 @@ static void gh_report_hex(const char *tag, u64 v)
 	gh_uart_puthex(v);
 }
 
+/* State of the caller's stack at the last CPU_ON, printed on panic. */
+static u64 gh_rel_sp, gh_rel_slot, gh_rel_bt[9];
+
+static void gh_record_release(u64 *regs)
+{
+	u64 spsr, sp, fp = regs[29], v, w;
+	u32 i;
+
+	__asm__ volatile("mrs %0, spsr_el2" : "=r"(spsr));
+	if ((spsr & 0xfu) == 4u)
+		__asm__ volatile("mrs %0, sp_el0" : "=r"(sp));
+	else
+		__asm__ volatile("mrs %0, sp_el1" : "=r"(sp));
+	gh_rel_sp = sp;
+	gh_rel_slot = 0;
+	/* Where are processor_start()'s x26/x25 saved right now? */
+	for (i = 0; i < 512u; i++) {
+		if (gh_guest_rd64(sp + 8u * i, &v) != 0 ||
+		    gh_guest_rd64(sp + 8u * i + 8u, &w) != 0)
+			break;
+		if (v == 0xfffffe000ac1a3c8ull && w == 0xfffffe000ac4d000ull) {
+			gh_rel_slot = sp + 8u * i;
+			break;
+		}
+	}
+	for (i = 0; i < 9u; i++) {
+		gh_rel_bt[i] = 0;
+		if (gh_guest_rd64(fp + 8u, &v) != 0 ||
+		    gh_guest_rd64(fp, &w) != 0)
+			continue;
+		gh_rel_bt[i] = v;
+		fp = w;
+	}
+}
+
 /*
  * XNU's panic() on entry: x0 is the format string, its variadic arguments
  * are on the stack (Apple's arm64 ABI), x30 is the caller and x29 heads the
@@ -654,6 +689,22 @@ static void gh_panic_report(u64 *regs)
 		gh_report_hex("  ", w);
 		gh_uart_putc('\n');
 	}
+	/* Lock panics pass the thread second; XNU keeps its ctid at 0x4e8. */
+	if (gh_guest_rd64(sp + 8u, &v) == 0 &&
+	    gh_guest_rd64(v + 0x4e8u, &w) == 0) {
+		gh_report_hex("ctid: ", (u32)w);
+		gh_uart_putc('\n');
+	}
+	/* Untouched between processor_start()'s release and this hook:
+	 * x2 = owner value the release saw, x24-x26 = its pointers. */
+	gh_report_hex("x2=", regs[2]);
+	gh_report_hex(" x19=", regs[19]);
+	gh_report_hex("\nx24=", regs[24]);
+	gh_report_hex(" x25=", regs[25]);
+	gh_report_hex("\nx26=", regs[26]);
+	if (gh_guest_rd64(regs[25] + 0x3a0u, &v) == 0)
+		gh_report_hex(" flag=", (u32)v);
+	gh_uart_putc('\n');
 	fp = regs[29];
 	for (i = 0; i < 12u; i++) {
 		if (gh_guest_rd64(fp + 8u, &v) != 0 ||
@@ -666,15 +717,10 @@ static void gh_panic_report(u64 *regs)
 			break;
 		fp = w;
 	}
-	/* Fallback if the frame chain is unreadable: kernel text addresses
-	 * lying on the stack. */
-	for (i = 0, w = 0; i < 128u && w < 12u; i++) {
-		if (gh_guest_rd64(sp + 8u * i, &v) != 0)
-			break;
-		if (v < 0xfffffe0007fb4000ull || v >= 0xfffffe000a8ac000ull)
-			continue;
-		gh_report_hex(w % 3u ? "  " : "\nstk: ", v);
-		w++;
+	gh_report_hex("\nrel sp=", gh_rel_sp);
+	gh_report_hex(" slot=", gh_rel_slot);
+	for (i = 0; i < 9u; i++) {
+		gh_report_hex(i % 3u ? "  " : "\nrel: ", gh_rel_bt[i]);
 	}
 	gh_uart_puts("\n-- halted; photograph this --\n");
 }
@@ -1060,6 +1106,7 @@ static i64 gh_psci(u64 *regs)
 			return -4;		/* already released */
 		if (gh_has_pauth)
 			gh_capture_pac_keys();
+		gh_record_release(regs);
 		gh_secondary_args[idx].entry = arg1;
 		gh_secondary_args[idx].context = arg2;
 		/* Store-release the latch: the parked CPU must see the entry,

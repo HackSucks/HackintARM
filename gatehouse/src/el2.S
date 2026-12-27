@@ -463,6 +463,10 @@ gh_secondary_park:				/* x0 = CPU index */
 	ldr	x4, [x4, :lo12:gh_s2_vtcr]
 	msr	vtcr_el2, x4
 	isb
+	/* SCTLR_EL1 is not defined after CPU_ON: enter XNU with the
+	 * MMU and caches off, as the boot CPU does in jump.S. */
+	msr	sctlr_el1, xzr
+	isb
 	tlbi	vmalls12e1is
 	dsb	ish
 	isb
