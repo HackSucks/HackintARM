@@ -449,16 +449,19 @@ void gh_vcpu_load(struct gh_vcpu_ctx *c, u64 *f)
 		hcr_and(gh_shadow_hcr_bits());
 		hcr_or(HCR_IMO | HCR_FMO);
 		/*
-		 * Trap the service's WFI: a service that has nothing to do
-		 * parks there, and catching it is what makes a doorbell lend
-		 * cheap -- the trapped access resumes as soon as the service
-		 * sleeps instead of waiting for the whole quantum.  During the
-		 * service-first boot the same trap is how the handover poll
-		 * runs; gh_handover_to_xnu just refuses until the service is
-		 * really up, so the WFI is skipped and the service keeps
-		 * running.
+		 * Trap the service's WFI only once XNU has booted: a lent
+		 * service that has nothing to do parks there, and catching it
+		 * is what makes a doorbell lend cheap -- the trapped access
+		 * resumes as soon as the service sleeps instead of waiting for
+		 * the whole quantum.  During service-first boot Linux must be
+		 * allowed to really sleep: trapping and skipping its idle WFIs
+		 * makes it spin through the boot-readiness poll budget before
+		 * it has finished starting up.
 		 */
-		hcr_or(HCR_TWI);
+		if (gh_xnu_booted)
+			hcr_or(HCR_TWI);
+		else
+			hcr_and(HCR_TWI);
 		svc_timer_arm();
 	} else {
 		/*
