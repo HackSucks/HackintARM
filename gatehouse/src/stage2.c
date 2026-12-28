@@ -148,6 +148,14 @@ static int s2_lantern_hit(u64 lo, u64 hi)
 	    hi > GH_AVP_DMA_CFG_BASE)
 		return 1;
 #if GH_MACHINE_BOARD
+	/* The device tree advertises these, but a Pi has nothing behind
+	 * them: trap them so no guest access reaches the real bus. */
+	if (lo < GH_PL031_BASE + 0x1000ull && hi > GH_PL031_BASE)
+		return 1;
+	if (lo < GH_SEALED_BASE + 0x1000ull && hi > GH_SEALED_BASE)
+		return 1;
+#endif
+#if GH_MACHINE_BOARD
 	/* Trap the PL011 console page so the EL2 diagnostic can mirror the
 	 * service and XNU serial logs to HDMI and an in-RAM ring.  Trap the
 	 * whole 4 KiB page: the PrimeCell ID registers sit at 0xfe0..0xffc. */

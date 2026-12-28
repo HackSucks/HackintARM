@@ -80,6 +80,10 @@ def generate(m, out):
     w("#define GH_LANTERN_IRQ_IOSFC    %s\n\n" % u(iosfc.irq))
 
     w("/* The virtual AES/XART windows and their completion interrupt. */\n")
+    rtc = m.win("pl031-rtc")
+    sealed = m.win("avp-sealed-registers")
+    w("#define GH_PL031_BASE           %s\n" % ull(rtc.phys))
+    w("#define GH_SEALED_BASE          %s\n" % ull(sealed.phys))
     w("#define GH_AES0_BASE            %s\n" % ull(aes0.phys))
     w("#define GH_AES1_BASE            %s\n" % ull(aes1.phys))
     w("#define GH_AES_WINDOW_SIZE      %s\n" % ull(aes0.size))

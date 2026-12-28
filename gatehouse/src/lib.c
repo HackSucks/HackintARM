@@ -1858,6 +1858,67 @@ static void gh_log_fault_diag(const char *tag, u64 esr, u64 far, u64 hpfar,
 }
 
 __attribute__((used))
+/* No console output for 20 s: report where the trapping core is running.
+ * Three reports at most, so the screen stays readable. */
+u64 gh_diag_uart_count(void);
+
+__attribute__((unused)) static void gh_stall_check(u64 elr, u64 *regs)
+{
+	static u64 seen, since;
+	static u32 reports;
+	u64 now, freq, fp = regs[29], v, w;
+	u32 i;
+
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	if (gh_diag_uart_count() != seen || since == 0) {
+		seen = gh_diag_uart_count();
+		since = now;
+		return;
+	}
+	if (now - since < 20u * freq || reports >= 3u)
+		return;
+	reports++;
+	gh_loghex("STALL core ", gh_core_index());
+	gh_loghex("STALL pc   ", elr);
+	gh_loghex("STALL lr   ", regs[30]);
+	for (i = 0; i < 5u; i++) {
+		if (gh_guest_rd64(fp + 8u, &v) != 0 ||
+		    gh_guest_rd64(fp, &w) != 0)
+			break;
+		gh_loghex("STALL bt   ", v);
+		fp = w;
+	}
+	seen = gh_diag_uart_count();
+	since = now;
+}
+
+#if GH_MACHINE_BOARD
+/* A PL031 counting seconds off the generic timer.  The start date is fixed:
+ * nothing here reads the Pi's own clock yet. */
+static u32 gh_board_rtc(u32 off, int is_write, u32 in)
+{
+	static u32 base = 1798416000u;	/* 2026-12-28 */
+	static const u8 ids[8] = { 0x31, 0x10, 0x14, 0x00,
+	    0x0d, 0xf0, 0x05, 0xb1 };
+	u64 now, freq;
+	u32 up;
+
+	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	up = (u32)(now / freq);
+	if (off == 0x008u && is_write)		/* LR: set the time */
+		base = in - up;
+	if (off == 0x000u || off == 0x008u)	/* DR, LR */
+		return base + up;
+	if (off == 0x00cu)			/* CR: running */
+		return 1;
+	if (off >= 0xfe0u && !(off & 3u))
+		return ids[(off - 0xfe0u) / 4u];
+	return 0;
+}
+#endif
+
 u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 {
 	/* Another core's next trap, including any console write. */
@@ -1868,6 +1929,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 #if GH_MACHINE_BOARD
 	gh_diag_trap();
+	gh_stall_check(elr, regs);
 #endif
 	if (ec == ESR_EC_HVC64) {
 		u32 imm = (u32)(esr & 0xffffu);
@@ -2374,6 +2436,24 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				return elr + 4;
 			}
 		}
+
+#if GH_MACHINE_BOARD
+		/* PL031 RTC, and sealed registers that read as zero and
+		 * ignore writes. */
+		if ((iss & (1u << 24)) &&
+		    ((ipa & ~0xfffull) == GH_PL031_BASE ||
+		    (ipa & ~0xfffull) == GH_SEALED_BASE)) {
+			u64 value = 0;
+
+			if ((ipa & ~0xfffull) == GH_PL031_BASE)
+				value = gh_board_rtc((u32)(ipa & 0xfffu),
+				    is_write,
+				    (srt == 31) ? 0 : (u32)regs[srt]);
+			if (!is_write && srt != 31)
+				regs[srt] = value;
+			return elr + 4;
+		}
+#endif
 
 		if ((iss & (1u << 24)) && gh_pci_owns(ipa)) {
 			u64 value = is_write ? ((srt == 31) ? 0 : regs[srt]) :

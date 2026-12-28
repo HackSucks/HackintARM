@@ -215,7 +215,13 @@ int gh_pci_mmio(u64 ipa, u32 size, int is_write, u64 *value)
 	}
 	/* A guest that just parked input buffers or finished a virtio request is
 	 * the moment queued events can go out; the poll is rate-limited inside. */
-	gh_board_rpi_poll();
+	{
+		void gh_diag_marker(u32 colour);
+
+		gh_diag_marker(0xff0000);
+		gh_board_rpi_poll();
+		gh_diag_marker(0x00ff00);
+	}
 	gh_pci_unlock();
 	if (!is_write)
 		*value = v;
@@ -231,6 +237,12 @@ void gh_pci_poll(void)
 {
 	if (!g_pci_ready || !gh_pci_trylock())
 		return;
-	gh_board_rpi_poll();
+	{
+		void gh_diag_marker(u32 colour);
+
+		gh_diag_marker(0xff0000);
+		gh_board_rpi_poll();
+		gh_diag_marker(0x00ff00);
+	}
 	gh_pci_unlock();
 }

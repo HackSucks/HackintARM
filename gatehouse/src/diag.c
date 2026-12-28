@@ -307,6 +307,24 @@ void gh_diag_uart_char(int src, char c)
 	g_dirty = 1;
 }
 
+u64 gh_diag_uart_count(void)
+{
+	return g_uart_chars;
+}
+
+/* A square at the bottom left that does not depend on later traps. */
+void gh_diag_marker(u32 colour)
+{
+	int y;
+
+	if (!g_fb_base || g_fb_height < 400)
+		return;
+	y = (int)g_fb_height - 56;
+	diag_fill_rect(8, y, 48, 48, colour);
+	gh_flush_range(g_fb_base + (u64)y * g_fb_row_bytes,
+	    g_fb_row_bytes * 48u);
+}
+
 void gh_diag_trap(void)
 {
 	g_traps++;
