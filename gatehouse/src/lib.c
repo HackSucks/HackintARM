@@ -708,6 +708,11 @@ static void gh_panic_report(u64 *regs)
 			break;
 		fp = w;
 	}
+#if GH_MACHINE_BOARD
+	/* What the interrupt controller is presenting right now. */
+	gh_report_hex("\nhppir=",
+	    *(volatile u32 *)(u64)(GH_GICC_BASE + 0x18u));
+#endif
 	gh_report_hex("\nrel sp=", gh_rel_sp);
 	gh_report_hex("\nrel x25=", gh_rel_x25);
 	gh_report_hex(" x26=", gh_rel_x26);

@@ -1851,7 +1851,7 @@ static int patch_irq_timer_gicv2(u8 *img, u64 span, u64 delta, u64 fn,
 	u64 entry = (u64)-1;
 	u64 prologue_off, rt_va, rt_off, tp;
 	u64 global_page;
-	u32 normal = 12; /* instruction index of normal-path trampoline */
+	u32 normal = 14; /* instruction index of normal-path trampoline */
 
 	if (fiq < 4 || (rd32(img + fiq - 4) & 0xfc000000u) != 0x94000000u)
 		return 0;
@@ -1916,17 +1916,20 @@ static int patch_irq_timer_gicv2(u8 *img, u64 span, u64 delta, u64 fn,
 	wr32(img + tp + 0 * 4, gh_mk_adrp(delta + tp + 0 * 4, gp_page, 19));
 	wr32(img + tp + 1 * 4, gh_mk_ldr_x(19, 19, gicc_off));
 	wr32(img + tp + 2 * 4, gh_mk_ldr_w(9, 19, 0x18));	/* HPPIR */
-	wr32(img + tp + 3 * 4, 0x71006d3fu);	/* cmp w9, #27 */
-	wr32(img + tp + 4 * 4, 0x54000001u |
-	    ((normal - 4u) << 5));		/* b.ne normal */
-	wr32(img + tp + 5 * 4, gh_mk_ldr_w(20, 19, 0x0c));	/* IAR */
-	wr32(img + tp + 6 * 4, 0x71006e9fu);	/* cmp w20, #27 */
-	wr32(img + tp + 7 * 4, 0x54000001u |
-	    ((normal - 7u) << 5));		/* b.ne normal */
-	wr32(img + tp + 8 * 4, 0x52800020u);	/* mov w0, #1 */
-	wr32(img + tp + 9 * 4, gh_mk_bl(delta + tp + 9 * 4, rt_va));
-	wr32(img + tp + 10 * 4, gh_mk_str_w(20, 19, 0x10));	/* EOIR */
-	wr32(img + tp + 11 * 4, gh_mk_b(delta + tp + 11 * 4,
+	wr32(img + tp + 3 * 4, 0x710ffd3fu);	/* cmp w9, #1023 */
+	/* Spurious: nothing to ack, rejoin without calling a handler. */
+	wr32(img + tp + 4 * 4, 0x54000000u | ((13u - 4u) << 5)); /* b.eq */
+	wr32(img + tp + 5 * 4, 0x71006d3fu);	/* cmp w9, #27 */
+	wr32(img + tp + 6 * 4, 0x54000001u |
+	    ((normal - 6u) << 5));		/* b.ne normal */
+	wr32(img + tp + 7 * 4, gh_mk_ldr_w(20, 19, 0x0c));	/* IAR */
+	wr32(img + tp + 8 * 4, 0x71006e9fu);	/* cmp w20, #27 */
+	wr32(img + tp + 9 * 4, 0x54000001u |
+	    ((normal - 9u) << 5));		/* b.ne normal */
+	wr32(img + tp + 10 * 4, 0x52800020u);	/* mov w0, #1 */
+	wr32(img + tp + 11 * 4, gh_mk_bl(delta + tp + 11 * 4, rt_va));
+	wr32(img + tp + 12 * 4, gh_mk_str_w(20, 19, 0x10));	/* EOIR */
+	wr32(img + tp + 13 * 4, gh_mk_b(delta + tp + 13 * 4,
 	    delta + entry + 0x44));
 	/* normal path: replay displaced ADRP x8, global_page; b entry+0x1c */
 	wr32(img + tp + normal * 4, gh_mk_adrp(delta + tp + normal * 4,

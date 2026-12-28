@@ -2833,6 +2833,25 @@ static int load_and_jump(void)
 		__asm__ volatile("msr daifset, #0xf");
 	}
 	gh_log("ExitBootServices ok\n");
+#if GH_MACHINE_BOARD
+	/* Firmware may leave device interrupts enabled or pending.  XNU
+	 * has no handler for them yet, so hand over a quiet distributor:
+	 * disable, unpend and deactivate every SPI. */
+	{
+		volatile u32 *d = (volatile u32 *)(u64)GH_GICD_BASE;
+		u32 i, n = d[1] & 0x1fu;	/* GICD_TYPER.ITLinesNumber */
+
+		for (i = 1; i <= n; i++) {
+			if (d[0x100 / 4 + i])
+				gh_loghex("gic: firmware left on ",
+				    ((u64)i << 32) | d[0x100 / 4 + i]);
+			d[0x180 / 4 + i] = 0xffffffffu;
+			d[0x280 / 4 + i] = 0xffffffffu;
+			d[0x380 / 4 + i] = 0xffffffffu;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+#endif
 
 	gh_pci_init();
 
