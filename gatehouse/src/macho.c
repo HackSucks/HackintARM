@@ -265,6 +265,7 @@ int gh_macho_parse(gh_macho *m, const u8 *base, u64 size)
 				if (id_eq(p + fe->entry_id_off, p + cmdsize,
 				    "com.apple.kernel")) {
 					m->kslice_vmaddr = fe->vmaddr;
+					m->kslice_fileoff = fe->fileoff;
 				}
 			}
 		}

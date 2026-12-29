@@ -1503,9 +1503,6 @@ static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
 	    0xfffffe000a88c3a8ull, 0x52800068u, 0x4d43u);
 	applied += patch_probe_va(img, span, m, "kpage_sme_rdsvl",
 	    0xfffffe000a88c3b4ull, 0x12003d08u, 0x4d44u);
-	/* WORKAROUND: processor_start(), just after processor_boot(). */
-	applied += patch_probe_va(img, span, m, "procstart_regs",
-	    0xfffffe0009f8c324ull, 0x52800028u, 0x4d45u);
 	applied += patch_probe_va(img, span, m, "panic",
 	    0xfffffe000a87d194ull, 0xd503237fu, 0x4dc8u);
 
@@ -1739,7 +1736,21 @@ static int patch_aes_pa_probe(u8 *img, u64 span, const gh_macho *m)
  * same on every GICv2 machine.  Only GICv2 paths are touched; Gatehouse is
  * built for one machine, and on a GICv3 machine this is compiled out.
  */
-#if GH_GIC_VERSION == 2
+/*
+ * Small AArch64 instruction encoders/decoders shared by the GICv2 fixups and
+ * the CPU-feature patches below.  They only cover the handful of forms those
+ * patches emit or inspect.
+ */
+static u64 gh_rd64(const u8 *p)
+{
+	u64 v = 0;
+	u32 i;
+
+	for (i = 0; i < 8; i++)
+		v |= (u64)p[i] << (8 * i);
+	return v;
+}
+
 /* Decode an ADRP's page target (VA). */
 static u64 gh_adrp_target(u64 pc, u32 insn)
 {
@@ -1776,6 +1787,49 @@ static u32 gh_mk_bl(u64 pc, u64 target)
 	return 0x94000000u | ((u32)d & 0x03ffffffu);
 }
 
+/* Encode "b.<cond> <target>". */
+static u32 gh_mk_bcond(u32 cond, u64 pc, u64 target)
+{
+	i64 d = ((i64)target - (i64)pc) >> 2;
+
+	return 0x54000000u | (((u32)d & 0x7ffffu) << 5) | (cond & 0xfu);
+}
+
+/* Encode "cbz/cbnz xRt, <target>" (64-bit register form). */
+static u32 gh_mk_cbz_x(u32 rt, u64 pc, u64 target, int nonzero)
+{
+	i64 d = ((i64)target - (i64)pc) >> 2;
+
+	return (nonzero ? 0xb5000000u : 0xb4000000u) |
+	    (((u32)d & 0x7ffffu) << 5) | (rt & 0x1fu);
+}
+
+/* Encode "cbz/cbnz wRt, <target>" (32-bit register form). */
+static u32 gh_mk_cbz_w(u32 rt, u64 pc, u64 target, int nonzero)
+{
+	i64 d = ((i64)target - (i64)pc) >> 2;
+
+	return (nonzero ? 0x35000000u : 0x34000000u) |
+	    (((u32)d & 0x7ffffu) << 5) | (rt & 0x1fu);
+}
+
+/* Encode "adr <rd>, <target>". */
+static u32 gh_mk_adr(u64 pc, u64 target, u32 rd)
+{
+	i64 d = (i64)target - (i64)pc;
+	u32 immlo = (u32)d & 3u;
+	u32 immhi = ((u32)(d >> 2)) & 0x7ffffu;
+
+	return 0x10000000u | (immlo << 29) | (immhi << 5) | rd;
+}
+
+/* Encode "add xRd, xRn, #imm12". */
+static u32 gh_mk_add_imm(u32 rd, u32 rn, u32 imm)
+{
+	return 0x91000000u | ((imm & 0xfffu) << 10) | ((rn & 0x1fu) << 5) |
+	    (rd & 0x1fu);
+}
+
 /* Decode "str x0, [xRn, #imm]" (64-bit unsigned immediate) to imm. */
 static int gh_str_x0_imm(u32 insn, u32 rn, u32 *off)
 {
@@ -1804,7 +1858,7 @@ static u32 gh_mk_str_w(u32 rt, u32 rn, u32 off)
 	return 0xb9000000u | ((off / 4u) << 10) | (rn << 5) | rt;
 }
 
-/* Decode a BL's target VA. */
+/* Decode a B/BL's target VA. */
 static u64 gh_bl_target(u64 pc, u32 insn)
 {
 	i64 d = (i64)(insn & 0x03ffffffu);
@@ -1813,6 +1867,31 @@ static u64 gh_bl_target(u64 pc, u32 insn)
 		d -= 1ll << 26;
 	return (u64)((i64)pc + (d << 2));
 }
+
+/* Decode "ldr xRt, [xRn, #imm]" if it is the 64-bit unsigned form. */
+static int gh_dec_ldr_x(u32 insn, u32 *rt, u32 *rn, u32 *off)
+{
+	if ((insn & 0xffc00000u) != 0xf9400000u)
+		return 0;
+	*rt = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	*off = ((insn >> 10) & 0xfffu) * 8u;
+	return 1;
+}
+
+/* Decode "add xRd, xRn, #imm12" if it is the 64-bit immediate form. */
+static int gh_dec_add_imm_x(u32 insn, u32 *rd, u32 *rn, u32 *imm)
+{
+	if ((insn & 0xff000000u) != 0x91000000u ||
+	    ((insn >> 22) & 3u) != 0u)
+		return 0;
+	*rd = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	*imm = (insn >> 10) & 0xfffu;
+	return 1;
+}
+
+#if GH_GIC_VERSION == 2
 
 /*
  * True when the GICv2 has the Security Extensions enabled.  Gatehouse runs
@@ -2313,6 +2392,667 @@ static int patch_armgicv2(u8 *img, u64 span)
 #endif /* GH_GIC_VERSION == 2 */
 
 /*
+ * CPU cache-coherency support for non-Apple cores.
+ *
+ * Stock XNU is built for Apple's coherent fabric: it assumes data-cache
+ * lines are 128 bytes (so CleanPoC_DcacheRegion steps by 128 and skips every
+ * other line on a 64-byte Cortex-A76), and that non-write-back managed PTEs
+ * do not need cache maintenance because the IO fabric snoops the CPU cache.
+ * On a generic ARMv8 core neither is true.  The fixes below are deliberately
+ * generic: they use the runtime CTR_EL0.DminLine rather than a fixed line
+ * size, and they only touch managed DRAM (via XNU's own physmap), never MMIO.
+ * Functions and XNU globals are discovered from the image by symbol/pattern,
+ * so the patch is not tied to one kernel build or one machine.
+ */
+struct gh_coher_globals {
+	u64 vm_first_phys;
+	u64 vm_last_phys;
+	u64 ptov_table;
+	u64 real_phys_size;
+	u64 gphys_base;
+	u64 gvirt_base;
+};
+
+/* Decode the address of a data global referenced by an ADRP+LDR pair in a
+ * small function prologue.  `last_ldr` is indexed by destination register. */
+static int gh_track_adrp_ldr(const u8 *img, u64 span, u64 fn, u64 delta,
+    u64 limit, u64 *out_ptov, u64 *out_gphys, u64 *out_real,
+    u64 *out_gvirt)
+{
+	u64 adrp_page[32], last_ldr[32];
+	u8 adrp_ok[32], ldr_ok[32];
+	u64 p;
+	int found_ptov = 0, found_gphys = 0, found_real = 0, found_gvirt = 0;
+	int want_real = 0;
+	u32 i;
+
+	for (i = 0; i < 32; i++) {
+		adrp_page[i] = 0;
+		last_ldr[i] = 0;
+		adrp_ok[i] = 0;
+		ldr_ok[i] = 0;
+	}
+	for (p = 0; p + 4 <= limit && fn + p + 4 <= span; p += 4) {
+		u64 pc = delta + fn + p;
+		u32 w = rd32(img + fn + p);
+		u32 rd, rn, imm, rt, off;
+		u64 addr;
+
+		if ((w & 0x9f000000u) == 0x90000000u) {
+			rd = w & 0x1fu;
+			adrp_page[rd] = gh_adrp_target(pc, w);
+			adrp_ok[rd] = 1;
+			continue;
+		}
+		if (!found_ptov && gh_dec_add_imm_x(w, &rd, &rn, &imm) &&
+		    rd == rn && adrp_ok[rd]) {
+			addr = adrp_page[rd] + (u64)imm;
+			if (addr >= delta && addr - delta < span &&
+			    (addr & 7u) == 0) {
+				*out_ptov = addr;
+				found_ptov = 1;
+			}
+		}
+		if (gh_dec_ldr_x(w, &rt, &rn, &off) && adrp_ok[rn]) {
+			addr = adrp_page[rn] + (u64)off;
+			last_ldr[rt] = addr;
+			ldr_ok[rt] = 1;
+			if (want_real && rt == 11u) {
+				*out_real = addr;
+				found_real = 1;
+				want_real = 0;
+			}
+		}
+		if (!found_gphys && w == 0xeb090009u && ldr_ok[9]) {
+			*out_gphys = last_ldr[9];
+			found_gphys = 1;
+			want_real = 1;
+		}
+		if (found_gphys && !found_gvirt && w == 0x8b090100u &&
+		    ldr_ok[8]) {
+			*out_gvirt = last_ldr[8];
+			found_gvirt = 1;
+		}
+		if (found_ptov && found_gphys && found_real && found_gvirt)
+			break;
+	}
+	return found_ptov && found_gphys && found_real && found_gvirt;
+}
+
+static int gh_discover_phystokv(const u8 *img, u64 span, u64 delta,
+    const gh_macho *m, struct gh_coher_globals *g)
+{
+	u64 va, off, fn_va;
+	u32 w;
+
+	if (find_symbol_offset(m, "_ml_static_ptovirt", &va) == (u64)-1)
+		return 0;
+	off = va - delta;
+	if (off + 4 > span)
+		return 0;
+	w = rd32(img + off);
+	if ((w & 0xfc000000u) != 0x14000000u &&
+	    (w & 0xfc000000u) != 0x94000000u)
+		return 0;
+	fn_va = gh_bl_target(va, w);
+	if (fn_va < delta || fn_va - delta + 0x400 > span)
+		return 0;
+	return gh_track_adrp_ldr(img, span, fn_va - delta, delta, 0x400,
+	    &g->ptov_table, &g->gphys_base, &g->real_phys_size,
+	    &g->gvirt_base);
+}
+
+static int gh_discover_bzero(const u8 *img, u64 span, u64 delta,
+    const gh_macho *m, struct gh_coher_globals *g,
+    u64 *entry_off, u64 *post_a_off, u64 *post_b_off,
+    u64 *next_va, u64 *unmap_va)
+{
+	u64 va, off, fn_va, fn, adrp_page[32], last_ldr[32];
+	u8 adrp_ok[32], ldr_ok[32];
+	u32 w, i;
+	u64 p, posts[4];
+	u32 np = 0;
+	int have_first = 0, have_last = 0;
+
+	if (find_symbol_offset(m, "_bzero_phys", &va) == (u64)-1)
+		return 0;
+	off = va - delta;
+	if (off + 4 > span)
+		return 0;
+	w = rd32(img + off);
+	if ((w & 0xfc000000u) != 0x14000000u)
+		return 0;
+	fn_va = gh_bl_target(va, w);
+	if (fn_va < delta || fn_va - delta + 0x500 > span)
+		return 0;
+	fn = fn_va - delta;
+	if (rd32(img + fn) != ARM64_PACIBSP)
+		return 0;
+
+	for (i = 0; i < 32; i++) {
+		adrp_page[i] = 0;
+		last_ldr[i] = 0;
+		adrp_ok[i] = 0;
+		ldr_ok[i] = 0;
+	}
+	for (p = 0; p + 4 <= 0x100 && fn + p + 4 <= span; p += 4) {
+		u64 pc = delta + fn + p;
+		u32 rd, rn, imm, rt, loff;
+		u64 addr;
+
+		w = rd32(img + fn + p);
+		if ((w & 0x9f000000u) == 0x90000000u) {
+			rd = w & 0x1fu;
+			adrp_page[rd] = gh_adrp_target(pc, w);
+			adrp_ok[rd] = 1;
+			continue;
+		}
+		if (gh_dec_ldr_x(w, &rt, &rn, &loff) && adrp_ok[rn]) {
+			addr = adrp_page[rn] + (u64)loff;
+			last_ldr[rt] = addr;
+			ldr_ok[rt] = 1;
+		}
+		if (w == 0xeb08029fu && ldr_ok[8]) {
+			g->vm_first_phys = last_ldr[8];
+			have_first = 1;
+		}
+		if (w == 0xfa492282u && ldr_ok[9]) {
+			g->vm_last_phys = last_ldr[9];
+			have_last = 1;
+		}
+		(void)rd;
+		(void)rn;
+		(void)imm;
+		if (have_first && have_last)
+			break;
+	}
+	if (!have_first || !have_last)
+		return 0;
+
+	{
+		u64 post_tgts[16];
+		u32 a, b;
+
+		for (p = 0; p + 4 <= 0x500 && fn + p + 4 <= span; p += 4) {
+			i64 d;
+			u64 tgt;
+
+			w = rd32(img + fn + p);
+			if ((w & 0xff00001fu) != 0x34000019u)	/* cbz w25 */
+				continue;
+			d = (i64)((w >> 5) & 0x7ffffu);
+			if (d & (1ll << 18))
+				d -= 1ll << 19;
+			tgt = delta + fn + p + (u64)(d << 2);
+			if (tgt >= delta + fn && tgt < delta + fn + 0x500 &&
+			    np < 16u) {
+				posts[np] = fn + p;
+				post_tgts[np] = tgt;
+				np++;
+			}
+		}
+		/* There is another cbz w25 in the middle of the zeroing
+		 * loop.  The two post-zeroing sites are the pair that share
+		 * the loop-continuation target, with the second falling
+		 * through (via a branch) into the first's unmap path. */
+		for (a = 0; a < np; a++) {
+			for (b = a + 1u; b < np; b++) {
+				u32 wb;
+
+				if (post_tgts[a] != post_tgts[b] ||
+				    posts[b] + 8u > span)
+					continue;
+				wb = rd32(img + posts[b] + 4u);
+				if ((wb & 0xfc000000u) != 0x14000000u)
+					continue;
+				if (gh_bl_target(delta + posts[b] + 4u,
+				    wb) != delta + posts[a] + 4u)
+					continue;
+				*entry_off = fn;
+				*post_a_off = posts[a];
+				*post_b_off = posts[b];
+				*next_va = post_tgts[a];
+				*unmap_va = delta + posts[a] + 4u;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int gh_range_is_zero(const u8 *img, u64 span, u64 off, u32 len)
+{
+	u32 i;
+
+	if (off + len > span)
+		return 0;
+	for (i = 0; i < len; i += 4)
+		if (rd32(img + off + i) != 0)
+			return 0;
+	return 1;
+}
+
+/* Find zero padding at the end of an executable segment of the kernel slice
+ * (or the image itself for a plain Mach-O).  The Mach-O maps the whole vmsize,
+ * including this tail, executable. */
+static u64 gh_find_exec_cave(const u8 *img, u64 span, u64 delta,
+    const gh_macho *m, u32 need)
+{
+	u64 slice = m->is_fileset ? m->kslice_fileoff : 0;
+	const u8 *hdr, *p, *end;
+	u32 ncmds, sizeofcmds, i;
+	u64 best = (u64)-1;
+	u64 best_size = 0;
+
+	if (m->file == 0 || slice + 32 > m->filesize)
+		return (u64)-1;
+	hdr = m->file + slice;
+	if (rd32(hdr) != 0xfeedfacfu)
+		return (u64)-1;
+	ncmds = rd32(hdr + 16);
+	sizeofcmds = rd32(hdr + 20);
+	if (slice + 32 + sizeofcmds > m->filesize)
+		return (u64)-1;
+	p = hdr + 32;
+	end = p + sizeofcmds;
+	for (i = 0; i < ncmds; i++) {
+		u32 cmd, cmdsz;
+		u64 vmaddr, vmsize, filesize, seg_end, file_end;
+		u64 starts[2];
+		u32 k;
+
+		if (p + 8 > end)
+			break;
+		cmd = rd32(p);
+		cmdsz = rd32(p + 4);
+		if (cmdsz < 8 || p + cmdsz > end)
+			break;
+		if (cmd != 0x19u || cmdsz < 72) {	/* LC_SEGMENT_64 */
+			p += cmdsz;
+			continue;
+		}
+		/* initprot bits: 4 = execute. */
+		if ((rd32(p + 60) & 4u) == 0) {
+			p += cmdsz;
+			continue;
+		}
+		/* Only the __TEXT_EXEC segment is permanently mapped
+		 * executable at its tail; __LAST and friends are jettisoned
+		 * or protected once boot finishes. */
+		if (gh_memcmp(p + 8, "__TEXT_EXEC", 12) != 0) {
+			p += cmdsz;
+			continue;
+		}
+		vmaddr = gh_rd64(p + 24);
+		vmsize = gh_rd64(p + 32);
+		filesize = gh_rd64(p + 48);
+		if (vmsize <= filesize)
+			goto next_seg;
+		seg_end = vmaddr + vmsize;
+		file_end = vmaddr + filesize;
+		starts[0] = (file_end + 0xfffu) & ~0xfffull;
+		starts[1] = (file_end + 3u) & ~3ull;
+		for (k = 0; k < 2; k++) {
+			u64 cave = starts[k], size, off;
+
+			if (cave >= seg_end)
+				continue;
+			size = seg_end - cave;
+			if (size < need || cave < delta)
+				continue;
+			off = cave - delta;
+			if (gh_range_is_zero(img, span, off, need) &&
+			    (best == (u64)-1 || size > best_size)) {
+				best = cave;
+				best_size = size;
+			}
+			/* A page-aligned cave shares no page with real
+			 * code; it is always preferable to the sub-page
+			 * tail, even though the latter may be longer. */
+			if (k == 0)
+				break;
+		}
+next_seg:
+		p += cmdsz;
+	}
+	return best;
+}
+
+static void gh_emit_inst(u8 *img, u64 delta, u64 *pc, u32 insn)
+{
+	wr32(img + (*pc - delta), insn);
+	*pc += 4;
+}
+
+static void gh_emit_cache_trampolines(u8 *img, u64 delta, u64 cave,
+    const struct gh_coher_globals *g, u64 wimg_resume, u64 bz_unmap,
+    u64 bz_next, u64 *out_int, u64 *out_nob, u64 *out_wimg, u64 *out_bz)
+{
+	u64 t_int = cave;
+	u64 t_nob = t_int + 0x3c;
+	u64 t_wimg = t_nob + 0x34;
+	u64 t_bz = t_wimg + 0x24;
+	u64 t_help = t_bz + 0x24;
+	u64 pc, here;
+
+	*out_int = t_int;
+	*out_nob = t_nob;
+	*out_wimg = t_wimg;
+	*out_bz = t_bz;
+
+	/* CleanPoC_DcacheRegion_internal: dynamic CTR_EL0.DminLine loop. */
+	pc = t_int;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_x(1, pc, t_int + 0x34, 0));
+	gh_emit_inst(img, delta, &pc, 0xd5033f9fu);	/* dsb sy */
+	gh_emit_inst(img, delta, &pc, 0xd53b0029u);	/* mrs x9, ctr_el0 */
+	gh_emit_inst(img, delta, &pc, 0xd3504d29u);	/* ubfx x9,x9,#16,#4 */
+	gh_emit_inst(img, delta, &pc, 0xd280008au);	/* mov x10,#4 */
+	gh_emit_inst(img, delta, &pc, 0x9ac9214au);	/* lsl x10,x10,x9 */
+	gh_emit_inst(img, delta, &pc, 0xd100054bu);	/* sub x11,x10,#1 */
+	gh_emit_inst(img, delta, &pc, 0x8b010002u);	/* add x2,x0,x1 */
+	gh_emit_inst(img, delta, &pc, 0x8a2b0000u);	/* bic x0,x0,x11 */
+	gh_emit_inst(img, delta, &pc, 0xd50b7e20u);	/* dc civac, x0 */
+	gh_emit_inst(img, delta, &pc, 0x8b0a0000u);	/* add x0,x0,x10 */
+	gh_emit_inst(img, delta, &pc, 0xeb02001fu);	/* cmp x0,x2 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(3, here, t_int + 0x24));
+	gh_emit_inst(img, delta, &pc, 0xd5033f9fu);	/* dsb sy */
+	gh_emit_inst(img, delta, &pc, 0xd65f03c0u);	/* ret */
+
+	/* CleanPoC_DcacheRegion_nobarrier. */
+	pc = t_nob;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_x(1, pc, t_nob + 0x30, 0));
+	gh_emit_inst(img, delta, &pc, 0xd53b0029u);
+	gh_emit_inst(img, delta, &pc, 0xd3504d29u);
+	gh_emit_inst(img, delta, &pc, 0xd280008au);
+	gh_emit_inst(img, delta, &pc, 0x9ac9214au);
+	gh_emit_inst(img, delta, &pc, 0xd100054bu);
+	gh_emit_inst(img, delta, &pc, 0x8b010002u);
+	gh_emit_inst(img, delta, &pc, 0x8a2b0000u);
+	gh_emit_inst(img, delta, &pc, 0xd50b7e20u);
+	gh_emit_inst(img, delta, &pc, 0x8b0a0000u);
+	gh_emit_inst(img, delta, &pc, 0xeb02001fu);
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(3, here, t_nob + 0x20));
+	gh_emit_inst(img, delta, &pc, 0xd65f03c0u);
+
+	/* _wimg_to_pte hook. */
+	pc = t_wimg;
+	gh_emit_inst(img, delta, &pc, 0xaa0003e8u);	/* mov x8,x0 */
+	gh_emit_inst(img, delta, &pc, 0x721e051fu);	/* tst w8,#0xc */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(1, here, t_wimg + 0x10));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, wimg_resume));
+	gh_emit_inst(img, delta, &pc, 0x9272c429u);	/* bic x9,x1,#0x3fff */
+	gh_emit_inst(img, delta, &pc, 0xd288000eu);	/* mov x14,#0x4000 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adr(here, t_wimg + 0x20, 16));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, t_help));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, wimg_resume));
+
+	/* _bzero_phys_internal post-zeroing hook. */
+	pc = t_bz;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_w(25, pc, t_bz + 0x1c, 1));
+	gh_emit_inst(img, delta, &pc, 0x721e06dfu);	/* tst w22,#0xc */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(0, here, t_bz + 0x20));
+	gh_emit_inst(img, delta, &pc, 0xaa1403e9u);	/* mov x9,x20 */
+	gh_emit_inst(img, delta, &pc, 0xf94017eeu);	/* ldr x14,[sp,#40] */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adr(here, t_bz + 0x20, 16));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, t_help));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, bz_unmap));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, bz_next));
+
+	/* Shared managed-PA cleaner.  Preserves x0..x8, x17..x30 and SP. */
+	pc = t_help;
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_x(14, here, t_help + 0xc0, 0));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->vm_first_phys, 10));
+	gh_emit_inst(img, delta, &pc, gh_mk_ldr_x(11, 10,
+	    (u32)(g->vm_first_phys & 0xfffu)));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->vm_last_phys, 10));
+	gh_emit_inst(img, delta, &pc, gh_mk_ldr_x(12, 10,
+	    (u32)(g->vm_last_phys & 0xfffu)));
+	gh_emit_inst(img, delta, &pc, 0xeb0b013fu);	/* cmp x9,x11 */
+	gh_emit_inst(img, delta, &pc, 0xfa4c2122u);	/* ccmp x9,x12,#2,cs */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(2, here, t_help + 0xc0));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->ptov_table, 11));
+	gh_emit_inst(img, delta, &pc, gh_mk_add_imm(11, 11,
+	    (u32)(g->ptov_table & 0xfffu)));
+	gh_emit_inst(img, delta, &pc, 0x9103016cu);	/* add x12,x11,#0xc0 */
+	gh_emit_inst(img, delta, &pc, 0xf940096fu);	/* ldr x15,[x11,#16] */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_x(15, here, t_help + 0x60, 0));
+	gh_emit_inst(img, delta, &pc, 0xf940016du);	/* ldr x13,[x11] */
+	gh_emit_inst(img, delta, &pc, 0xeb0d012au);	/* subs x10,x9,x13 */
+	gh_emit_inst(img, delta, &pc, 0xfa4f2142u);	/* ccmp x10,x15,#2,cs */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(3, here, t_help + 0x54));
+	gh_emit_inst(img, delta, &pc, 0x9100616bu);	/* add x11,x11,#0x18 */
+	gh_emit_inst(img, delta, &pc, 0xeb0c017fu);	/* cmp x11,x12 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(3, here, t_help + 0x2c));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, t_help + 0x60));
+	gh_emit_inst(img, delta, &pc, 0xf940056du);	/* ldr x13,[x11,#8] */
+	gh_emit_inst(img, delta, &pc, 0x8b0a01aau);	/* add x10,x13,x10 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_b(here, t_help + 0x8c));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->gphys_base, 11));
+	gh_emit_inst(img, delta, &pc, gh_mk_ldr_x(12, 11,
+	    (u32)(g->gphys_base & 0xfffu)));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->real_phys_size, 11));
+	gh_emit_inst(img, delta, &pc, gh_mk_ldr_x(15, 11,
+	    (u32)(g->real_phys_size & 0xfffu)));
+	gh_emit_inst(img, delta, &pc, 0xeb0c012au);	/* subs x10,x9,x12 */
+	gh_emit_inst(img, delta, &pc, 0xfa4f2142u);	/* ccmp x10,x15,#2,cs */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(2, here, t_help + 0xc0));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_adrp(here, g->gvirt_base, 11));
+	gh_emit_inst(img, delta, &pc, gh_mk_ldr_x(12, 11,
+	    (u32)(g->gvirt_base & 0xfffu)));
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_cbz_x(12, here, t_help + 0xc0, 0));
+	gh_emit_inst(img, delta, &pc, 0x8b0a018au);	/* add x10,x12,x10 */
+	gh_emit_inst(img, delta, &pc, 0xd5033f9fu);	/* dsb sy */
+	gh_emit_inst(img, delta, &pc, 0xd53b002bu);	/* mrs x11,ctr_el0 */
+	gh_emit_inst(img, delta, &pc, 0xd3504d6bu);	/* ubfx x11,x11,#16,#4 */
+	gh_emit_inst(img, delta, &pc, 0xd280008cu);	/* mov x12,#4 */
+	gh_emit_inst(img, delta, &pc, 0x9acb218cu);	/* lsl x12,x12,x11 */
+	gh_emit_inst(img, delta, &pc, 0xd100058du);	/* sub x13,x12,#1 */
+	gh_emit_inst(img, delta, &pc, 0x8b0e014fu);	/* add x15,x10,x14 */
+	gh_emit_inst(img, delta, &pc, 0x8a2d014au);	/* bic x10,x10,x13 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, 0xd50b7e2au);	/* dc civac,x10 */
+	gh_emit_inst(img, delta, &pc, 0x8b0c014au);	/* add x10,x10,x12 */
+	gh_emit_inst(img, delta, &pc, 0xeb0f015fu);	/* cmp x10,x15 */
+	here = pc;
+	gh_emit_inst(img, delta, &pc, gh_mk_bcond(3, here, t_help + 0xac));
+	gh_emit_inst(img, delta, &pc, 0xd5033f9fu);	/* dsb sy */
+	gh_emit_inst(img, delta, &pc, 0xd61f0200u);	/* br x16 */
+}
+
+static int gh_patch_cache_coherency(u8 *img, u64 span, const gh_macho *m)
+{
+	static const u32 clean_int_pat[] = {
+		0xd5033f9fu, 0xd2800fe9u, 0x8a090002u, 0x8a290000u,
+		0x8b020021u, 0xd1000421u, 0xd347fc21u, 0xd50b7e20u,
+		0x91020000u, 0xf1000421u, 0x54ffffa5u, 0xd5033f9fu,
+		0xd65f03c0u,
+	};
+	static const u32 clean_nob_pat[] = {
+		0xd2800fe9u, 0x8a090002u, 0x8a290000u, 0x8b020021u,
+		0xd1000421u, 0xd347fc21u, 0xd50b7e20u, 0x91020000u,
+		0xf1000421u, 0x54ffffa5u, 0xd65f03c0u,
+	};
+	static const u32 wimg_pat[] = {
+		0xaa0003e8u, 0xd2800380u, 0xf2e00c00u, 0x12001d08u,
+	};
+	static const u32 sca_pat[] = {
+		0x71005b3fu, 0x54fff661u, 0x71005adfu, 0x54fff620u,
+	};
+	static const u32 bsca_pat[] = {
+		0x71005affu, 0x7a560b24u, 0x1a9f07e8u,
+	};
+	struct gh_coher_globals g;
+	u64 delta = kc_link_delta(m);
+	u64 ci, cn, wi, sca, bsca, bz_entry, post_a, post_b;
+	u64 next_va, unmap_va, cave, t_int, t_nob, t_wimg, t_bz;
+	u64 i64v;
+	u32 w0, w1;
+	int applied = 0;
+
+	if (delta == (u64)-1)
+		return 0;
+	gh_memset(&g, 0, sizeof(g));
+	ci = find_pattern(img, span, clean_int_pat,
+	    (u32)(sizeof(clean_int_pat) / sizeof(clean_int_pat[0])));
+	cn = find_pattern(img, span, clean_nob_pat,
+	    (u32)(sizeof(clean_nob_pat) / sizeof(clean_nob_pat[0])));
+	wi = find_pattern(img, span, wimg_pat,
+	    (u32)(sizeof(wimg_pat) / sizeof(wimg_pat[0])));
+	sca = find_pattern(img, span, sca_pat,
+	    (u32)(sizeof(sca_pat) / sizeof(sca_pat[0])));
+	bsca = find_pattern(img, span, bsca_pat,
+	    (u32)(sizeof(bsca_pat) / sizeof(bsca_pat[0])));
+	if (ci == (u64)-1 || cn == (u64)-1 || wi == (u64)-1) {
+		gh_uart_puts("cache: CleanPoC/wimg pattern missing, left alone\n");
+		return 0;
+	}
+	if (!gh_discover_phystokv(img, span, delta, m, &g) ||
+	    !gh_discover_bzero(img, span, delta, m, &g, &bz_entry,
+	    &post_a, &post_b, &next_va, &unmap_va)) {
+		gh_uart_puts("cache: phystokv/bzero discovery failed, left alone\n");
+		return 0;
+	}
+	if (g.vm_first_phys == 0 || g.vm_last_phys <= g.vm_first_phys ||
+	    g.ptov_table == 0 || g.real_phys_size == 0 ||
+	    g.gphys_base == 0 || g.gvirt_base == 0) {
+		gh_uart_puts("cache: physmap globals invalid, left alone\n");
+		return 0;
+	}
+	if ((g.vm_first_phys & 7u) || (g.vm_last_phys & 7u) ||
+	    (g.ptov_table & 7u) || (g.real_phys_size & 7u) ||
+	    (g.gphys_base & 7u) || (g.gvirt_base & 7u)) {
+		gh_uart_puts("cache: physmap globals unaligned, left alone\n");
+		return 0;
+	}
+
+	cave = gh_find_exec_cave(img, span, delta, m, 0x17c);
+	if (cave == (u64)-1) {
+		gh_uart_puts("cache: no executable padding for trampolines\n");
+		return 0;
+	}
+	gh_emit_cache_trampolines(img, delta, cave, &g,
+	    delta + wi + 4, unmap_va, next_va, &t_int, &t_nob, &t_wimg,
+	    &t_bz);
+
+	wr32(img + ci, gh_mk_b(delta + ci, t_int));
+	wr32(img + cn, gh_mk_b(delta + cn, t_nob));
+	wr32(img + wi, gh_mk_b(delta + wi, t_wimg));
+	wr32(img + post_a, gh_mk_b(delta + post_a, t_bz));
+	wr32(img + post_b, gh_mk_b(delta + post_b, t_bz));
+	applied += 5;
+
+	/* Extend the PTE-cache flush triggers from VM_WIMG_RT only to every
+	 * non-write-back WIMG (bit 2 = not-cacheable, bit 3 = write-through). */
+	if (sca != (u64)-1) {
+		w0 = rd32(img + sca);
+		w1 = rd32(img + sca + 4);
+		(void)w0;
+		/* Preserve the branch target from the original b.ne. */
+		i64v = (i64)((w1 >> 5) & 0x7ffffu);
+		if (i64v & (1ll << 18))
+			i64v -= 1ll << 19;
+		{
+			u64 tgt = delta + sca + 4 + (u64)(i64v << 2);
+
+			wr32(img + sca, 0x721e073fu);	/* tst w25,#0xc */
+			wr32(img + sca + 4,
+			    gh_mk_bcond(0, delta + sca + 4, tgt));
+			wr32(img + sca + 8, ARM64_NOP);
+			wr32(img + sca + 12, ARM64_NOP);
+			applied++;
+		}
+	}
+	if (bsca != (u64)-1) {
+		wr32(img + bsca, 0x721e06ffu);	/* tst w23,#0xc */
+		wr32(img + bsca + 4, 0x1a9f07e8u);	/* cset w8,ne */
+		wr32(img + bsca + 8, ARM64_NOP);
+		applied++;
+	}
+	gh_loghex("cache: coherency patches applied: ", (u64)applied);
+	gh_loghex("cache: trampolines at          : ", cave);
+	return applied;
+}
+
+static int gh_patch_tlbi_region(u8 *img, u64 span, const gh_macho *m)
+{
+	u64 delta = kc_link_delta(m);
+	u64 isar0;
+	u64 i;
+	int applied = 0;
+
+	if (delta == (u64)-1)
+		return 0;
+	/* FEAT_TLBIRANGE only exists on newer cores. */
+	__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+	if (((isar0 >> 56) & 0xfu) != 0)
+		return 0;
+
+	for (i = 0; i + 8 <= span; i += 4) {
+		u64 j;
+		u32 w = rd32(img + i);
+
+		if (w != 0xf148015fu)	/* cmp x10, #0x200000 */
+			continue;
+		if ((rd32(img + i + 4) & 0xff00001fu) != 0x54000009u)
+			continue;	/* b.ls */
+		for (j = i + 8; j + 8 <= span && j < i + 0x40; j += 4) {
+			u32 br;
+			i64 d;
+			u64 pc, tgt;
+
+			if (rd32(img + j) != 0xf100095fu) /* cmp x10,#2 */
+				continue;
+			br = rd32(img + j + 4);
+			if ((br & 0xff00001fu) != 0x54000003u) /* b.cc */
+				continue;
+			d = (i64)((br >> 5) & 0x7ffffu);
+			if (d & (1ll << 18))
+				d -= 1ll << 19;
+			pc = delta + j + 4;
+			tgt = (u64)((i64)pc + (d << 2));
+			if (tgt < delta || tgt - delta >= span)
+				continue;
+			/* cmp x10,#256; all <=256-page regions take the
+			 * per-page loop, never FEAT_TLBIRANGE. */
+			wr32(img + i, 0xf104015fu);
+			wr32(img + j + 4, gh_mk_b(pc, tgt));
+			applied++;
+			break;
+		}
+	}
+	if (applied)
+		gh_loghex("tlb: region flush page-loop patches: ", (u64)applied);
+	return applied;
+}
+
+/*
  * Do not let code-signing page validation reject text that this boot
  * rewrites.
  *
@@ -2700,6 +3440,10 @@ int gh_patch_kernel(u8 *img, u64 span, const gh_macho *m, u32 intx_lines)
 
 	/* Root-volume authentication with no host attestation (see above). */
 	applied += patch_apple_root_auth(img, span, m);
+
+	/* Generic non-Apple CPU cache coherency and TLBI fixes. */
+	applied += gh_patch_cache_coherency(img, span, m);
+	applied += gh_patch_tlbi_region(img, span, m);
 
 	/* Display swap-path probes (diagnostic, see above). */
 	applied += patch_swap_probes(img, span, m);

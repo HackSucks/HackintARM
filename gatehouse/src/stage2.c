@@ -510,10 +510,27 @@ static void s2_flush_ipa(u64 ipa)
 	s2_flush_ipa_list(&ipa, 1);
 }
 
+/* Serialize stage-2 table splits and leaf updates across cores.  A split
+ * temporarily clears a block entry for break-before-make; without a lock two
+ * cores can split the same entry and lose each other's tables, while another
+ * core faulting in that window needs to wait for the new table to appear. */
+static volatile u32 s2_table_busy;
+
+static void s2_table_lock(void)
+{
+	while (__atomic_exchange_n(&s2_table_busy, 1u, __ATOMIC_ACQUIRE))
+		__asm__ volatile("yield" ::: "memory");
+}
+
+static void s2_table_unlock(void)
+{
+	__atomic_store_n(&s2_table_busy, 0u, __ATOMIC_RELEASE);
+}
+
 /* Split the 1 GiB and 2 MiB blocks covering `ipa` down to a 4 KiB page.
- * Returns the L3 entry, or NULL when the tables are exhausted or the IPA is
- * not mapped. */
-static u64 *s2_page_entry_root(u64 *root, u64 ipa)
+ * Caller holds s2_table_lock.  Returns the L3 entry, or NULL when the tables
+ * are exhausted or the IPA is not mapped. */
+static u64 *s2_page_entry_root_locked(u64 *root, u64 ipa)
 {
 	u64 *l2;
 	u64 *l3;
@@ -575,29 +592,35 @@ static u64 *s2_page_entry_root(u64 *root, u64 ipa)
 	return &l3[i3];
 }
 
-static u64 *s2_page_entry(u64 ipa)
+static u64 *s2_page_entry_locked(u64 *root, u64 ipa)
 {
-	return s2_page_entry_root(s2_root(), ipa);
+	return s2_page_entry_root_locked(root, ipa);
 }
 
 static int s2_page_state_root(u64 *root, u64 ipa, int *writable,
     int *executable)
 {
-	u64 *p = s2_page_entry_root(root, ipa & ~(S2_PAGE_4K - 1));
+	u64 *p;
+	int rc = 0;
 
-	if (!p)
-		return -1;
-	if (writable)
-		*writable = (*p & S2_AP_RW) == S2_AP_RW;
-	if (executable)
-		*executable = (*p & S2_XN) == 0;
-	return 0;
+	s2_table_lock();
+	p = s2_page_entry_root_locked(root, ipa & ~(S2_PAGE_4K - 1));
+	if (!p) {
+		rc = -1;
+	} else {
+		if (writable)
+			*writable = (*p & S2_AP_RW) == S2_AP_RW;
+		if (executable)
+			*executable = (*p & S2_XN) == 0;
+	}
+	s2_table_unlock();
+	return rc;
 }
 
-static int s2_page_set_root_noflush(u64 *root, u64 ipa, int writable,
+static int s2_page_set_root_noflush_locked(u64 *root, u64 ipa, int writable,
     int executable)
 {
-	u64 *p = s2_page_entry_root(root, ipa & ~(S2_PAGE_4K - 1));
+	u64 *p = s2_page_entry_root_locked(root, ipa & ~(S2_PAGE_4K - 1));
 	u64 e;
 
 	if (!p)
@@ -613,13 +636,27 @@ static int s2_page_set_root_noflush(u64 *root, u64 ipa, int writable,
 	return 0;
 }
 
+static int s2_page_set_root_noflush(u64 *root, u64 ipa, int writable,
+    int executable)
+{
+	int rc;
+
+	s2_table_lock();
+	rc = s2_page_set_root_noflush_locked(root, ipa, writable, executable);
+	s2_table_unlock();
+	return rc;
+}
+
 static int s2_page_set_root(u64 *root, u64 ipa, int writable, int executable)
 {
 	u64 page = ipa & ~(S2_PAGE_4K - 1ULL);
-	int rc = s2_page_set_root_noflush(root, page, writable, executable);
+	int rc;
 
+	s2_table_lock();
+	rc = s2_page_set_root_noflush_locked(root, page, writable, executable);
 	if (rc == 0)
 		s2_flush_ipa(page);
+	s2_table_unlock();
 	return rc;
 }
 
@@ -627,6 +664,36 @@ static int s2_page_set_root(u64 *root, u64 ipa, int writable, int executable)
 int gh_stage2_page_state(u64 ipa, int *writable, int *executable)
 {
 	return s2_page_state_root(s2_root(), ipa, writable, executable);
+}
+
+/* Non-mutating check that `ipa` is currently mapped in stage 2. */
+int gh_stage2_page_mapped(u64 ipa)
+{
+	u64 *root = s2_root();
+	u64 e;
+	u32 i1 = (u32)((ipa >> 30) & (S2_ENTRIES - 1));
+	u32 i2 = (u32)((ipa >> 21) & (S2_ENTRIES - 1));
+	u32 i3 = (u32)((ipa >> 12) & (S2_ENTRIES - 1));
+	int mapped;
+
+	s2_table_lock();
+	e = root[i1];
+	if ((e & 3u) == S2_DESC_TABLE) {
+		u64 *l2 = (u64 *)(e & ~0xfffull);
+
+		e = l2[i2];
+		if ((e & 3u) == S2_DESC_TABLE) {
+			u64 *l3 = (u64 *)(e & ~0xfffull);
+
+			mapped = (l3[i3] & S2_DESC_VALID) != 0;
+		} else {
+			mapped = (e & S2_DESC_VALID) != 0;
+		}
+	} else {
+		mapped = (e & S2_DESC_VALID) != 0;
+	}
+	s2_table_unlock();
+	return mapped;
 }
 
 int gh_stage2_page_set(u64 ipa, int writable, int executable)
@@ -671,11 +738,13 @@ void gh_stage2_unmap_range(u64 base, u64 size)
 
 	if (end <= start)
 		return;
+	s2_table_lock();
 	for (p = start; p < end; p += S2_PAGE_4K) {
-		u64 *e = s2_page_entry(p);
+		u64 *e = s2_page_entry_locked(s2_root(), p);
 
 		if (e)
 			*e = 0;
 	}
 	s2_flush_all();
+	s2_table_unlock();
 }

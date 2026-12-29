@@ -101,6 +101,7 @@ void gh_stage2_init(void);
 /* Lazy executable-page control (stage2.c).  `ipa` is the guest physical
  * address; gh_stage2_page_set() splits blocks down to 4 KiB as needed. */
 int  gh_stage2_page_state(u64 ipa, int *writable, int *executable);
+int  gh_stage2_page_mapped(u64 ipa);
 int  gh_stage2_page_set(u64 ipa, int writable, int executable);
 /* XNU's map specifically, for the shadow page-table layer. */
 int  gh_stage2_xnu_page_state(u64 ipa, int *writable, int *executable);
@@ -322,6 +323,7 @@ extern u64 gh_s2_vttbr;
 extern u64 gh_s2_vttbr_svc;
 extern u64 gh_s2_vtcr;
 extern u64 gh_smc_resume;		/* EL1-SMC trampoline return address */
+extern u64 gh_boot_args_pa;		/* physical boot_args page */
 void gh_secondary_park(void);
 u64  gh_el1_smc(u64 fn, u64 a0, u64 a1, u64 a2);
 void gh_psci_bringup_secondaries(void);
@@ -638,6 +640,7 @@ typedef struct {
 	u32 is_fileset;
 	u32 nfileset;            /* LC_FILESET_ENTRY count (0 if not a fileset) */
 	u64 kslice_vmaddr;       /* com.apple.kernel slice vmaddr (0 if absent)  */
+	u64 kslice_fileoff;      /* com.apple.kernel slice file offset in image  */
 	gh_segment segs[GH_MAX_SEGS];
 	const u8 *file;
 	u64 filesize;

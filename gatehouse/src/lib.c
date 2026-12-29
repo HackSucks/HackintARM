@@ -64,6 +64,7 @@ u32 gh_core_mpidr_for_index(unsigned index)
 u64 gh_pac_keys[10];
 int gh_has_pauth;
 u64 gh_smc_resume;		/* set by gh_el1_smc, read by gh_el2_sync */
+u64 gh_boot_args_pa;		/* physical boot_args page, set by main.c */
 
 /*
  * Build the build number from __DATE__, which C guarantees is "Mmm DD YYYY"
@@ -126,6 +127,354 @@ void gh_flush_loader_image(void)
 	gh_memory_loader_range(&lo, &hi);
 	if (hi > lo)
 		gh_flush_range(lo, hi - lo);
+}
+
+/*
+ * XNU SMP handoff cache maintenance.
+ *
+ * XNU prepares the per-CPU structures and bootstrap page tables for a
+ * secondary while running with the boot CPU's stage-1 caches enabled, then
+ * releases the secondary through PSCI CPU_ON.  The secondary enters XNU with
+ * its MMU and caches off (SCTLR_EL1 = 0), so anything still dirty in the boot
+ * CPU's caches is invisible to it -- and may later be overwritten by eviction
+ * of the stale line.  Apple's coherent fabric hides this; a generic ARMv8 core
+ * does not.  Clean all of the handoff data to the point of coherency on the
+ * core that releases the secondary, immediately before the release.
+ *
+ * The addresses are discovered from the physical reset-vector page passed as
+ * XNU's CPU_ON entry argument, not from any machine-specific constant:
+ *   - the reset vector's ADRP/ADD pairs name ResetHandlerData and
+ *     const_boot_args;
+ *   - ResetHandlerData + CPU_DATA_ENTRIES points at CpuDataEntries, whose
+ *     entries hold each cpu_data_t physical address;
+ *   - the reset handler named by the reset vector references
+ *     bootstrap_pagetables and the cpu_ttep global (whose value is the root
+ *     page-table physical address).
+ * Only ranges inside Gatehouse's managed DRAM window are touched.
+ */
+static int gh_pa_in_ram(u64 pa, u64 len)
+{
+	u64 base = gh_memory_base();
+	u64 top = gh_memory_top();
+
+	if (!base || top <= base || pa < base || pa >= top)
+		return 0;
+	return len <= top - pa;
+}
+
+static void gh_clean_poc_pa(u64 pa, u64 len)
+{
+	u64 base = gh_memory_base(), top = gh_memory_top();
+	u64 ctr, dline, start, end, p;
+
+	if (!base || top <= base || !len)
+		return;
+	if (pa < base) {
+		if (len <= base - pa)
+			return;
+		len -= base - pa;
+		pa = base;
+	}
+	if (pa >= top)
+		return;
+	if (len > top - pa)
+		len = top - pa;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	dline = 4ull << ((ctr >> 16) & 0xf);
+	start = pa & ~(dline - 1);
+	end = (pa + len + dline - 1) & ~(dline - 1);
+	for (p = start; p < end; p += dline)
+		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static u64 gh_a64_adrp_pa(u64 pc, u32 insn)
+{
+	u64 imm = (u64)(((insn >> 29) & 3u) |
+	    (((insn >> 5) & 0x7ffffu) << 2));
+
+	if (imm & (1ull << 20))
+		imm -= (1ull << 21);
+	return (pc & ~0xfffull) + (imm << 12);
+}
+
+/* Decode 64-bit ADD (immediate), with optional LSL #12. */
+static int gh_a64_add_imm(u32 insn, u32 *rd, u32 *rn, u64 *delta,
+    int *lsl12)
+{
+	u32 imm;
+
+	if ((insn & 0xff800000u) != 0x91000000u)
+		return 0;
+	*rd = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	imm = (insn >> 10) & 0xfffu;
+	if (lsl12)
+		*lsl12 = (int)((insn >> 22) & 1u);
+	*delta = (u64)imm << ((insn & (1u << 22)) ? 12 : 0);
+	return 1;
+}
+
+/* Decode LDR xRt, [xRn, #imm] (unsigned immediate). */
+static int gh_a64_ldr_x(u32 insn, u32 *rt, u32 *rn, u32 *off)
+{
+	if ((insn & 0xffc00000u) != 0xf9400000u)
+		return 0;
+	*rt = insn & 0x1fu;
+	*rn = (insn >> 5) & 0x1fu;
+	*off = ((insn >> 10) & 0xfffu) * 8u;
+	return 1;
+}
+
+static u64 gh_a64_b_target(u64 pc, u32 insn)
+{
+	i64 d = (i64)(insn & 0x03ffffffu);
+
+	if (d & (1ll << 25))
+		d -= 1ll << 26;
+	return (u64)((i64)pc + (d << 2));
+}
+
+static int gh_a64_is_msr_ttbr1(u32 insn, u32 *rt)
+{
+	/* msr ttbr1_el1, xRt: base encoding observed as 0xd5182020. */
+	if ((insn & 0xffffffe0u) != 0xd5182020u)
+		return 0;
+	*rt = insn & 0x1fu;
+	return 1;
+}
+
+static void gh_flush_xnu_smp_handoff(u64 entry)
+{
+	u64 base = gh_memory_base(), top = gh_memory_top();
+	u64 rv = entry, reset_data_pa = 0, entries_pa = 0, entries_sz = 0;
+	u64 const_ba_pa = 0, boot_pt_pa = 0, cpu_ttep_global = 0;
+	u64 cpu_ttep_root = 0;
+	u64 handlers[4];
+	u32 nhandlers = 0;
+	u32 i, step;
+	int ok = 1;
+
+	if (!base || top <= base || !entry || (entry & 3u) ||
+	    !gh_pa_in_ram(entry, 8)) {
+		gh_uart_puts("smp: handoff entry outside RAM\n");
+		return;
+	}
+	for (i = 0; i < 4u; i++) {
+		u32 w = *(volatile u32 *)rv;
+
+		if ((w & 0xfc000000u) != 0x14000000u)
+			break;
+		{
+			u64 t = gh_a64_b_target(rv, w);
+
+			if (t == rv || (t & 3u) || !gh_pa_in_ram(t, 4))
+				break;
+			rv = t;
+		}
+	}
+
+	/* Locate the reset-vector data references and handler checks. */
+	{
+		u64 val[32];
+		u8 known[32];
+		u64 p, end;
+
+		for (i = 0; i < 32u; i++) {
+			val[i] = 0;
+			known[i] = 0;
+		}
+		end = rv + 0x400;
+		if (end > top || end < rv)
+			end = top;
+		for (p = rv; p + 4 <= end; p += 4) {
+			u32 w = *(volatile u32 *)p;
+			u32 rd, rn, rt, off;
+			u64 delta;
+
+			if ((w & 0x9f000000u) == 0x90000000u) {
+				rd = w & 0x1fu;
+				val[rd] = gh_a64_adrp_pa(p, w);
+				known[rd] = 1;
+				continue;
+			}
+			if (gh_a64_add_imm(w, &rd, &rn, &delta, 0)) {
+				/* MAX_CPUS * sizeof(cpu_data_entry_t). */
+				if (rd == 3u && rn == 1u &&
+				    delta >= 16u && delta <= 0x4000u &&
+				    (delta & 15u) == 0u)
+					entries_sz = delta;
+				if (known[rn]) {
+					val[rd] = val[rn] + delta;
+					known[rd] = 1;
+				} else {
+					known[rd] = 0;
+				}
+				if (rd == 20u && rn == 20u &&
+				    known[20] && val[20] &&
+				    gh_pa_in_ram(val[20], 8))
+					const_ba_pa = val[20];
+				if (rd == 2u && rn == 2u && known[2] &&
+				    gh_pa_in_ram(val[2], 4) &&
+				    nhandlers < 4u) {
+					u32 k;
+					int dup = 0;
+
+					for (k = 0; k < nhandlers; k++)
+						if (handlers[k] == val[2])
+							dup = 1;
+					if (!dup)
+						handlers[nhandlers++] = val[2];
+				}
+				continue;
+			}
+			if (gh_a64_ldr_x(w, &rt, &rn, &off)) {
+				if (rt == 1u && rn == 19u &&
+				    known[19] && reset_data_pa == 0 &&
+				    gh_pa_in_ram(val[19], 16)) {
+					reset_data_pa = val[19];
+					if (off + 8u <= 16u)
+						entries_pa =
+						    *(volatile u64 *)(val[19] + off);
+				}
+				known[rt] = 0;
+			}
+		}
+	}
+	if (!reset_data_pa || !entries_pa ||
+	    (entries_pa & 7u) || !gh_pa_in_ram(entries_pa, 16))
+		ok = 0;
+
+	if (!ok) {
+		gh_uart_puts("smp: handoff decode incomplete\n");
+		gh_loghex("  reset_data_pa : ", reset_data_pa);
+		gh_loghex("  entries_pa    : ", entries_pa);
+	}
+
+	/* ResetHandlerData and the copy of boot_args XNU actually reads. */
+	if (reset_data_pa)
+		gh_clean_poc_pa(reset_data_pa, 0x100);
+	if (const_ba_pa)
+		gh_clean_poc_pa(const_ba_pa, 0x1000);
+	if (gh_boot_args_pa && gh_pa_in_ram(gh_boot_args_pa, 8))
+		gh_clean_poc_pa(gh_boot_args_pa, 0x1000);
+
+	if (entries_pa) {
+		if (!entries_sz)
+			entries_sz = 0x200;
+		if (!gh_pa_in_ram(entries_pa, entries_sz))
+			entries_sz = top > entries_pa ?
+			    top - entries_pa : 0;
+		if (entries_sz > 0x1000)
+			entries_sz = 0x1000;
+		gh_clean_poc_pa(entries_pa, entries_sz);
+		for (i = 0; i + 16u <= entries_sz; i += 16u) {
+			u64 e = entries_pa + i;
+			u64 cd;
+
+			if ((e & 7u) || !gh_pa_in_ram(e, 8))
+				break;
+			cd = *(volatile u64 *)e;
+			if (cd && (cd & 3u) == 0 &&
+			    gh_pa_in_ram(cd, 0x100))
+				gh_clean_poc_pa(cd, 0x1000);
+		}
+	}
+
+	/* Decode start_cpu/common_start from each handler the reset vector
+	 * validates: they give bootstrap_pagetables and the cpu_ttep global. */
+	for (i = 0; i < nhandlers && (!boot_pt_pa ||
+	    !cpu_ttep_global); i++) {
+		u64 val[32];
+		u8 known[32];
+		u64 global_ldr[32];
+		u64 p, end;
+
+		for (step = 0; step < 32u; step++) {
+			val[step] = 0;
+			known[step] = 0;
+			global_ldr[step] = 0;
+		}
+		end = handlers[i] + 0x600;
+		if (end > top || end < handlers[i])
+			end = top;
+		for (p = handlers[i]; p + 4 <= end; p += 4) {
+			u32 w = *(volatile u32 *)p;
+			u32 rd, rn, rt, off;
+			u64 delta;
+
+			if ((w & 0x9f000000u) == 0x90000000u) {
+				rd = w & 0x1fu;
+				val[rd] = gh_a64_adrp_pa(p, w);
+				known[rd] = 1;
+				global_ldr[rd] = 0;
+				continue;
+			}
+			if (gh_a64_add_imm(w, &rd, &rn, &delta, 0)) {
+				if (known[rn]) {
+					val[rd] = val[rn] + delta;
+					known[rd] = 1;
+				} else {
+					known[rd] = 0;
+				}
+				global_ldr[rd] = 0;
+				continue;
+			}
+			if (gh_a64_ldr_x(w, &rt, &rn, &off)) {
+				if (rt == rn && known[rn]) {
+					global_ldr[rt] = val[rn] + off;
+				} else {
+					global_ldr[rt] = 0;
+				}
+				known[rt] = 0;
+				continue;
+			}
+			if (gh_a64_is_msr_ttbr1(w, &rt)) {
+				if (global_ldr[rt] &&
+				    gh_pa_in_ram(global_ldr[rt], 8)) {
+					cpu_ttep_global = global_ldr[rt];
+					cpu_ttep_root =
+					    *(volatile u64 *)cpu_ttep_global &
+					    ~0x3fffull;
+				} else {
+					/* add x0, xRn, #imm, lsl #12 just before */
+					u32 k;
+
+					for (k = 1; k <= 8u; k++) {
+						u64 q = p - 4u * k;
+						u32 qw, qrd, qrn;
+						u64 qd;
+						int sh;
+
+						if (q < handlers[i])
+							break;
+						qw = *(volatile u32 *)q;
+						if (!gh_a64_add_imm(qw, &qrd,
+						    &qrn, &qd, &sh))
+							continue;
+						if (qrd != rt || !sh ||
+						    !known[qrn] || !val[qrn] ||
+						    !gh_pa_in_ram(val[qrn], 8))
+							continue;
+						boot_pt_pa = val[qrn];
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (boot_pt_pa)
+		gh_clean_poc_pa(boot_pt_pa, 0x20000);
+	if (cpu_ttep_global) {
+		gh_clean_poc_pa(cpu_ttep_global, 0x100);
+		if (cpu_ttep_root && gh_pa_in_ram(cpu_ttep_root, 0x4000))
+			gh_clean_poc_pa(cpu_ttep_root, 0x4000);
+	}
+	if (!boot_pt_pa || !cpu_ttep_global || !cpu_ttep_root)
+		gh_uart_puts("smp: handoff page-table decode incomplete\n");
+	gh_loghex("smp: xnu handoff boot_pt  : ", boot_pt_pa);
+	gh_loghex("smp: xnu handoff cpu_ttep : ", cpu_ttep_root);
 }
 
 void *gh_memset(void *d, int c, u64 n)
@@ -727,18 +1076,6 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 	static u32 hits[256];
 	u32 n;
 
-	/* WORKAROUND, not a fix: x25/x26 come back from processor_boot()
-	 * holding stale stack data.  Log them, restore processor_start()'s
-	 * two constants and emulate the replaced "mov w8, #1". */
-	if (id == 0x45u) {
-		gh_loghex("procstart x25 : ", regs[25]);
-		gh_loghex("procstart x26 : ", regs[26]);
-		regs[25] = 0xfffffe000ac4d000ull;
-		regs[26] = 0xfffffe000ac1a3c8ull;
-		regs[8] = 1;
-		return pc + 4;
-	}
-
 	if (id >= 256) {
 		return pc + 4;
 	}
@@ -1116,6 +1453,7 @@ static i64 gh_psci(u64 *regs)
 		if (gh_has_pauth)
 			gh_capture_pac_keys();
 		gh_record_release(regs);
+		gh_flush_xnu_smp_handoff(arg1);
 		gh_secondary_args[idx].entry = arg1;
 		gh_secondary_args[idx].context = arg2;
 		/* Store-release the latch: the parked CPU must see the entry,
@@ -2284,6 +2622,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		u64 ipa = gh_fault_ipa_ex(esr, far, hpfar, &par);
 		u32 sas = (iss >> 22) & 3u;
 		u32 srt = (iss >> 16) & 0x1fu;
+		u32 fsc = iss & 0x3fu;
 		u64 size = 1ull << sas;
 		u64 mask = (size == 8) ? ~0ull : ((1ull << (size * 8)) - 1);
 		int is_write = (int)((iss >> 6) & 1u);
@@ -2305,6 +2644,27 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 				}
 			}
 			return elr;
+		}
+		/*
+		 * A stage-2 block split briefly makes the block entry invalid
+		 * for break-before-make.  Another CPU touching that 1 GiB or
+		 * 2 MiB region in the window gets a stage-2 translation fault
+		 * at level 1 or 2 (DFSC 5/6) even though the IPA is RAM.
+		 * Wait for the splitter (the table lock serializes it) and
+		 * retry the guest instruction instead of mis-handling a
+		 * transient fault as an emulated access or a fatal error.
+		 */
+		if ((fsc == 5u || fsc == 6u) &&
+		    ipa >= gh_memory_base() && ipa < gh_memory_top()) {
+			u32 tries = 0;
+
+			while (!gh_stage2_page_mapped(ipa) &&
+			    tries < 100000u) {
+				tries++;
+				__asm__ volatile("yield" ::: "memory");
+			}
+			if (gh_stage2_page_mapped(ipa))
+				return elr;
 		}
 		/*
 		 * A write to a shadow page-table page (or a lazily released
@@ -2596,35 +2956,77 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 		}
 
 		/*
-		 * An unhandled stage-2 data abort outside Lantern's windows.
-		 * This can happen when the guest probes an address that isn't
-		 * mapped (e.g. XNU's _ml_probe_read on an invalid pointer).
-		 * Rather than panicking, skip the faulting instruction and
-		 * return 0 in the destination register -- the same outcome the
-		 * guest would see if the page were simply unmapped at stage 1.
+		 * An unhandled stage-2 data abort outside the emulated windows.
+		 *
+		 * A faulting *load* can be the guest probing an unmapped
+		 * address; model the value as zero and continue, which is
+		 * what the guest would observe from an unmapped stage-1 page.
+		 * A faulting *store*, or an instruction whose syndrome and
+		 * encoding cannot be decoded exactly, must never be skipped:
+		 * doing so would silently discard a write or leave a register
+		 * (possibly x25/x26) with a stale value.  Stop with a full
+		 * diagnostic instead.
 		 */
-		gh_uart_puts("\nEL2 data abort: skipping, returning 0\n");
-		gh_loghex("esr_el2         : ", esr);
-		gh_loghex("far_el2         : ", far);
-		gh_loghex("elr_el2         : ", elr);
-		if (iss & (1u << 24)) {
-			gh_loghex("srt             : ", srt);
-			if (srt != 31)
-				regs[srt] = 0;
-		} else {
-			/* SRT reads as 0 here; it does not mean x0. */
+		{
+			static u32 read_diag;
 			struct gh_ldst d;
+			int have_d = (gh_fetch_ldst(elr, &d) == 0);
+			int valid = (iss & (1u << 24)) != 0;
+			int fatal = 0;
 
-			if (gh_fetch_ldst(elr, &d) == 0) {
-				if (d.load && d.rt != 31u)
+			if (valid) {
+				if (is_write)
+					fatal = 1;
+				else if (read_diag < 32u) {
+					read_diag++;
+					gh_uart_puts("\nEL2 data abort: probe read -> 0\n");
+					gh_loghex("esr_el2 : ", esr);
+					gh_loghex("far_el2 : ", far);
+					gh_loghex("elr_el2 : ", elr);
+					gh_loghex("srt     : ", srt);
+				}
+				if (!fatal && srt != 31)
+					regs[srt] = 0;
+			} else if (!have_d || !d.load) {
+				fatal = 1;
+			} else {
+				if (read_diag < 32u) {
+					read_diag++;
+					gh_uart_puts("\nEL2 data abort: probe read(no ISV) -> 0\n");
+					gh_loghex("esr_el2 : ", esr);
+					gh_loghex("far_el2 : ", far);
+					gh_loghex("elr_el2 : ", elr);
+				}
+				if (d.rt != 31u)
 					regs[d.rt] = 0;
-				if (d.load && d.pair && d.rt2 != 31u)
+				if (d.pair && d.rt2 != 31u)
 					regs[d.rt2] = 0;
 				if (d.writeback)
 					regs[d.rn] += (u64)d.imm;
 			}
+			if (fatal) {
+				g_panic_halt = 1;
+				gh_uart_puts("\nEL2 unhandled stage-2 data abort (fatal)\n");
+				gh_loghex("esr_el2 : ", esr);
+				gh_loghex("far_el2 : ", far);
+				gh_loghex("ipa     : ", ipa);
+				gh_loghex("hpfar   : ", hpfar);
+				gh_loghex("elr_el2 : ", elr);
+				gh_loghex("iss     : ", iss);
+				gh_loghex("x0      : ", regs[0]);
+				gh_loghex("x1      : ", regs[1]);
+				gh_loghex("x2      : ", regs[2]);
+				gh_loghex("x3      : ", regs[3]);
+				gh_loghex("x24     : ", regs[24]);
+				gh_loghex("x25     : ", regs[25]);
+				gh_loghex("x26     : ", regs[26]);
+				gh_loghex("x29     : ", regs[29]);
+				gh_loghex("x30     : ", regs[30]);
+				gh_uart_puts("-- halted; photograph this --\n");
+				gh_panic_park();
+			}
+			return elr + 4;
 		}
-		return elr + 4;
 	}
 
 	if (ec == ESR_EC_SW_STEP_LOW || ec == ESR_EC_SW_STEP_SAME) {

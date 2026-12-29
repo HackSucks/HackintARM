@@ -2783,6 +2783,7 @@ static int load_and_jump(void)
 	p = (u8 *)ba_phys;
 	(void)p;
 	gh_loghex("boot_args phys  : ", ba_phys);
+	gh_boot_args_pa = ba_phys;
 	gh_loghex("jump entry (PA) : ", img + (m.entry - m.link_base));
 
 	/* The image must be fetchable before we branch into it. */
