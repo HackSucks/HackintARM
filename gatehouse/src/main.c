@@ -2855,6 +2855,7 @@ static int load_and_jump(void)
 #endif
 
 	gh_pci_init();
+	gh_trace_reset();
 
 	puts_("\n== transferring control to XNU ==\n\n");
 

@@ -954,6 +954,80 @@ static void gh_report_hex(const char *tag, u64 v)
 /* State of the caller's stack at the last CPU_ON, printed on panic. */
 static u64 gh_rel_sp, gh_rel_x25, gh_rel_x26, gh_rel_bt[9];
 
+/*
+ * Temporary secondary-boot register trace.  The first divergence from
+ * processor_boot()'s expected x25/x26 pair is kept for the panic report.
+ * Every field starts at a distinctive sentinel and each probe prints an
+ * immediate marker, so a zeroed report cannot be mistaken for "never ran".
+ */
+#define GH_TR_EXPECT_X25	0xfffffe000ac4d000ull
+#define GH_TR_EXPECT_X26	0xfffffe000ac1a3c8ull
+#define GH_TR_INIT_HAVE		0x54524856u	/* "TRHV" */
+#define GH_TR_INIT_LAST		0x54524c53u	/* "TRLS" */
+#define GH_TR_INIT_DIV		0x54524456u	/* "TRDV" */
+#define GH_TR_INIT_PREV		0x54525056u	/* "TRPV" */
+static volatile u32 gh_tr_have, gh_tr_last_good, gh_tr_div_id;
+static volatile u32 gh_tr_div_prev;
+static volatile u64 gh_tr_div_x25, gh_tr_div_x26;
+static volatile u64 gh_tr_cb_fn, gh_tr_cb_param;
+static volatile u64 gh_tr_seen;
+static volatile u64 gh_hvc_pre25, gh_hvc_pre26, gh_hvc_post25, gh_hvc_post26;
+static volatile u32 gh_hvc_cpuon_seen, gh_hvc_diff_count;
+
+void gh_trace_reset(void)
+{
+	gh_tr_have = GH_TR_INIT_HAVE;
+	gh_tr_last_good = GH_TR_INIT_LAST;
+	gh_tr_div_id = GH_TR_INIT_DIV;
+	gh_tr_div_prev = GH_TR_INIT_PREV;
+	gh_tr_div_x25 = 0x5452443235000000ull;
+	gh_tr_div_x26 = 0x5452443236000000ull;
+	gh_tr_cb_fn = 0x5452434200000000ull;
+	gh_tr_cb_param = 0x5452435000000000ull;
+	gh_tr_seen = 0;
+	gh_hvc_pre25 = 0x5450485000000000ull;
+	gh_hvc_pre26 = 0x5450485100000000ull;
+	gh_hvc_post25 = 0x5450485200000000ull;
+	gh_hvc_post26 = 0x5450485300000000ull;
+	gh_hvc_cpuon_seen = 0;
+	gh_hvc_diff_count = 0;
+}
+
+static void gh_trace_probe(u32 id, u64 *regs)
+{
+	if (id < 80u || id > 97u)
+		return;
+	gh_tr_have = 0x5452524eu;	/* "TRRN" */
+	if (!(gh_tr_seen & (1ull << (id - 80u)))) {
+		gh_tr_seen |= 1ull << (id - 80u);
+		gh_uart_puts("\nTRHIT ");
+		gh_uart_putdec(id);
+		gh_uart_puts(" x25=");
+		gh_uart_puthex(regs[25]);
+		gh_uart_puts(" x26=");
+		gh_uart_puthex(regs[26]);
+		gh_uart_puts(" x29=");
+		gh_uart_puthex(regs[29]);
+		gh_uart_puts(" x30=");
+		gh_uart_puthex(regs[30]);
+		gh_uart_putc('\n');
+	}
+	if (id == 89u) {
+		gh_tr_cb_fn = regs[8];
+		gh_tr_cb_param = regs[0];
+	}
+	if (regs[25] == GH_TR_EXPECT_X25 && regs[26] == GH_TR_EXPECT_X26) {
+		gh_tr_last_good = id;
+		return;
+	}
+	if (gh_tr_div_id == GH_TR_INIT_DIV) {
+		gh_tr_div_id = id;
+		gh_tr_div_prev = gh_tr_last_good;
+		gh_tr_div_x25 = regs[25];
+		gh_tr_div_x26 = regs[26];
+	}
+}
+
 static void gh_record_release(u64 *regs)
 {
 	u64 spsr, sp, fp = regs[29], v, w;
@@ -1068,6 +1142,36 @@ static void gh_panic_report(u64 *regs)
 	for (i = 0; i < 3u; i++) {
 		gh_report_hex(i % 3u ? "  " : "\nrel: ", gh_rel_bt[i]);
 	}
+	gh_uart_puts("\nTR st=");
+	gh_uart_puthex(gh_tr_have);
+	gh_uart_puts(" seen=");
+	gh_uart_puthex(gh_tr_seen);
+	gh_uart_puts(" last=");
+	gh_uart_puthex(gh_tr_last_good);
+	gh_uart_puts(" div=");
+	gh_uart_puthex(gh_tr_div_id);
+	gh_uart_puts(" prev=");
+	gh_uart_puthex(gh_tr_div_prev);
+	gh_uart_puts("\nTR d25=");
+	gh_uart_puthex(gh_tr_div_x25);
+	gh_uart_puts(" d26=");
+	gh_uart_puthex(gh_tr_div_x26);
+	gh_uart_puts(" cb=");
+	gh_uart_puthex(gh_tr_cb_fn);
+	gh_uart_puts(" p=");
+	gh_uart_puthex(gh_tr_cb_param);
+	gh_uart_puts("\nTR hvc=");
+	gh_uart_puthex(gh_hvc_cpuon_seen);
+	gh_uart_puts(" diff=");
+	gh_uart_puthex(gh_hvc_diff_count);
+	gh_uart_puts(" pre25=");
+	gh_uart_puthex(gh_hvc_pre25);
+	gh_uart_puts(" pre26=");
+	gh_uart_puthex(gh_hvc_pre26);
+	gh_uart_puts("\nTR post25=");
+	gh_uart_puthex(gh_hvc_post25);
+	gh_uart_puts(" post26=");
+	gh_uart_puthex(gh_hvc_post26);
 	gh_uart_puts("\n-- halted; photograph this --\n");
 }
 
@@ -1324,6 +1428,72 @@ static u64 gh_probe_hit(u32 id, u64 pc, u64 *regs)
 		break;
 	case 68:			/* 0xa88c3b4: and w8, w8, #0xffff */
 		regs[8] = (u32)regs[8] & 0xffffu;
+		break;
+	/* Temporary secondary-boot trace probes. */
+	case 80:			/* enableCPUCore: mov x19, x0 */
+	case 81:			/* processor_dostartup: mov x19, x0 */
+		gh_trace_probe(id, regs);
+		regs[19] = regs[0];
+		break;
+	case 82: {			/* 0x9f8bf5c: mrs x8, DAIF */
+		u64 spsr;
+
+		gh_trace_probe(id, regs);
+		__asm__ volatile("mrs %0, spsr_el2" : "=r"(spsr));
+		regs[8] = spsr & 0x3c0ull;
+		break;
+	}
+	case 83:			/* 0x9f8bf7c: adrp x0 */
+	case 85:			/* 0x9f8bfd4: adrp x0 */
+		gh_trace_probe(id, regs);
+		regs[0] = gh_probe_adrp(pc, 0xf0006460u);
+		break;
+	case 84:			/* 0x9f8bfa0: mov w1, #1 */
+		gh_trace_probe(id, regs);
+		regs[1] = 1;
+		break;
+	case 86:			/* 0x9f8bfe0: mov x0, x20 */
+	case 93:			/* 0xa0d6d68: mov x0, x19 */
+	case 95:			/* 0xa0d6da0: mov x0, x19 */
+		gh_trace_probe(id, regs);
+		regs[0] = id == 86u ? regs[20] : regs[19];
+		break;
+	case 87:			/* 0x9f8bfec: bl ml_cpu_end_state_transition */
+		gh_trace_probe(id, regs);
+		return gh_probe_bl(pc, 0x94052b57u, regs);
+	case 88:			/* 0x9f8bff8: cbz x20, 0x9f8c018 */
+		gh_trace_probe(id, regs);
+		if (regs[20] == 0)
+			return 0xfffffe0009f8c018ull;
+		break;
+	case 89:			/* 0x9f8c00c: blraa x8, x17 */
+		gh_trace_probe(id, regs);
+		regs[30] = pc + 4;
+		return regs[8];
+	case 90:			/* 0x9f8c014: cbnz x20, 0x9f8bffc */
+		gh_trace_probe(id, regs);
+		if (regs[20] != 0)
+			return 0xfffffe0009f8bffcull;
+		break;
+	case 91:			/* 0x9f8c21c: b 0x9f8c324 */
+		gh_trace_probe(id, regs);
+		return 0xfffffe0009f8c324ull;
+	case 92:			/* 0x9f8c324: mov w8, #1 */
+		gh_trace_probe(id, regs);
+		regs[8] = 1;
+		break;
+	case 94:			/* 0xa0d6d70: sxtw x8, w20 */
+		gh_trace_probe(id, regs);
+		regs[8] = (u64)(i64)(int)regs[20];
+		break;
+	case 96:			/* 0xa0d6dac: b.ne after cmp w0, #2 */
+		gh_trace_probe(id, regs);
+		if ((u32)regs[0] != 2u)
+			return 0xfffffe000a0d6dc0ull;
+		break;
+	case 97:			/* 0xa0d5c44: mov x2, x0 after helper */
+		gh_trace_probe(id, regs);
+		regs[2] = regs[0];
 		break;
 	case 200: {	/* _panic: report the first one on screen, then hold it */
 		static u32 done;
@@ -2521,6 +2691,7 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 
 	if (ec == ESR_EC_HVC64 || ec == ESR_EC_SMC64) {
 		u64 fn = regs[0];
+		u64 pre25 = regs[25], pre26 = regs[26];
 		i64 ret;
 
 		/* A PSCI call is also a chance to hand over pending IRQs.  The AES
@@ -2534,6 +2705,27 @@ u64 gh_el2_trap_c(u64 esr, u64 far, u64 hpfar, u64 elr, u64 *regs)
 			ret = -1;		/* Apple 0xc100_00xx */
 
 		regs[0] = (u64)ret;
+		if ((fn & GH_PSCI_ID_MASK) == 0x84000003u) {
+			gh_hvc_cpuon_seen++;
+			gh_hvc_pre25 = pre25;
+			gh_hvc_pre26 = pre26;
+			gh_hvc_post25 = regs[25];
+			gh_hvc_post26 = regs[26];
+			if (pre25 != regs[25] || pre26 != regs[26]) {
+				gh_hvc_diff_count++;
+				gh_uart_puts("\nTRHVC changed x25=");
+				gh_uart_puthex(pre25);
+				gh_uart_puts("->");
+				gh_uart_puthex(regs[25]);
+				gh_uart_puts(" x26=");
+				gh_uart_puthex(pre26);
+				gh_uart_puts("->");
+				gh_uart_puthex(regs[26]);
+				gh_uart_putc('\n');
+			}
+		} else if (pre25 != regs[25] || pre26 != regs[26]) {
+			gh_hvc_diff_count++;
+		}
 		return elr;
 	}
 

@@ -1503,6 +1503,45 @@ static int patch_swap_probes(u8 *img, u64 span, const gh_macho *m)
 	    0xfffffe000a88c3a8ull, 0x52800068u, 0x4d43u);
 	applied += patch_probe_va(img, span, m, "kpage_sme_rdsvl",
 	    0xfffffe000a88c3b4ull, 0x12003d08u, 0x4d44u);
+#if GH_MACHINE_BOARD || defined(GH_TRACE_PROBES)
+	/* Temporary secondary-boot x25/x26 trace (board builds only). */
+	applied += patch_probe_va(img, span, m, "tr_ecpu",
+	    0xfffffe0008ad3274ull, 0xaa0003f3u, 0x4d50u);
+	applied += patch_probe_va(img, span, m, "tr_pdst",
+	    0xfffffe0009f8bd50ull, 0xaa0003f3u, 0x4d51u);
+	applied += patch_probe_va(img, span, m, "tr_hvc",
+	    0xfffffe0009f8bf5cull, 0xd53b4228u, 0x4d52u);
+	applied += patch_probe_va(img, span, m, "tr_lkpre",
+	    0xfffffe0009f8bf7cull, 0xf0006460u, 0x4d53u);
+	applied += patch_probe_va(img, span, m, "tr_assert",
+	    0xfffffe0009f8bfa0ull, 0x52800021u, 0x4d54u);
+	applied += patch_probe_va(img, span, m, "tr_unlkpre",
+	    0xfffffe0009f8bfd4ull, 0xf0006460u, 0x4d55u);
+	applied += patch_probe_va(img, span, m, "tr_splx",
+	    0xfffffe0009f8bfe0ull, 0xaa1403e0u, 0x4d56u);
+	applied += patch_probe_va(img, span, m, "tr_endpre",
+	    0xfffffe0009f8bfecull, 0x94052b57u, 0x4d57u);
+	applied += patch_probe_va(img, span, m, "tr_cbz",
+	    0xfffffe0009f8bff8ull, 0xb4000114u, 0x4d58u);
+	applied += patch_probe_va(img, span, m, "tr_cb",
+	    0xfffffe0009f8c00cull, 0xd73f0911u, 0x4d59u);
+	applied += patch_probe_va(img, span, m, "tr_cbnext",
+	    0xfffffe0009f8c014ull, 0xb5ffff54u, 0x4d5au);
+	applied += patch_probe_va(img, span, m, "tr_ret",
+	    0xfffffe0009f8c21cull, 0x14000042u, 0x4d5bu);
+	applied += patch_probe_va(img, span, m, "tr_unlock",
+	    0xfffffe0009f8c324ull, 0x52800028u, 0x4d5cu);
+	applied += patch_probe_va(img, span, m, "tr_mp68",
+	    0xfffffe000a0d6d68ull, 0xaa1303e0u, 0x4d5du);
+	applied += patch_probe_va(img, span, m, "tr_mp70",
+	    0xfffffe000a0d6d70ull, 0x93407e88u, 0x4d5eu);
+	applied += patch_probe_va(img, span, m, "tr_mpa0",
+	    0xfffffe000a0d6da0ull, 0xaa1303e0u, 0x4d5fu);
+	applied += patch_probe_va(img, span, m, "tr_mpac",
+	    0xfffffe000a0d6dacull, 0x540000a1u, 0x4d60u);
+	applied += patch_probe_va(img, span, m, "tr_vtop",
+	    0xfffffe000a0d5c44ull, 0xaa0003e2u, 0x4d61u);
+#endif
 	applied += patch_probe_va(img, span, m, "panic",
 	    0xfffffe000a87d194ull, 0xd503237fu, 0x4dc8u);
 

@@ -319,6 +319,7 @@ extern struct gh_secondary_arg gh_secondary_args[GH_MAX_CPUS];
 extern u32 gh_secondary_count;		/* CPUs the machine description names */
 extern u64 gh_pac_keys[10];
 extern int gh_has_pauth;
+void gh_trace_reset(void);
 extern u64 gh_s2_vttbr;
 extern u64 gh_s2_vttbr_svc;
 extern u64 gh_s2_vtcr;

@@ -53,6 +53,10 @@ ifdef AES_TRACE
 CFLAGS += -DGH_AES_TRACE=1
 endif
 
+ifdef TRACE_PROBES
+CFLAGS += -DGH_TRACE_PROBES=1
+endif
+
 # Board backends (Raspberry Pi: SD, NVMe over PCIe, board detection).  They run
 # in the EL2 trap path with the MMU off, so they are built without SIMD (see
 # the %.o rule for src/board below and docs/boards-rpi.md).
